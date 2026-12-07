@@ -2033,8 +2033,8 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 		         "COALESCE(v.view_schema, 'main'), v.refresh_interval, "
 		         "(SELECT MIN(d.last_update) FROM " +
 		         location.Table(openivm::DELTA_TABLES_TABLE) + " d WHERE d.view_name = v.view_name), " +
-		         catalog_literal + ", " + schema_literal + " FROM " + location.Table(openivm::VIEWS_TABLE) +
-		         " v WHERE v.refresh_interval IS NOT NULL";
+		         catalog_literal + ", " + schema_literal + ", COALESCE(v.view_sql_name, v.view_name) FROM " +
+		         location.Table(openivm::VIEWS_TABLE) + " v WHERE v.refresh_interval IS NOT NULL";
 	}
 	if (query.empty()) {
 		return {};
@@ -2052,6 +2052,7 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 		sv.schema_name = StringOr(rows.GetValue(2, i), DEFAULT_SCHEMA);
 		sv.interval_seconds = rows.GetValue(3, i).GetValue<int64_t>();
 		sv.last_update = StringOr(rows.GetValue(4, i), "");
+		sv.display_name = sv.schema_name + "." + rows.GetValue(7, i).ToString();
 		views.push_back(sv);
 	}
 	std::sort(views.begin(), views.end(), [](const ScheduledView &left, const ScheduledView &right) {

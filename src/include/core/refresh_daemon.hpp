@@ -47,6 +47,8 @@ public:
 
 	struct ViewStatus {
 		int64_t effective_interval = -1;
+		//! Start of the daemon's last successful refresh of the view; NULL if none in this process.
+		Value last_scheduled_refresh;
 		bool refreshing = false;
 		string last_error;
 	};
@@ -75,6 +77,14 @@ private:
 		// Adaptive backoff: runtime-only effective intervals (not persisted)
 		mutable std::mutex backoff_mutex;
 		std::unordered_map<string, int64_t> effective_intervals;
+		// Start of each view's last successful scheduled refresh, with the source watermark seen then. A
+		// refresh that finds no source changes leaves the watermark unchanged, so while it is unchanged
+		// "due" measures from the refresh instead.
+		struct ScheduledRefresh {
+			timestamp_t started_at;
+			string watermark;
+		};
+		std::unordered_map<string, ScheduledRefresh> last_scheduled_refresh;
 		bool adaptive_backoff = true; // daemon thread only
 
 		struct Failure {

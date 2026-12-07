@@ -121,6 +121,14 @@ RefreshDaemon::ViewStatus RefreshDaemon::GetViewStatus(const string &view_name, 
 		return status;
 	}
 	status.effective_interval = state->GetEffectiveInterval(view_name);
+	{
+		std::lock_guard<std::mutex> guard(state->backoff_mutex);
+		auto it = state->last_scheduled_refresh.find(view_name);
+		if (it != state->last_scheduled_refresh.end() && !last_refresh.IsNull() &&
+		    it->second.watermark == last_refresh.ToString()) {
+			status.last_scheduled_refresh = Value::TIMESTAMP(it->second.started_at);
+		}
+	}
 	std::lock_guard<std::mutex> guard(state->status_mutex);
 	status.refreshing = state->currently_refreshing == view_name;
 	auto error = state->failures.find(view_name);
@@ -209,6 +217,11 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 		// Read adaptive backoff setting
 		state.adaptive_backoff =
 		    SqlUtils::GetBoolSetting(*con.context, "openivm_adaptive_backoff", state.adaptive_backoff);
+		if (!state.adaptive_backoff) {
+			// Turning backoff off returns every view to its configured interval.
+			std::lock_guard<std::mutex> guard(state.backoff_mutex);
+			state.effective_intervals.clear();
+		}
 
 		RefreshMetadata metadata(con);
 		auto scheduled = metadata.GetScheduledViews();
@@ -234,7 +247,18 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
 			auto backed_off = state.GetEffectiveInterval(view_key);
 			int64_t interval = backed_off < 0 ? sv.interval_seconds : backed_off;
-			// Check if the view is due for refresh
+			// Due once the interval has passed since both the source watermark and this daemon's last
+			// refresh of the view: a refresh without source changes does not advance the watermark.
+			auto now = Timestamp::GetCurrentTimestamp();
+			{
+				std::lock_guard<std::mutex> guard(state.backoff_mutex);
+				auto last = state.last_scheduled_refresh.find(view_key);
+				if (last != state.last_scheduled_refresh.end() && last->second.watermark == sv.last_update &&
+				    Timestamp::GetEpochMicroSeconds(now) - Timestamp::GetEpochMicroSeconds(last->second.started_at) <
+				        interval * Interval::MICROS_PER_SEC) {
+					continue; // not due yet
+				}
+			}
 			if (!sv.last_update.empty()) {
 				auto elapsed_result = con.Query("SELECT EXTRACT(EPOCH FROM (" + string(openivm::UTC_NOW_SQL) + " - '" +
 				                                sv.last_update + "'::TIMESTAMP))");
@@ -299,23 +323,28 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 				}
 			}
 			if (!error.empty()) {
-				Printer::Print("Warning: auto-refresh of '" + sv.view_name + "' failed: " + error);
+				Printer::Print("Warning: auto-refresh of '" + sv.display_name + "' failed: " + error);
 				continue;
 			}
 			// Mark this view and any cascaded views as done for this cycle
 			for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
 				refreshed_this_cycle.insert(SqlUtils::FullName(location.catalog, location.schema, node));
 			}
+			{
+				std::lock_guard<std::mutex> guard(state.backoff_mutex);
+				state.last_scheduled_refresh[view_key] = {now, sv.last_update};
+			}
 			auto duration_seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - before).count();
 			// Adaptive backoff
 			if (state.adaptive_backoff && duration_seconds > sv.interval_seconds) {
-				int64_t new_interval = std::min(interval * 2, MAX_BACKOFF_SECONDS);
+				// The cap limits growth; it never shortens a configured interval above it.
+				int64_t new_interval = std::max(sv.interval_seconds, std::min(interval * 2, MAX_BACKOFF_SECONDS));
 				{
 					std::lock_guard<std::mutex> guard(state.backoff_mutex);
 					state.effective_intervals[view_key] = new_interval;
 				}
-				Printer::Print("Warning: refresh of '" + sv.view_name + "' took " + to_string(duration_seconds) +
+				Printer::Print("Warning: refresh of '" + sv.display_name + "' took " + to_string(duration_seconds) +
 				               "s (interval: " + to_string(sv.interval_seconds) +
 				               "s). Increasing effective interval to " + to_string(new_interval) +
 				               "s. Set openivm_adaptive_backoff = false to disable.");
