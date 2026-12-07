@@ -2167,6 +2167,23 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                SqlUtils::QuoteIdentifier(placement.schema_name) + ";\n";
 		}
 
+		// The delta table appends openivm_multiplicity and openivm_timestamp to the source columns; a source
+		// column of the same name would make every later write to the source fail.
+		if (!IncrementalTableNames::IsMaintenanceTable(table_name)) {
+			if (auto source_table =
+			        SqlUtils::TryGetTable(context, source.catalog_name, source.schema_name, table_name)) {
+				for (auto &column : source_table->GetColumns().Logical()) {
+					auto column_name = column.Name().GetIdentifierName();
+					if (StringUtil::CIEquals(column_name, openivm::MULTIPLICITY_COL) ||
+					    StringUtil::CIEquals(column_name, openivm::TIMESTAMP_COL)) {
+						throw BinderException(
+						    "Cannot create a materialized view over '%s': its column '%s' uses a name "
+						    "reserved for OpenIVM change tracking",
+						    table_name, column_name);
+					}
+				}
+			}
+		}
 		auto create_delta = create_schema + "create table if not exists " + delta_prefix +
 		                    SqlUtils::QuoteIdentifier(placement.table_name) + " as select *, 1::INTEGER as " +
 		                    string(openivm::MULTIPLICITY_COL) + ", " + string(openivm::UTC_NOW_SQL) + " as " +
