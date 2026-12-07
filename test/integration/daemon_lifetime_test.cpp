@@ -264,6 +264,54 @@ static void TestDisableAfterLoad(const string &directory) {
 	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "a re-enabled daemon");
 }
 
+// A due view whose refresh finds no source changes keeps its watermark. The daemon must still wait a full
+// interval before refreshing it again, instead of refreshing it on every wake (#310).
+static void TestEmptyRefreshWaitsForInterval(const string &directory) {
+	std::cerr << "CASE an empty scheduled refresh waits a full interval" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	Execute(con, "SET GLOBAL openivm_profile_refresh = true;");
+	CreateScheduledView(con, AGG_QUERY);
+	auto refreshes = [&] {
+		return Scalar(con, "SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile "
+		                   "WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv')")
+		    .GetValue<int64_t>();
+	};
+	auto before = refreshes();
+	// Due by its watermark, with no pending changes.
+	MakeDue(con);
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (refreshes() == before) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The daemon never refreshed the due view");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	// Several one-second wakes pass; the one-minute interval has not.
+	std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+	auto after = refreshes();
+	if (after != before + 1) {
+		throw InvalidInputException("Expected one scheduled refresh within the interval, saw %lld",
+		                            static_cast<long long>(after - before));
+	}
+	// refresh_status agrees: the next refresh is about one interval after the daemon's refresh.
+	auto status = con.Query("PRAGMA refresh_status('mv')");
+	if (status->HasError()) {
+		throw InvalidInputException(status->GetError());
+	}
+	auto next = status->Collection().GetValue(3, 0);
+	if (next.IsNull() || Timestamp::GetEpochSeconds(next.GetValue<timestamp_t>()) <
+	                         Timestamp::GetEpochSeconds(Timestamp::GetCurrentTimestamp()) + 50) {
+		throw InvalidInputException("refresh_status reports the view as overdue: next_refresh %s", next.ToString());
+	}
+	CheckBag(con, "mv", AGG_QUERY);
+	// Changes made now are picked up once the interval passes; make it due again to observe that.
+	ChangeSource(con, 1);
+	MakeDue(con);
+	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "changes after an empty refresh");
+}
+
 static void TestScheduledFailureStatus(const string &directory) {
 	std::cerr << "CASE scheduled refresh failure and recovery are visible" << std::endl;
 	DuckDB db(nullptr);
@@ -323,6 +371,7 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	try {
+		TestEmptyRefreshWaitsForInterval(argv[1]);
 		TestScheduledFailureStatus(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);

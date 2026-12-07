@@ -475,9 +475,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    string next_refresh = "NULL::TIMESTAMP";
 		    if (!watermark.IsNull()) {
 			    last_refresh = Value(watermark.ToString()).ToSQLString() + "::TIMESTAMP";
-			    if (interval > 0) {
-				    next_refresh = last_refresh + " + INTERVAL '" + to_string(interval) + " seconds'";
-			    }
 		    }
 
 		    auto location = metadata.GetStoredViewLocation(view_name);
@@ -486,6 +483,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    string status = "'idle'";
 		    string effective_interval = interval_str;
 		    string last_error = "NULL::VARCHAR";
+		    string due_from = last_refresh;
 		    auto daemon = RefreshDaemon::Get(*context.db);
 		    if (daemon && interval > 0) {
 			    auto scheduled = daemon->GetViewStatus(view_key, watermark);
@@ -499,6 +497,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 			    if (scheduled.effective_interval > 0) {
 				    effective_interval = to_string(scheduled.effective_interval) + "::BIGINT";
 			    }
+			    if (!scheduled.last_scheduled_refresh.IsNull() && !watermark.IsNull()) {
+				    // The daemon measures the interval from its own last refresh too (see RunCycle).
+				    due_from = "GREATEST(" + last_refresh + ", " + scheduled.last_scheduled_refresh.ToSQLString() +
+				               "::TIMESTAMP)";
+			    }
+		    }
+		    if (!watermark.IsNull() && interval > 0) {
+			    next_refresh = due_from + " + INTERVAL (" + effective_interval + ") SECOND";
 		    }
 
 		    // Report 'unknown' rather than failing when the type is missing or invalid.

@@ -277,6 +277,8 @@ public:
 		string metadata_catalog;
 		string metadata_schema;
 		string view_name;
+		//! schema.view as the user names it, for messages.
+		string display_name;
 		string catalog_name;
 		string schema_name;
 		int64_t interval_seconds;

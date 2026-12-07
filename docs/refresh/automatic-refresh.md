@@ -40,7 +40,7 @@ Each database that loads OpenIVM gets its own refresh daemon, a background `std:
 
 1. Wakes every `openivm_daemon_wake_seconds` seconds (default 30)
 2. Queries `openivm_views` in every attached catalog that has OpenIVM metadata for views with `refresh_interval IS NOT NULL`
-3. For each view where `now() - MIN(last_update)` over its sources is at least the (possibly backed-off) interval, or that has no source watermark: calls `PRAGMA refresh_options('<catalog>', '<schema>', '<view>')`
+3. For each view where `now() - MIN(last_update)` over its sources is at least the (possibly backed-off) interval, or that has no source watermark, and the daemon has not refreshed it within that interval: calls `PRAGMA refresh_options('<catalog>', '<schema>', '<view>')`
 4. Waits for any active OpenIVM mutation, then refreshes the due view
 
 Views refreshed through a cascade earlier in the same cycle are not refreshed again. A failed refresh prints a warning and is retried on the next cycle.
@@ -62,7 +62,7 @@ Returns a single row:
 | `view_name` | VARCHAR | Name of the materialized view |
 | `refresh_interval` | BIGINT | Configured interval in seconds (NULL if manual) |
 | `last_refresh` | TIMESTAMP | Earliest source watermark, `MIN(last_update)` in `openivm_delta_tables` |
-| `next_refresh` | TIMESTAMP | Estimated next refresh (last_refresh + interval) |
+| `next_refresh` | TIMESTAMP | Estimated next refresh: the effective interval after `last_refresh`, or after the daemon's last refresh of the view when that refresh found no changes and left `last_refresh` unchanged |
 | `status` | VARCHAR | `idle`, `refreshing` while the daemon runs this view, or `failed` after a scheduled attempt fails |
 | `effective_interval` | BIGINT | Current interval after backoff (same as configured if no backoff) |
 | `refresh_strategy` | VARCHAR | Stored refresh type, such as `aggregate_group`, `window_partition`, or `full_refresh` |
@@ -73,7 +73,7 @@ scheduled refresh, a later refresh that advances the view's watermark, or a daem
 
 ## Adaptive backoff
 
-When a refresh takes longer than its interval (e.g., a 3-minute refresh on a 1-minute interval), the daemon doubles the effective interval to avoid running continuously. The effective interval is capped at 24 hours and resets when a refresh completes within the interval.
+When a refresh takes longer than its interval (e.g., a 3-minute refresh on a 1-minute interval), the daemon doubles the effective interval to avoid running continuously. Doubling stops at 24 hours (a configured interval above that is never shortened), and the backoff resets when a refresh completes within the interval.
 
 ```
 Warning: refresh of 'mv_sales' took 185s (interval: 60s).
@@ -82,7 +82,7 @@ Increasing effective interval to 120s. Set openivm_adaptive_backoff = false to d
 
 The comparison uses the configured interval: a refresh slower than `refresh_interval` doubles the effective interval again, and a refresh that finishes within it clears the backoff.
 
-Backoff is runtime-only — the configured `refresh_interval` in metadata is never modified. Restarting the database or the daemon resets all backoffs. The daemon reads this setting on each wake-up; disable with:
+Backoff is runtime-only — the configured `refresh_interval` in metadata is never modified. Restarting the database or the daemon resets all backoffs. The daemon reads this setting on each wake-up and clears existing backoffs when it is off; disable with:
 
 ```sql
 SET GLOBAL openivm_adaptive_backoff = false;
