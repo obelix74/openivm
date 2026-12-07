@@ -105,6 +105,32 @@ static MaterializedViewTarget ResolveExistingMaterializedViewTarget(ClientContex
 	return target;
 }
 
+static bool IsJoinTreeNode(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
+}
+
+// Counts the inputs of the join tree rooted at op, as the delta join rule flattens it into terms.
+static idx_t CountJoinTreeLeaves(const LogicalOperator &op) {
+	if (!IsJoinTreeNode(op)) {
+		return 1;
+	}
+	idx_t leaves = 0;
+	for (auto &child : op.children) {
+		leaves += CountJoinTreeLeaves(*child);
+	}
+	return leaves;
+}
+
+// The largest join tree anywhere in the plan, counted in inputs.
+static idx_t MaxJoinTreeLeaves(const LogicalOperator &op) {
+	idx_t result = IsJoinTreeNode(op) ? CountJoinTreeLeaves(op) : 0;
+	for (auto &child : op.children) {
+		result = MaxValue(result, MaxJoinTreeLeaves(*child));
+	}
+	return result;
+}
+
 static vector<RefreshMetadata::GroupRecomputeSourceOccurrence>
 BuildGroupRecomputeSourceOccurrences(const CreateMVPlanFacts &facts) {
 	vector<RefreshMetadata::GroupRecomputeSourceOccurrence> occurrences;
@@ -483,7 +509,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// write-write conflict that still reaches the physical CREATE is translated by the lifecycle
 		// executor (parser_ddl.cpp).
 		if (already_exists) {
-			throw CatalogException("materialized view \"%s\" already exists in \"%s\".\"%s\"", sql_view_name,
+			// Name what actually holds the name: a table, a plain view, or a materialized view.
+			string kind = "materialized view";
+			auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, view_target_catalog,
+			                                   view_target_schema, sql_view_name);
+			if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+				kind = "table";
+			} else if (entry && entry->type == CatalogType::VIEW_ENTRY &&
+			           RefreshMetadata(con)
+			               .FindViewKey(view_target_catalog, view_target_schema, sql_view_name)
+			               .empty()) {
+				kind = "view";
+			}
+			throw CatalogException("%s \"%s\" already exists in \"%s\".\"%s\"", kind, sql_view_name,
 			                       view_target_catalog, view_target_schema);
 		}
 	}
@@ -1226,6 +1264,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
 	                              topk_window_partitions);
 	RefreshType refresh_type = view_model.type;
+	// Refresh rewrites each join tree into per-input delta terms and supports at most MAX_JOIN_TABLES inputs.
+	// Reject a larger join here rather than accept a view whose every refresh would fail.
+	if (refresh_type != RefreshType::FULL_REFRESH && facts.root) {
+		auto join_inputs = MaxJoinTreeLeaves(*facts.root);
+		if (join_inputs > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
+			throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and incremental "
+			                              "maintenance supports at most %llu tables per join",
+			                              sql_view_name, join_inputs, openivm::MAX_JOIN_TABLES);
+		}
+	}
 	// A window over a nested top-k keeps the LPTS SQL with its totalized order and hidden keys.
 	const bool ducklake_backed_window =
 	    refresh_type == RefreshType::WINDOW_PARTITION && (target_is_ducklake || !facts.ducklake_table_info.empty());
