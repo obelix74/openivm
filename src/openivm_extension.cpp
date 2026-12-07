@@ -15,6 +15,7 @@
 #include "upsert/refresh_internal.hpp"
 
 #include "duckdb/common/enums/catalog_type.hpp"
+#include <algorithm>
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/function/pragma_function.hpp"
 #include "duckdb/main/connection.hpp"
@@ -65,6 +66,24 @@ static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context,
 static void ComputeDeltaFunction(ClientContext &, TableFunctionInput &, DataChunk &) {
 }
 
+static void ValidateOneOf(const char *name, const vector<string> &allowed, Value &parameter) {
+	auto value = parameter.IsNull() ? string() : StringUtil::Lower(parameter.ToString());
+	if (std::find(allowed.begin(), allowed.end(), value) == allowed.end()) {
+		throw InvalidInputException("Invalid %s '%s': expected one of %s", name,
+		                            parameter.IsNull() ? "NULL" : parameter.ToString(),
+		                            StringUtil::Join(allowed, ", "));
+	}
+	parameter = Value(value);
+}
+
+static void ValidateCascadeRefresh(ClientContext &, SetScope, Value &parameter) {
+	ValidateOneOf("openivm_cascade_refresh", {"off", "upstream", "downstream", "both"}, parameter);
+}
+
+static void ValidatePredicateOracle(ClientContext &, SetScope, Value &parameter) {
+	ValidateOneOf("openivm_predicate_oracle", {"syntactic", "interval", "sat"}, parameter);
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
 	auto &instance = loader.GetDatabaseInstance();
 	auto &db_config = duckdb::DBConfig::GetConfig(instance);
@@ -91,14 +110,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_files_path", "path for compiled SQL reference files", LogicalType::VARCHAR, Value()},
 	    {"openivm_adaptive_refresh", "experimental: enable adaptive cost model (when off, always use IVM)",
 	     LogicalType::BOOLEAN, off},
-	    {"openivm_cascade_refresh", "cascade mode: off, upstream, downstream, or both", LogicalType::VARCHAR,
-	     Value("downstream")},
 	    {"openivm_adaptive_backoff", "auto-increase refresh interval when refresh takes longer than the interval",
 	     LogicalType::BOOLEAN, on},
-	    {openivm::METADATA_LEASE_SETTING,
-	     "seconds a client of a remote metadata catalog owns a view's refresh before another client may take it over "
-	     "(renewed while the refresh runs)",
-	     LogicalType::BIGINT, Value::BIGINT(600)},
 	    {openivm::TEST_FAIL_POINT_SETTING,
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
 	     "before_data_commit, after_data_commit), a failing data statement (data_statement_error), a lease takeover "
@@ -156,9 +169,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    {"openivm_stateful_auxstate",
 	     "use persisted auxiliary state for stateful operators such as COUNT(DISTINCT) instead of GROUP_RECOMPUTE",
 	     LogicalType::BOOLEAN, off},
-	    // Learned cost model
-	    {"openivm_cost_decay", "decay factor for learned cost model regression (0.0-1.0, higher = slower adaptation)",
-	     LogicalType::DOUBLE, Value::DOUBLE(0.9)},
 	    {"openivm_profile_refresh", "record per-step materialized view refresh timings", LogicalType::BOOLEAN, off},
 	    {"openivm_archive_compiled_sql", "archive executed CREATE and refresh SQL in metadata tables",
 	     LogicalType::BOOLEAN, off},
@@ -177,6 +187,27 @@ static void LoadInternal(ExtensionLoader &loader) {
 	for (auto &option : plain_options) {
 		db_config.AddExtensionOption(option.name, option.description, option.type, option.default_value);
 	}
+
+	// Enum and range options reject bad values at SET time, so a typo cannot silently change behavior.
+	db_config.AddExtensionOption("openivm_cascade_refresh", "cascade mode: off, upstream, downstream, or both",
+	                             LogicalType::VARCHAR, Value("downstream"), ValidateCascadeRefresh);
+	db_config.AddExtensionOption("openivm_cost_decay",
+	                             "decay factor for learned cost model regression (0.0-1.0, higher = slower adaptation)",
+	                             LogicalType::DOUBLE, Value::DOUBLE(0.9), [](ClientContext &, SetScope, Value &value) {
+		                             auto decay = value.IsNull() ? -1.0 : value.GetValue<double>();
+		                             if (!(decay >= 0.0 && decay <= 1.0)) {
+			                             throw InvalidInputException("openivm_cost_decay must be between 0.0 and 1.0");
+		                             }
+	                             });
+	db_config.AddExtensionOption(openivm::METADATA_LEASE_SETTING,
+	                             "seconds a client of a remote metadata catalog owns a view's refresh before another "
+	                             "client may take it over (renewed while the refresh runs)",
+	                             LogicalType::BIGINT, Value::BIGINT(600), [](ClientContext &, SetScope, Value &value) {
+		                             if (value.IsNull() || value.GetValue<int64_t>() < 1) {
+			                             throw InvalidInputException("%s must be at least 1",
+			                                                         openivm::METADATA_LEASE_SETTING);
+		                             }
+	                             });
 
 	// 'auto' is the non-forcing mode: like 'incremental', it never forces a full recompute; adaptive
 	// IVM-vs-full selection is controlled separately by openivm_adaptive_refresh.
@@ -257,10 +288,28 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_predicate_oracle",
 	                             "predicate implication oracle: 'syntactic', 'interval' (default), or 'sat' (stub)",
-	                             LogicalType::VARCHAR, Value("interval"));
-	db_config.AddExtensionOption("openivm_match_strategies",
-	                             "allowed strategies (csv): 'tier1','tier2','tier3','partial','full' or 'all'",
-	                             LogicalType::VARCHAR, Value("all"));
+	                             LogicalType::VARCHAR, Value("interval"), ValidatePredicateOracle);
+	db_config.AddExtensionOption(
+	    "openivm_match_strategies", "allowed strategies (csv): 'tier1','tier2','tier3','partial','full' or 'all'",
+	    LogicalType::VARCHAR, Value("all"), [](ClientContext &, SetScope, Value &parameter) {
+		    const vector<string> allowed = {"tier1", "tier2", "tier3", "partial", "full", "all"};
+		    auto csv = parameter.IsNull() ? string() : StringUtil::Lower(parameter.ToString());
+		    vector<string> strategies;
+		    for (auto &item : StringUtil::Split(csv, ',')) {
+			    auto strategy = item;
+			    StringUtil::Trim(strategy);
+			    if (std::find(allowed.begin(), allowed.end(), strategy) == allowed.end()) {
+				    throw InvalidInputException("Invalid openivm_match_strategies entry '%s': expected a "
+				                                "comma-separated list of %s",
+				                                strategy, StringUtil::Join(allowed, ", "));
+			    }
+			    strategies.push_back(strategy);
+		    }
+		    if (strategies.empty()) {
+			    throw InvalidInputException("openivm_match_strategies must list at least one strategy");
+		    }
+		    parameter = Value(StringUtil::Join(strategies, ","));
+	    });
 	db_config.AddExtensionOption("openivm_match_estimate_ttl_ms",
 	                             "max staleness (ms) for cached pending-delta-row estimate before refresh",
 	                             LogicalType::BIGINT, Value::BIGINT(5000));
@@ -364,6 +413,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(PragmaFunction::PragmaCall(
 	    "openivm_files",
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
+		    SqlUtils::RequireNonNullArguments(parameters.values, "openivm_files");
 		    auto view_name = StringValue::Get(parameters.values[0]);
 		    Connection con(*context.db);
 		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
@@ -404,13 +454,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(PragmaFunction::PragmaCall(
 	    "refresh_status",
 	    [](ClientContext &context, const FunctionParameters &parameters) -> string {
+		    SqlUtils::RequireNonNullArguments(parameters.values, "refresh_status");
 		    string view_name = StringValue::Get(parameters.values[0]);
 		    Connection con(*context.db.get());
 		    view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;
 		    RefreshMetadata metadata(con);
 
 		    auto interval = metadata.GetRefreshInterval(view_name);
-		    string interval_str = interval > 0 ? to_string(interval) : "NULL";
+		    // Typed NULLs keep the column types documented in automatic-refresh.md for manual views too.
+		    string interval_str = interval > 0 ? to_string(interval) + "::BIGINT" : "NULL::BIGINT";
 
 		    // Get the earliest last_update across all delta tables for this view
 		    auto last_update_result = con.Query("SELECT MIN(last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
@@ -419,12 +471,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    if (!last_update_result->HasError() && last_update_result->RowCount() > 0) {
 			    watermark = last_update_result->Collection().GetValue(0, 0);
 		    }
-		    string last_refresh = "NULL";
-		    string next_refresh = "NULL";
+		    string last_refresh = "NULL::TIMESTAMP";
+		    string next_refresh = "NULL::TIMESTAMP";
 		    if (!watermark.IsNull()) {
-			    last_refresh = "'" + watermark.ToString() + "'";
+			    last_refresh = Value(watermark.ToString()).ToSQLString() + "::TIMESTAMP";
 			    if (interval > 0) {
-				    next_refresh = last_refresh + "::TIMESTAMP + INTERVAL '" + to_string(interval) + " seconds'";
+				    next_refresh = last_refresh + " + INTERVAL '" + to_string(interval) + " seconds'";
 			    }
 		    }
 
@@ -445,7 +497,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 				    status = "'refreshing'";
 			    }
 			    if (scheduled.effective_interval > 0) {
-				    effective_interval = to_string(scheduled.effective_interval);
+				    effective_interval = to_string(scheduled.effective_interval) + "::BIGINT";
 			    }
 		    }
 

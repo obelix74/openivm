@@ -1667,6 +1667,8 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 static string RefreshQuery(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	if (pipeline) {
 		PipelineTargets(parameters);
+	} else {
+		SqlUtils::RequireNonNullArguments(parameters.values, "refresh");
 	}
 	if (context.transaction.IsAutoCommit()) {
 		MutationLockGuard mutation_guard(context);

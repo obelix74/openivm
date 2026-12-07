@@ -107,6 +107,21 @@ static MaterializedViewTarget ResolveMaterializedViewTarget(ClientContext &conte
 	return {components[0], components[1], components[2], true};
 }
 
+// ALTER targets an existing view, so an unqualified name follows the search path like SELECT and DROP,
+// instead of naming the first schema on the path as CREATE does.
+static MaterializedViewTarget ResolveExistingMaterializedViewTarget(ClientContext &context, const string &target_name) {
+	auto target = ResolveMaterializedViewTarget(context, target_name);
+	if (target.qualified) {
+		return target;
+	}
+	auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, string(), string(), target.view_name);
+	if (entry) {
+		target.catalog_name = entry->ParentCatalog().GetName().GetIdentifierName();
+		target.schema_name = entry->ParentSchema().name.GetIdentifierName();
+	}
+	return target;
+}
+
 static vector<RefreshMetadata::GroupRecomputeSourceOccurrence>
 BuildGroupRecomputeSourceOccurrences(const CreateMVPlanFacts &facts) {
 	vector<RefreshMetadata::GroupRecomputeSourceOccurrence> occurrences;
@@ -223,7 +238,7 @@ static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &contex
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
-	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
+	auto target = ResolveExistingMaterializedViewTarget(context, parse_data_ref.target_name);
 	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, false);
 	Connection con(*context.db);
 	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);

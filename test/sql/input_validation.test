@@ -1,0 +1,281 @@
+# name: test/sql/input_validation.test
+# description: OpenIVM rejects invalid settings, REFRESH EVERY intervals and pragma arguments with clear errors
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+
+statement ok
+CREATE TABLE t(k INT);
+
+# ==========================================
+# Enum and range settings (#315)
+# ==========================================
+
+statement error
+SET openivm_cascade_refresh = 'dowsntream';
+----
+Invalid openivm_cascade_refresh 'dowsntream': expected one of off, upstream, downstream, both
+
+statement ok
+SET openivm_cascade_refresh = 'BOTH';
+
+query I
+SELECT current_setting('openivm_cascade_refresh');
+----
+both
+
+statement ok
+RESET openivm_cascade_refresh;
+
+statement error
+SET openivm_cost_decay = 5;
+----
+openivm_cost_decay must be between 0.0 and 1.0
+
+statement error
+SET openivm_cost_decay = -1;
+----
+openivm_cost_decay must be between 0.0 and 1.0
+
+statement ok
+SET openivm_cost_decay = 0.5;
+
+statement error
+SET openivm_predicate_oracle = 'bogus';
+----
+expected one of syntactic, interval, sat
+
+statement ok
+SET openivm_predicate_oracle = 'syntactic';
+
+statement error
+SET openivm_match_strategies = 'bogus';
+----
+Invalid openivm_match_strategies entry 'bogus'
+
+statement error
+SET openivm_match_strategies = '';
+----
+openivm_match_strategies must list at least one strategy
+
+statement ok
+SET openivm_match_strategies = 'Tier1, partial';
+
+query I
+SELECT current_setting('openivm_match_strategies');
+----
+tier1,partial
+
+statement error
+SET openivm_metadata_lease_seconds = -1;
+----
+openivm_metadata_lease_seconds must be at least 1
+
+statement error
+SET openivm_metadata_lease_seconds = 0;
+----
+openivm_metadata_lease_seconds must be at least 1
+
+statement ok
+SET openivm_metadata_lease_seconds = 30;
+
+# A rejected cascade typo leaves the default downstream cascade in force.
+statement ok
+CREATE TABLE s(k INT, v INT);
+
+statement ok
+INSERT INTO s VALUES (1, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW p AS SELECT k, SUM(v) AS t FROM s GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW c AS SELECT k, t FROM p WHERE t > 0;
+
+statement error
+SET openivm_cascade_refresh = 'dowsntream';
+----
+Invalid openivm_cascade_refresh
+
+statement ok
+INSERT INTO s VALUES (1, 5), (2, 7);
+
+statement ok
+DELETE FROM s WHERE k = 1 AND v = 10;
+
+statement ok
+PRAGMA refresh('p');
+
+query I
+SELECT count(*) FROM (SELECT * FROM c EXCEPT ALL SELECT k, t FROM (SELECT k, SUM(v) AS t FROM s GROUP BY k) WHERE t > 0);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k, t FROM (SELECT k, SUM(v) AS t FROM s GROUP BY k) WHERE t > 0 EXCEPT ALL SELECT * FROM c);
+----
+0
+
+# ==========================================
+# REFRESH EVERY bounds (#311)
+# ==========================================
+
+statement error
+CREATE MATERIALIZED VIEW r_huge_minutes REFRESH EVERY '99999999999999999999 minutes' AS SELECT k FROM t;
+----
+REFRESH EVERY interval is too large
+
+statement error
+CREATE MATERIALIZED VIEW r_overflow_days REFRESH EVERY '999999999999999 days' AS SELECT k FROM t;
+----
+REFRESH EVERY interval is too large
+
+statement error
+CREATE MATERIALIZED VIEW r_over_max REFRESH EVERY '36501 days' AS SELECT k FROM t;
+----
+REFRESH EVERY interval is too large: '36501 days' (maximum 36500 days)
+
+statement error
+CREATE MATERIALIZED VIEW r_zero REFRESH EVERY '000 minutes' AS SELECT k FROM t;
+----
+must be a positive number
+
+statement ok
+CREATE MATERIALIZED VIEW r_max REFRESH EVERY '36500 days' AS SELECT k FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW r_padded REFRESH EVERY '0005 minutes' AS SELECT k FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW r_manual AS SELECT k FROM t;
+
+# ALTER with an out-of-range interval keeps the existing schedule.
+statement error
+ALTER MATERIALIZED VIEW r_padded SET REFRESH EVERY '999999999999999 days';
+----
+REFRESH EVERY interval is too large
+
+query II
+SELECT view_sql_name, refresh_interval FROM openivm_views WHERE view_sql_name LIKE 'r\_%' ESCAPE '\' ORDER BY 1;
+----
+r_manual	NULL
+r_max	3153600000
+r_padded	300
+
+# The longest accepted interval still yields a next_refresh (last_refresh + interval).
+statement ok
+PRAGMA refresh_status('r_max');
+
+statement ok
+PRAGMA refresh_status('r_manual');
+
+# ==========================================
+# NULL pragma arguments (#314)
+# ==========================================
+
+statement error
+PRAGMA refresh(NULL);
+----
+PRAGMA refresh does not accept NULL arguments
+
+statement error
+PRAGMA refresh_status(NULL);
+----
+PRAGMA refresh_status does not accept NULL arguments
+
+statement error
+PRAGMA refresh_cost(NULL);
+----
+PRAGMA refresh_cost does not accept NULL arguments
+
+statement error
+PRAGMA refresh_history(NULL);
+----
+PRAGMA refresh_history does not accept NULL arguments
+
+statement error
+PRAGMA openivm_files(NULL);
+----
+PRAGMA openivm_files does not accept NULL arguments
+
+statement error
+PRAGMA refresh_options('memory', NULL, 'p');
+----
+PRAGMA refresh does not accept NULL arguments
+
+# ==========================================
+# ALTER MATERIALIZED VIEW follows search_path (#312)
+# ==========================================
+
+statement ok
+CREATE SCHEMA sp;
+
+statement ok
+CREATE TABLE sp.src(k INT, v INT);
+
+statement ok
+INSERT INTO sp.src VALUES (1, 1);
+
+# Created in main; the schema below comes first on the search path.
+statement ok
+CREATE MATERIALIZED VIEW x AS SELECT k FROM sp.src;
+
+statement ok
+SET search_path='sp,main';
+
+statement ok
+ALTER MATERIALIZED VIEW x SET REFRESH EVERY '7 minutes';
+
+query III
+SELECT view_sql_name, view_schema, refresh_interval FROM openivm_views WHERE view_sql_name = 'x';
+----
+x	main	420
+
+statement ok
+ALTER MATERIALIZED VIEW x SET REFRESH MANUAL;
+
+query I
+SELECT refresh_interval FROM openivm_views WHERE view_sql_name = 'x';
+----
+NULL
+
+statement ok
+INSERT INTO sp.src VALUES (2, 2);
+
+statement ok
+PRAGMA refresh('x');
+
+query I
+SELECT count(*) FROM (SELECT * FROM x EXCEPT ALL SELECT k FROM sp.src);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT k FROM sp.src EXCEPT ALL SELECT * FROM x);
+----
+0
+
+# A same-named MV earlier on the search path wins, as it does for SELECT.
+statement ok
+CREATE MATERIALIZED VIEW sp.x AS SELECT v AS k FROM sp.src;
+
+statement ok
+ALTER MATERIALIZED VIEW x SET REFRESH EVERY '9 minutes';
+
+query II
+SELECT view_schema, refresh_interval FROM openivm_views WHERE view_sql_name = 'x' ORDER BY 1;
+----
+main	NULL
+sp	540
+
+statement ok
+RESET search_path;
+
+# An unknown name still fails clearly.
+statement error
+ALTER MATERIALIZED VIEW does_not_exist SET REFRESH EVERY '7 minutes';
+----
+does not exist
