@@ -615,6 +615,19 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 		// tracked lookup above already holds the gate, so this never waits.
 		TransactionalMVLockState::Get(input.context).MarkOwnershipMetadataWrite();
 
+		// The hidden delta table already carries these columns; name the reservation instead of the clash.
+		string new_column;
+		if (alter_info->alter_table_type == AlterTableType::ADD_COLUMN) {
+			new_column = alter_info->Cast<AddColumnInfo>().new_column.Name().GetIdentifierName();
+		} else if (alter_info->alter_table_type == AlterTableType::RENAME_COLUMN) {
+			new_column = alter_info->Cast<RenameColumnInfo>().new_name.GetIdentifierName();
+		}
+		if (StringUtil::CIEquals(new_column, openivm::MULTIPLICITY_COL) ||
+		    StringUtil::CIEquals(new_column, openivm::TIMESTAMP_COL)) {
+			throw CatalogException("Cannot name a column '%s' on IVM-tracked source '%s': the name is reserved for "
+			                       "OpenIVM change tracking",
+			                       new_column, SqlUtils::FullName(source_locus.first, source_locus.second, table_name));
+		}
 		switch (alter_info->alter_table_type) {
 		case AlterTableType::RENAME_TABLE:
 		case AlterTableType::ALTER_COLUMN_TYPE:
