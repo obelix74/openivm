@@ -1570,8 +1570,12 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 	auto metadata_location = RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	RefreshMetadata metadata(con);
 	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name);
-	// Before the first materialized view there is no metadata to search or to point the user at.
-	const bool has_metadata = !con.Query("SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " LIMIT 0")->HasError();
+	// Before the first materialized view there is no metadata to search or to point the user at. A missing
+	// view registry next to existing source metadata is damage, and keeps the detailed error below.
+	auto table_exists = [&](const char *table) {
+		return !con.Query("SELECT 1 FROM " + string(table) + " LIMIT 0")->HasError();
+	};
+	const bool has_metadata = table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
 	if (key.empty() && parts.size() == 1 && has_metadata) {
 		key = metadata.ResolveViewName(name, resolved.view_catalog_name, resolved.view_schema_name);
 		if (metadata.GetViewQuery(key).empty()) {
@@ -1602,6 +1606,11 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 		RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	}
 
+	if (key.empty()) {
+		// Views registered in another metadata location (openivm_metadata_catalog changed after they were
+		// created) get the same explanation as CREATE gives.
+		MetadataLocator::ValidateExclusive(con, metadata_location);
+	}
 	if (key.empty() && !has_metadata) {
 		throw CatalogException("Materialized view '%s' does not exist", view_name);
 	}

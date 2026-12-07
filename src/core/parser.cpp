@@ -6,6 +6,8 @@
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -1332,9 +1334,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
 	                              topk_window_partitions);
 	RefreshType refresh_type = view_model.type;
-	// Refresh rewrites each join tree into per-input delta terms and supports at most MAX_JOIN_TABLES inputs.
-	// Reject a larger join here rather than accept a view whose every refresh would fail.
-	if (refresh_type != RefreshType::FULL_REFRESH && facts.root) {
+	// These strategies rewrite each join tree into per-input delta terms, which supports at most MAX_JOIN_TABLES
+	// inputs. Reject a larger join here rather than accept a view whose every refresh would fail. Group and
+	// partition recompute derive affected keys without that rewrite and keep working for wider joins.
+	const bool delta_join_refresh =
+	    refresh_type == RefreshType::SIMPLE_PROJECTION || refresh_type == RefreshType::SIMPLE_AGGREGATE ||
+	    refresh_type == RefreshType::AGGREGATE_GROUP || refresh_type == RefreshType::AGGREGATE_HAVING;
+	if (delta_join_refresh && facts.root) {
 		auto join_inputs = MaxJoinTreeLeaves(*facts.root);
 		if (join_inputs > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
 			throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and incremental "
@@ -3279,6 +3285,61 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 	return drop_program.sql;
 }
 
+// Whether catalog.schema.name is the user-facing view of a registered materialized view.
+static bool IsRegisteredMaterializedView(ClientContext &context, const string &catalog, const string &schema,
+                                         const string &name) {
+	try {
+		Connection con(*context.db);
+		RefreshMetadata::UseCatalog(context, con, catalog);
+		if (auto metadata_state = TransactionalMVMetadataState::TryGet(context)) {
+			metadata_state->Apply(con);
+		}
+		return !RefreshMetadata(con).FindViewKey(catalog, schema, name).empty();
+	} catch (std::exception &) {
+		// No OpenIVM metadata for this catalog: no materialized view can own the name.
+		return false;
+	}
+}
+
+// Plain view DDL would change the user-facing view of a materialized view behind OpenIVM's metadata, which keys
+// refresh, capture and DROP by its name. Reject it and point to the materialized-view statements.
+static void RejectPlainViewDDLOnMaterializedView(ClientContext &context, LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_ALTER) {
+		auto &info = *plan.Cast<LogicalAlter>().info;
+		if (info.type != AlterType::ALTER_VIEW) {
+			return;
+		}
+		auto &name = info.GetQualifiedName();
+		auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, name.Catalog().GetIdentifierName(),
+		                                   name.Schema().GetIdentifierName(), name.Name().GetIdentifierName());
+		if (entry && IsRegisteredMaterializedView(context, entry->ParentCatalog().GetName().GetIdentifierName(),
+		                                          entry->ParentSchema().name.GetIdentifierName(),
+		                                          entry->name.GetIdentifierName())) {
+			throw CatalogException("Cannot ALTER VIEW '%s': it is a materialized view. Use ALTER MATERIALIZED VIEW, or "
+			                       "drop and recreate the materialized view under a new name.",
+			                       entry->name.GetIdentifierName());
+		}
+		return;
+	}
+	if (plan.type != LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+		return;
+	}
+	auto &create = plan.Cast<LogicalCreate>();
+	// Only native catalogs: a DuckLake CREATE OR REPLACE MATERIALIZED VIEW replaces its user-facing view with
+	// CREATE OR REPLACE VIEW in a staged helper program.
+	if (create.info->on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT || !create.schema ||
+	    !create.schema->ParentCatalog().IsDuckCatalog()) {
+		return;
+	}
+	auto name = create.info->GetQualifiedName().Name().GetIdentifierName();
+	if (IsRegisteredMaterializedView(context, create.schema->ParentCatalog().GetName().GetIdentifierName(),
+	                                 create.schema->name.GetIdentifierName(), name)) {
+		throw CatalogException("Cannot CREATE OR REPLACE VIEW '%s': it is a materialized view. Use CREATE OR REPLACE "
+		                       "MATERIALIZED VIEW, or DROP MATERIALIZED VIEW first.",
+		                       name);
+	}
+}
+
 // The post-bind hook renders lifecycle SQL after earlier client statements have
 // executed. Each generated statement binds after the preceding step finishes.
 void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
@@ -3294,6 +3355,9 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
 			return;
 		}
+	}
+	if (statement.plan) {
+		RejectPlainViewDDLOnMaterializedView(input.context, *statement.plan);
 	}
 	if (!statement.plan || statement.plan->type != LogicalOperatorType::LOGICAL_DROP) {
 		return;
