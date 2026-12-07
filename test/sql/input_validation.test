@@ -7,6 +7,22 @@ require openivm
 statement ok
 SET openivm_disable_daemon=true;
 
+# Before the first materialized view exists, an unknown name gets the plain message (#314).
+statement error
+PRAGMA refresh('nope');
+----
+Catalog Error: Materialized view 'nope' does not exist
+
+statement error
+PRAGMA refresh_status('nope');
+----
+Catalog Error: Materialized view 'nope' does not exist
+
+statement error
+PRAGMA refresh_cost('nope');
+----
+Catalog Error: Materialized view 'nope' does not exist
+
 statement ok
 CREATE TABLE t(k INT);
 
@@ -552,3 +568,56 @@ statement error
 CREATE MATERIALIZED VIEW r_manual AS SELECT k FROM t;
 ----
 materialized view "r_manual" already exists
+
+# ==========================================
+# Temporary sources are rejected clearly (#314)
+# ==========================================
+
+statement ok
+CREATE TEMP TABLE temp_src(k INT);
+
+statement error
+CREATE MATERIALIZED VIEW mv_temp AS SELECT k FROM temp_src;
+----
+Cannot create materialized view 'mv_temp': it reads temporary table 'temp_src', and materialized views cannot read temporary tables
+
+statement error
+CREATE MATERIALIZED VIEW mv_temp_join AS SELECT t.k FROM t JOIN temp.main.temp_src USING (k);
+----
+it reads temporary table 'temp_src'
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name LIKE 'mv\_temp%' ESCAPE '\';
+----
+0
+
+# ==========================================
+# Messages name the view, not its internal key (#314)
+# ==========================================
+
+statement ok
+CREATE TABLE dep_src(k INT, v INT);
+
+statement ok
+INSERT INTO dep_src VALUES (1, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW dep_parent AS SELECT k, SUM(v) AS t FROM dep_src GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW dep_child AS SELECT k, t FROM dep_parent;
+
+statement error
+CREATE OR REPLACE MATERIALIZED VIEW dep_parent AS SELECT k, SUM(v) AS t, COUNT(*) AS n FROM dep_src GROUP BY k;
+----
+Cannot change the visible schema of materialized view 'dep_parent' while dependent views exist
+
+# Corrupt metadata reports the view name.
+statement ok
+UPDATE openivm_views SET type = 99 WHERE view_sql_name = 'dep_child';
+
+statement error
+PRAGMA refresh('dep_child');
+----
+Invalid refresh type 99 in IVM metadata for materialized view 'main.dep_child'
+

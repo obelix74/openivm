@@ -116,6 +116,9 @@ public:
 	string FindViewKey(const string &catalog, const string &schema, const string &name);
 	string GetViewSQLName(const string &view_key);
 	string AllocateViewKey(const string &catalog, const string &schema, const string &name);
+	//! "schema.view" decoded from an internal view key, for messages; any other name is returned unchanged.
+	//! Keys store lower-cased identifiers.
+	static string KeyDisplayName(const string &view_key);
 
 	// Returns true if the given table name is NOT a tracked materialized view.
 	// (i.e., it's a base table that should have its deltas captured)

@@ -776,6 +776,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	unordered_set<string> table_names;
 	for (const auto &entry : facts.source_table_info) {
+		// Temporary tables live only in one connection; change capture and refresh run on others.
+		if (StringUtil::CIEquals(entry.second.catalog_name, TEMP_CATALOG)) {
+			throw BinderException("Cannot create materialized view '%s': it reads temporary table '%s', and "
+			                      "materialized views cannot read temporary tables",
+			                      sql_view_name, entry.second.table_name);
+		}
 		table_names.insert(entry.second.table_name);
 	}
 	if (remote_metadata && !table_names.empty()) {
@@ -1544,7 +1550,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		const auto &public_types = restore_public_window_names ? original_output_types : new_visible_types;
 		if (old_public_names != public_names || old_public_types != public_types) {
 			throw BinderException(
-			    "Cannot change the visible schema of materialized view '%s' while dependent views exist", view_name);
+			    "Cannot change the visible schema of materialized view '%s' while dependent views exist",
+			    sql_view_name);
 		}
 		if (new_visible != old_visible || old_public_names != old_visible) {
 			replacement_public_names = std::move(old_public_names);
