@@ -201,6 +201,11 @@ public:
 
 	/// Parse a REFRESH EVERY interval string (e.g. "5 minutes", "2 hours") into seconds.
 	/// Returns -1 if no interval clause found. Throws on invalid format or < 60 seconds.
+	//! Rejects NULL positional arguments of an OpenIVM pragma with an invalid-input error.
+	static void RequireNonNullArguments(const vector<Value> &values, const string &pragma_name);
+	//! Longest accepted REFRESH EVERY interval: 100 years.
+	static constexpr int64_t MAX_REFRESH_INTERVAL_SECONDS = 36500LL * 86400;
+	//! Parses a REFRESH EVERY interval into seconds; rejects non-positive and too-large intervals.
 	static int64_t ParseRefreshInterval(const string &interval_str);
 
 	/// Quote an identifier for safe use in generated SQL (handles reserved words and special chars).

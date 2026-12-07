@@ -16,7 +16,7 @@ CREATE MATERIALIZED VIEW mv AS
     FROM sales GROUP BY region;
 ```
 
-Supported intervals: `N minutes` (also `minute`, `min`), `N hours` (`hour`), `N days` (`day`), with `N` a positive integer. Minimum is 1 minute.
+Supported intervals: `N minutes` (also `minute`, `min`), `N hours` (`hour`), `N days` (`day`), with `N` a positive integer. Minimum is 1 minute, maximum 36500 days (100 years). An unqualified name in `ALTER MATERIALIZED VIEW` follows `search_path`, like `SELECT` and `DROP`.
 
 Change or remove the schedule of an existing view with `ALTER MATERIALIZED VIEW`:
 
