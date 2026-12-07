@@ -1570,7 +1570,9 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 	auto metadata_location = RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	RefreshMetadata metadata(con);
 	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name);
-	if (key.empty() && parts.size() == 1) {
+	// Before the first materialized view there is no metadata to search or to point the user at.
+	const bool has_metadata = !con.Query("SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " LIMIT 0")->HasError();
+	if (key.empty() && parts.size() == 1 && has_metadata) {
 		key = metadata.ResolveViewName(name, resolved.view_catalog_name, resolved.view_schema_name);
 		if (metadata.GetViewQuery(key).empty()) {
 			key.clear();
@@ -1600,6 +1602,9 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 		RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	}
 
+	if (key.empty() && !has_metadata) {
+		throw CatalogException("Materialized view '%s' does not exist", view_name);
+	}
 	if (key.empty()) {
 		throw CatalogException("Materialized view '%s' does not exist in IVM metadata; check view_sql_name, "
 		                       "view_catalog and view_schema in %s",

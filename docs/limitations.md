@@ -202,6 +202,12 @@ other dialects.
   ordinary column and is allowed. A failed `CREATE OR REPLACE` leaves the existing view
   unchanged.
 
+- **Temporary tables and reserved column names.** A materialized view cannot read a
+  `TEMP` table: change capture and refresh run on other connections, which cannot see it.
+  A source column may not be named `openivm_multiplicity` or `openivm_timestamp`, the
+  columns OpenIVM appends to its change tables. `CREATE MATERIALIZED VIEW` rejects both,
+  and `ALTER TABLE` cannot add or rename a column to a reserved name on a tracked source.
+
 - **Schema evolution** is supported for `ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`
   on base tables. `RENAME TO` and `ALTER COLUMN TYPE` are rejected on tracked sources. Dropping a referenced column is
   blocked with an error. Renaming a referenced column rewrites stored MV SQL and refresh
