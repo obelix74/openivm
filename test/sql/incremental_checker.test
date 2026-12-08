@@ -840,3 +840,72 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# Unsupported aggregates over upstream MVs use the submitted SQL without
+# introducing a chain of generated CTEs (#325).
+statement ok
+CREATE TABLE large_query_source (k INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO large_query_source VALUES (1, 'a'), (1, 'b'), (2, 'c');
+
+statement ok
+CREATE MATERIALIZED VIEW mv_large_query_source AS FROM large_query_source;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_full_join_aggregate AS
+SELECT a.k, string_agg(a.v || b.v, ',' ORDER BY a.v, b.v) AS pairs
+FROM mv_large_query_source a
+JOIN (SELECT k, v FROM mv_large_query_source WHERE v <> 'c') b ON a.k = b.k
+GROUP BY a.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_large_query_source';
+----
+2
+
+query II
+SELECT type, starts_with(sql_string, 'WITH')::INT
+FROM openivm_views WHERE view_sql_name = 'mv_full_join_aggregate';
+----
+3	0
+
+statement ok
+CREATE VIEW expected_full_join_aggregate AS
+SELECT a.k, string_agg(a.v || b.v, ',' ORDER BY a.v, b.v) AS pairs
+FROM large_query_source a
+JOIN (SELECT k, v FROM large_query_source WHERE v <> 'c') b ON a.k = b.k
+GROUP BY a.k;
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_full_join_aggregate EXCEPT ALL FROM expected_full_join_aggregate)),
+    (SELECT COUNT(*) FROM (FROM expected_full_join_aggregate EXCEPT ALL FROM mv_full_join_aggregate));
+----
+0	0
+
+statement ok
+INSERT INTO large_query_source VALUES (1, 'd'), (2, 'e'), (NULL, 'f');
+
+statement ok
+UPDATE large_query_source SET v = 'g' WHERE v = 'd';
+
+statement ok
+DELETE FROM large_query_source WHERE v IN ('a', 'g');
+
+statement ok
+PRAGMA refresh('mv_large_query_source');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_large_query_source EXCEPT ALL FROM large_query_source)),
+    (SELECT COUNT(*) FROM (FROM large_query_source EXCEPT ALL FROM mv_large_query_source));
+----
+0	0
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_full_join_aggregate EXCEPT ALL FROM expected_full_join_aggregate)),
+    (SELECT COUNT(*) FROM (FROM expected_full_join_aggregate EXCEPT ALL FROM mv_full_join_aggregate));
+----
+0	0

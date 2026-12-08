@@ -608,6 +608,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		                        "output_cols=" + to_string(output_names.size()));
 
 		auto lpts_start = create_profile_now();
+		// A full refresh needs no incremental state. Keep unsupported plans out of the
+		// serializer, which can turn a wide query into a deep chain of generated CTEs.
+		const bool unsupported_plan =
+		    !post_rewrite_facts.analysis.incremental_compatible &&
+		    !BuildCreateMVPlanFacts(plan.get(), current_catalog).analysis.incremental_compatible;
+		const bool keep_original_sql = has_query_dependent_binding || unsupported_plan;
 		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
 		// Check the generated references before selecting it as the stored projection.
 		const bool check_join_selection_names =
@@ -636,7 +642,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			initial_load_ast = std::move(ast);
 			return sql;
 		};
-		if (post_rewrite_facts.analysis.found_distinct_on && !has_query_dependent_binding) {
+		if (post_rewrite_facts.analysis.found_distinct_on && !keep_original_sql) {
 			auto affected_plan = select_plan->Copy(context);
 			if (RemoveDistinctOnWinnerFilters(affected_plan)) {
 				group_recompute_affected_query = serialize_plan(affected_plan);
@@ -653,7 +659,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				OPENIVM_DEBUG_PRINT("[CREATE MV] LPTS fallback to original query: %s\n", view_query.c_str());
 			}
 		};
-		if (!has_query_dependent_binding) {
+		if (!keep_original_sql) {
 			try {
 				// Compaction is optional and may throw after consuming or partially
 				// rewriting its input. Run it on a candidate copy so fallback always
@@ -671,11 +677,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				serialize_original();
 			}
 		} else {
-			// DuckDB may fold CURRENT_DATE/CURRENT_TIMESTAMP during planning. The
-			// serialized plan would then freeze that value across full refreshes.
+			// Preserve query-dependent values such as CURRENT_DATE across refreshes.
 			view_query = original_view_query;
 			lpts_fallback = true;
-			OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding keeps original SQL: %s\n", view_query.c_str());
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Using original SQL without LPTS: %s\n", view_query.c_str());
 		}
 		if (PlanNeedsOriginalSqlForLpts(post_rewrite_facts)) {
 			view_query = original_view_query;
@@ -1066,7 +1071,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
-	if (analysis.found_distinct && !distinct_at_top && analysis.found_aggregation) {
+	if (analysis.incremental_compatible && analysis.found_distinct && !distinct_at_top && analysis.found_aggregation) {
 		// Inner DISTINCT under an aggregate. Two paths:
 		//   - `openivm_distinct_aux_state = true` AND single-source body → DISTINCT_INCREMENTAL.
 		//     Maintains per-DISTINCT-tuple count auxiliary state; on refresh emits ±1
