@@ -1,0 +1,177 @@
+# name: test/sql/refresh_reclassification.test
+# description: Upgrade previously full-refresh materialized views on refresh
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+CREATE TABLE s (id INT, k INT, v INT);
+INSERT INTO s VALUES (1, 10, 4), (2, 10, NULL), (3, 20, 6), (4, NULL, 7);
+CREATE VIEW expected AS SELECT k, SUM(v) AS total FROM s GROUP BY k;
+CREATE MATERIALIZED VIEW parent AS
+    SELECT k, SUM(v) AS total FROM s WHERE random() < 1 GROUP BY k;
+CREATE MATERIALIZED VIEW child AS SELECT k, total FROM parent;
+CREATE MATERIALIZED VIEW leaf AS SELECT k, total FROM child;
+
+# Simulate a previous compiler that stored only the visible aggregation result.
+statement ok
+UPDATE openivm_views
+SET reclassification_query = 'SELECT k, SUM(v) AS total FROM memory.main.s GROUP BY k',
+    classification_version = 'previous'
+WHERE view_sql_name = 'parent';
+
+statement ok
+CREATE TEMP TABLE original_parent AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'parent');
+
+statement ok
+SET openivm_refresh_mode = 'full';
+INSERT INTO s VALUES (5, 20, 8), (6, 40, 9);
+UPDATE s SET v = 11 WHERE id = 1;
+DELETE FROM s WHERE id IN (2, 6);
+PRAGMA refresh('parent');
+
+query IT
+SELECT type, classification_version FROM openivm_views WHERE view_sql_name = 'parent';
+----
+3	previous
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM parent)),
+       (SELECT COUNT(*) FROM (FROM child EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM child)),
+       (SELECT COUNT(*) FROM (FROM leaf EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM leaf));
+----
+0	0	0	0	0	0
+
+# The aggregate needs a rebuild to initialize its maintenance state.
+statement ok
+SET openivm_refresh_mode = 'incremental';
+INSERT INTO s VALUES (7, NULL, 2), (8, 20, 15);
+UPDATE s SET k = 20 WHERE id IN (1, 8);
+DELETE FROM s WHERE id IN (3, 8);
+PRAGMA refresh('parent');
+
+query II
+SELECT type, (d.table_oid <> (SELECT table_oid FROM original_parent))::INT
+FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+WHERE view_sql_name = 'parent';
+----
+0	1
+
+query II
+SELECT SUM(type)::INT, COUNT(*)::INT FROM openivm_views WHERE view_sql_name IN ('child', 'leaf');
+----
+4	2
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM parent)),
+       (SELECT COUNT(*) FROM (FROM child EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM child)),
+       (SELECT COUNT(*) FROM (FROM leaf EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM leaf));
+----
+0	0	0	0	0	0
+
+statement ok
+INSERT INTO s VALUES (9, 20, NULL), (10, NULL, 1);
+UPDATE s SET id = 11, v = 10 WHERE id IN (4, 10);
+DELETE FROM s WHERE id IN (1, 11);
+PRAGMA refresh('parent');
+
+query IIIIII
+SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM parent)),
+       (SELECT COUNT(*) FROM (FROM child EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM child)),
+       (SELECT COUNT(*) FROM (FROM leaf EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM leaf));
+----
+0	0	0	0	0	0
+
+# An older projection with the same physical layout can keep its pending deltas.
+statement ok
+CREATE MATERIALIZED VIEW projection AS SELECT id, k, v FROM s WHERE id > 0;
+UPDATE openivm_views
+SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    reclassification_query = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    classification_version = 'previous'
+WHERE view_sql_name = 'projection';
+CREATE TEMP TABLE original_projection AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'projection');
+
+statement ok
+INSERT INTO s VALUES (12, 20, NULL), (13, NULL, 1);
+UPDATE s SET v = 10 WHERE id IN (7, 12, 13);
+DELETE FROM s WHERE id IN (5, 13);
+PRAGMA refresh('projection');
+
+query II
+SELECT type, (d.table_oid = (SELECT table_oid FROM original_projection))::INT
+FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+WHERE view_sql_name = 'projection';
+----
+2	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM projection EXCEPT ALL SELECT id, k, v FROM s WHERE id > 0)),
+       (SELECT COUNT(*) FROM (SELECT id, k, v FROM s WHERE id > 0 EXCEPT ALL FROM projection));
+----
+0	0
+
+# A still-unsupported definition stays full and records the compiler that checked it.
+statement ok
+CREATE MATERIALIZED VIEW unsupported AS SELECT k, SUM(v) AS total FROM s WHERE random() < 1 GROUP BY k;
+UPDATE openivm_views SET classification_version = 'previous' WHERE view_sql_name = 'unsupported';
+INSERT INTO s VALUES (14, NULL, 15);
+PRAGMA refresh('unsupported');
+
+query II
+SELECT type, (classification_version = (
+    SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'openivm'
+))::INT FROM openivm_views WHERE view_sql_name = 'unsupported';
+----
+3	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM unsupported EXCEPT ALL FROM expected)),
+       (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM unsupported));
+----
+0	0
+
+# A failure while populating replacement data rolls back the native lifecycle
+# program. Refresh continues against the original definition and backing table.
+statement ok
+CREATE MATERIALIZED VIEW failing_upgrade AS SELECT id, k, v FROM s WHERE id > 0;
+UPDATE openivm_views
+SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    reclassification_query = 'SELECT id, k, CAST(CASE WHEN id = 15 THEN ''bad'' ELSE v::VARCHAR END AS INT) AS v FROM memory.main.s WHERE id > 0',
+    classification_version = 'previous'
+WHERE view_sql_name = 'failing_upgrade';
+CREATE TEMP TABLE original_failed_upgrade AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'failing_upgrade');
+INSERT INTO s VALUES (15, 20, 1), (16, NULL, 2);
+UPDATE s SET v = 12 WHERE id IN (7, 16);
+DELETE FROM s WHERE id IN (9, 16);
+PRAGMA refresh('failing_upgrade');
+
+query III
+SELECT type, (d.table_oid = (SELECT table_oid FROM original_failed_upgrade))::INT,
+       (classification_version = (SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'openivm'))::INT
+FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+WHERE view_sql_name = 'failing_upgrade';
+----
+3	1	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM failing_upgrade EXCEPT ALL SELECT id, k, v FROM s WHERE id > 0)),
+       (SELECT COUNT(*) FROM (SELECT id, k, v FROM s WHERE id > 0 EXCEPT ALL FROM failing_upgrade));
+----
+0	0
