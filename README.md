@@ -148,7 +148,6 @@ Many query shapes that cannot be maintained incrementally use [full refresh](doc
 |---------|------|---------|-------------|---------------|
 | `openivm_cascade_refresh` | VARCHAR | `downstream` | Cascade mode: `off`, `upstream`, `downstream`, `both` | [Pipelines](docs/refresh/pipelines.md) |
 | `openivm_refresh_mode` | VARCHAR | `incremental` | `full` forces recomputation. `incremental` and `auto` use incremental maintenance where supported | [Refresh strategies](docs/refresh/refresh-strategies.md) |
-| `openivm_in_place_upgrade` | BOOLEAN | `false` | Keep the backing table when reclassifying an eligible native projection | [Upgrading a full-refresh view](docs/refresh/refresh-strategies.md#upgrading-a-full-refresh-view) |
 | `openivm_disable_daemon` | BOOLEAN | `false` | Do not start the background refresh daemon at extension load; set later, the daemon skips its cycles | [Automatic refresh](docs/refresh/automatic-refresh.md) |
 | `openivm_daemon_wake_seconds` | BIGINT | `30` | Seconds between the refresh daemon's checks for due views | [Automatic refresh](docs/refresh/automatic-refresh.md) |
 | `openivm_profile_refresh` | BOOLEAN | `false` | Record per-step refresh timings in `openivm_refresh_profile` | [Automatic refresh](docs/refresh/automatic-refresh.md) |

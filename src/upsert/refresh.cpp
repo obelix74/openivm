@@ -20,6 +20,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/enums/catalog_type.hpp"
+#include "duckdb/common/printer.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
@@ -169,8 +170,9 @@ static bool WritesViewDelta(const string &statement, const string &view_name) {
 	return false;
 }
 
-static bool TryReclassifyView(ClientContext &context, RefreshMetadata &metadata, const MetadataLocation &location,
-                              const RefreshMetadata::ViewRecord &record, const string &catalog, const string &schema) {
+static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, RefreshMetadata &metadata,
+                              const MetadataLocation &location, const RefreshMetadata::ViewRecord &record,
+                              const string &catalog, const string &schema) {
 	auto classified = record.view.find("classification_version");
 	if (classified == record.view.end() || classified->second.IsNull() || !location.IsNative()) {
 		return false;
@@ -179,6 +181,10 @@ static bool TryReclassifyView(ClientContext &context, RefreshMetadata &metadata,
 	if (version.empty() || classified->second.GetValue<string>() == version ||
 	    metadata.GetViewType(record.view_name) != RefreshType::FULL_REFRESH ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
+		return false;
+	}
+	// Native upgrades need a single transaction for the backing data and metadata.
+	if (!StringUtil::CIEquals(location.catalog, catalog) && !metadata.IsDuckLakeCatalog(catalog)) {
 		return false;
 	}
 	// Run the lifecycle program before pinning source watermarks for this refresh.
@@ -191,26 +197,49 @@ static bool TryReclassifyView(ClientContext &context, RefreshMetadata &metadata,
 	auto query = record.view.find("reclassification_query");
 	auto original = query == record.view.end() || query->second.IsNull() ? metadata.GetViewQuery(record.view_name)
 	                                                                     : query->second.GetValue<string>();
-	Parser parser = Parser::GetBuiltinParser();
-	parser.ParseQuery("CREATE TABLE IF NOT EXISTS " + target + " AS " + original);
-	if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::CREATE_STATEMENT) {
-		throw InvalidInputException("Invalid stored definition for reclassifying materialized view %s", target);
+	ErrorData failure;
+	try {
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery("CREATE TABLE IF NOT EXISTS " + target + " AS " + original);
+		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::CREATE_STATEMENT) {
+			throw InvalidInputException("Invalid stored definition for reclassifying materialized view %s", target);
+		}
+		auto data = make_uniq<MaterializedViewParseData>(std::move(parser.statements.front()),
+		                                                 metadata.GetRefreshInterval(record.view_name));
+		data->target_name = target;
+		data->is_replace = true;
+		data->reclassify = true;
+		data->view_query = std::move(original);
+		data->original_query = "CREATE OR REPLACE MATERIALIZED VIEW " + target + " AS " + data->view_query;
+		auto statement = make_uniq<ExtensionStatement>(
+		    MaterializedViewParserExtension(MaterializedViewParserExtension::ParseCreateFunction,
+		                                    MaterializedViewParserExtension::PlanCreateFunction),
+		    std::move(data));
+		auto result = replacement.Query(std::move(statement));
+		if (!result->HasError()) {
+			return true;
+		}
+		failure = result->GetErrorObject();
+	} catch (const Exception &error) {
+		failure = ErrorData(error);
 	}
-	auto data = make_uniq<MaterializedViewParseData>(std::move(parser.statements.front()),
-	                                                 metadata.GetRefreshInterval(record.view_name));
-	data->target_name = target;
-	data->is_replace = true;
-	data->reclassify = true;
-	data->view_query = std::move(original);
-	data->original_query = "CREATE OR REPLACE MATERIALIZED VIEW " + target + " AS " + data->view_query;
-	auto statement = make_uniq<ExtensionStatement>(
-	    MaterializedViewParserExtension(MaterializedViewParserExtension::ParseCreateFunction,
-	                                    MaterializedViewParserExtension::PlanCreateFunction),
-	    std::move(data));
-	auto result = replacement.Query(std::move(statement));
-	if (result->HasError()) {
-		result->GetErrorObject().Throw("Could not reclassify materialized view " + target + ": ");
+	// Native replacement rolls back. A staged replacement can commit writes during publication.
+	const auto type = failure.Type();
+	if (ReclassificationState::Get(*replacement.context).publication_started) {
+		failure.Throw("Could not reclassify " + target + " after DuckLake replacement publication started: ");
 	}
+	if (Exception::InvalidatesDatabase(type) || type == ExceptionType::INTERRUPT ||
+	    type == ExceptionType::OUT_OF_MEMORY || type == ExceptionType::PERMISSION ||
+	    type == ExceptionType::DATA_CORRUPTION) {
+		failure.Throw("Could not reclassify materialized view " + target + ": ");
+	}
+	SqlUtils::QueryOrThrow(metadata_con,
+	                       "UPDATE " + location.Table(openivm::VIEWS_TABLE) +
+	                           " SET classification_version = " + Value(version).ToSQLString() + " WHERE " +
+	                           RefreshMetadata::ViewKeyPredicate(record.view_name),
+	                       "Could not record the reclassification attempt for %s: %s", target);
+	Printer::Print("Warning: could not upgrade materialized view " + target +
+	               ". OpenIVM will run a full refresh. Please report this error to OpenIVM: " + failure.RawMessage());
 	return true;
 }
 
@@ -243,7 +272,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// the view. The lease is re-entrant, so it nests under the one RefreshNodeWithHooks holds.
 	auto view_record = probe_meta.LoadView(vn);
 	if (allow_reclassification && view_record &&
-	    TryReclassifyView(context, probe_meta, metadata_location, *view_record, view_catalog_name, view_schema_name)) {
+	    TryReclassifyView(context, probe_con, probe_meta, metadata_location, *view_record, view_catalog_name,
+	                      view_schema_name)) {
 		view_record = probe_meta.LoadView(vn);
 	}
 	// Served from the record rather than another metadata read.

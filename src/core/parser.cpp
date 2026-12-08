@@ -1261,8 +1261,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// A state-free projection can keep its data and the exact watermark at which it was built.
 		bool reuse_storage = false;
 		if (refresh_type == RefreshType::SIMPLE_PROJECTION && !target_is_ducklake && !metadata_spans_databases &&
-		    SqlUtils::GetBoolSetting(context, "openivm_in_place_upgrade", false) && !replaced_shared_storage &&
-		    replaced_sources.size() == 1 && facts.source_table_info.size() == 1 &&
+		    !replaced_shared_storage && replaced_sources.size() == 1 && facts.source_table_info.size() == 1 &&
 		    facts.source_occurrences.size() == 1 && time_travel_pins.Empty() && top_k_suffix.empty() &&
 		    output_names.size() == visible_output_count && metadata.GetViewQuery(view_name) == original_view_query &&
 		    std::all_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](const auto &node) {
@@ -1998,6 +1997,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// DuckDB cannot make the DuckLake objects and native metadata atomic
 		// together. Materialize the expensive replacement under an unpublished
 		// name first; CREATE OR REPLACE publishes it only after the query succeeds.
+		if (parse_data_ref.reclassify) {
+			ddl.emplace_back(OPENIVM_DDL_RECLASSIFICATION_PUBLISH);
+		}
 		for (auto &entry : staged_aux_tables) {
 			ddl.push_back("create or replace table " + entry.second + " as select * from " + entry.first);
 			ddl.push_back("drop table " + entry.first);
@@ -2405,7 +2407,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	for (size_t i = 0; i < ddl.size(); i++) {
 		if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX) ||
-		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX)) {
+		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
+		    ddl[i] == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
 			continue;
 		}
 		string executor_note;

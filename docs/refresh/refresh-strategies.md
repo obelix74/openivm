@@ -46,13 +46,17 @@ reclassification. If the new compiler supports incremental maintenance and prese
 visible schema, the refresh rebuilds the view automatically, including its initial
 maintenance state. A view that still requires full refresh is checked once per version.
 
-`SET openivm_in_place_upgrade = true` lets an eligible single-source native projection
-keep its backing table and pending deltas when its query and layout already match the new
-plan. The default is `false`. Other eligible views use the same rebuild as
-`CREATE OR REPLACE MATERIALIZED VIEW`. In a chain, the normal downstream cascade applies
-the rebuilt parent's output changes to its descendants.
+An eligible single-source native projection keeps its backing table and pending deltas
+when its query and layout already match the new plan. Other eligible views use the same
+rebuild as `CREATE OR REPLACE MATERIALIZED VIEW`. In a chain, the normal downstream
+cascade applies the rebuilt parent's output changes to its descendants.
 
-Automatic reclassification covers views with native OpenIVM metadata and no refresh hooks.
+If an upgrade fails and the original view is intact, OpenIVM emits a warning, records the
+attempt for the current version, and runs a full refresh. An error after DuckLake replacement
+publication starts reaches the caller because the old backing state may have changed.
+
+Automatic reclassification covers native MVs with metadata in the same database and
+DuckLake MVs with native metadata. It applies to views without refresh hooks.
 DuckLake snapshot-published views keep their existing refresh strategy. Views created before
 OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 

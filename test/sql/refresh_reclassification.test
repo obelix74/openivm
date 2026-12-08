@@ -48,9 +48,8 @@ SELECT (SELECT COUNT(*) FROM (FROM parent EXCEPT ALL FROM expected)),
 ----
 0	0	0	0	0	0
 
-# The flag prefers in-place upgrades, but an aggregate still needs a rebuild.
+# The aggregate needs a rebuild to initialize its maintenance state.
 statement ok
-SET openivm_in_place_upgrade = true;
 SET openivm_refresh_mode = 'incremental';
 INSERT INTO s VALUES (7, NULL, 2), (8, 20, 15);
 UPDATE s SET k = 20 WHERE id IN (1, 8);
@@ -143,5 +142,36 @@ SELECT type, (classification_version = (
 query II
 SELECT (SELECT COUNT(*) FROM (FROM unsupported EXCEPT ALL FROM expected)),
        (SELECT COUNT(*) FROM (FROM expected EXCEPT ALL FROM unsupported));
+----
+0	0
+
+# A failure while populating replacement data rolls back the native lifecycle
+# program. Refresh continues against the original definition and backing table.
+statement ok
+CREATE MATERIALIZED VIEW failing_upgrade AS SELECT id, k, v FROM s WHERE id > 0;
+UPDATE openivm_views
+SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
+    reclassification_query = 'SELECT id, k, CAST(CASE WHEN id = 15 THEN ''bad'' ELSE v::VARCHAR END AS INT) AS v FROM memory.main.s WHERE id > 0',
+    classification_version = 'previous'
+WHERE view_sql_name = 'failing_upgrade';
+CREATE TEMP TABLE original_failed_upgrade AS
+SELECT table_oid FROM duckdb_tables()
+WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'failing_upgrade');
+INSERT INTO s VALUES (15, 20, 1), (16, NULL, 2);
+UPDATE s SET v = 12 WHERE id IN (7, 16);
+DELETE FROM s WHERE id IN (9, 16);
+PRAGMA refresh('failing_upgrade');
+
+query III
+SELECT type, (d.table_oid = (SELECT table_oid FROM original_failed_upgrade))::INT,
+       (classification_version = (SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'openivm'))::INT
+FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+WHERE view_sql_name = 'failing_upgrade';
+----
+3	1	1
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM failing_upgrade EXCEPT ALL SELECT id, k, v FROM s WHERE id > 0)),
+       (SELECT COUNT(*) FROM (SELECT id, k, v FROM s WHERE id > 0 EXCEPT ALL FROM failing_upgrade));
 ----
 0	0
