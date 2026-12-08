@@ -12,6 +12,7 @@
 #include "core/plan_rewrite.hpp"
 #include "core/compiled_sql_archive.hpp"
 #include "core/openivm_constants.hpp"
+#include "core/openivm_extension.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/parser_ddl.hpp"
 #include "core/parser_plan_helpers.hpp"
@@ -428,8 +429,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto replaced_sources = parse_data_ref.is_replace
 	                            ? metadata.GetDeltaSources(view_name, view_target_catalog, view_target_schema)
 	                            : vector<RefreshMetadata::DeltaSource>();
+	auto finish_reclassification = [&](const string &assignments = "") {
+		result.parameters.emplace_back(
+		    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) + " SET classification_version = " +
+		    (assignments.empty() ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") + assignments +
+		    " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
+		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
+		return std::move(result);
+	};
 	if (staged_cross_catalog_replace &&
 	    IsSnapshotPublication(context, internal_target_catalog, internal_target_schema, view_name)) {
+		if (parse_data_ref.reclassify) {
+			return finish_reclassification();
+		}
 		throw NotImplementedException("CREATE OR REPLACE is not supported for "
 		                              "snapshot-published materialized views");
 	}
@@ -1245,6 +1257,44 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	idx_t lineage_entry_count = 0;
 	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
+	if (parse_data_ref.reclassify) {
+		// A state-free projection can keep its data and the exact watermark at which it was built.
+		bool reuse_storage = false;
+		if (refresh_type == RefreshType::SIMPLE_PROJECTION && !target_is_ducklake && !metadata_spans_databases &&
+		    SqlUtils::GetBoolSetting(context, "openivm_in_place_upgrade", false) && !replaced_shared_storage &&
+		    replaced_sources.size() == 1 && facts.source_table_info.size() == 1 &&
+		    facts.source_occurrences.size() == 1 && time_travel_pins.Empty() && top_k_suffix.empty() &&
+		    output_names.size() == visible_output_count && metadata.GetViewQuery(view_name) == original_view_query &&
+		    std::all_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](const auto &node) {
+			    auto type = node.plan_node->type;
+			    return type == LogicalOperatorType::LOGICAL_CREATE_TABLE ||
+			           type == LogicalOperatorType::LOGICAL_PROJECTION || type == LogicalOperatorType::LOGICAL_FILTER ||
+			           type == LogicalOperatorType::LOGICAL_GET;
+		    })) {
+			auto &old_source = replaced_sources.front();
+			auto &source = facts.source_table_info.begin()->second;
+			auto &data = SqlUtils::GetTable(context, internal_target_catalog, internal_target_schema, data_table);
+			reuse_storage =
+			    old_source.catalog_type == "duckdb" &&
+			    StringUtil::CIEquals(source.catalog_name, old_source.catalog_name) &&
+			    StringUtil::CIEquals(source.schema_name, old_source.schema_name) &&
+			    StringUtil::CIEquals(SqlUtils::DeltaName(source.table_name),
+			                         RefreshMetadata::SourceTableName(old_source.table_name, old_source.catalog_name,
+			                                                          old_source.schema_name)) &&
+			    !IncrementalTableNames::IsMaintenanceTable(source.table_name) &&
+			    data.GetColumns().GetColumnNames() == output_names && data.GetTypes() == output_types;
+		}
+		if (reuse_storage) {
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Reclassified %s without replacing storage (type %d)\n", view_name.c_str(),
+			                    int(refresh_type));
+			return finish_reclassification(
+			    ", type = " + to_string(int(refresh_type)) +
+			    ", reclassification_query = NULL, lineage_json = " + Value(lineage_json).ToSQLString());
+		}
+		if (refresh_type == RefreshType::FULL_REFRESH) {
+			return finish_reclassification();
+		}
+	}
 	int64_t lineage_duration_ms =
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lineage_start).count();
 	string model_profile_detail =
@@ -1410,7 +1460,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<string> replacement_public_names;
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	string creation_timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
-	if (has_downstream_views) {
+	if (has_downstream_views || parse_data_ref.reclassify) {
 		auto replacement_parser = Parser::GetBuiltinParser();
 		replacement_parser.ParseQuery(view_query);
 		Planner replacement_planner(context);
@@ -1485,6 +1535,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		const auto &public_names = restore_public_window_names ? original_output_names : new_visible;
 		const auto &public_types = restore_public_window_names ? original_output_types : new_visible_types;
 		if (old_public_names != public_names || old_public_types != public_types) {
+			if (parse_data_ref.reclassify) {
+				return finish_reclassification();
+			}
 			throw BinderException(
 			    "Cannot change the visible schema of materialized view '%s' while dependent views exist", view_name);
 		}
@@ -1574,7 +1627,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "refresh_interval, refresh_in_progress, group_columns, window_order_columns, aggregate_types, "
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
-	    "full_outer_join_cols, internal_schema, default_collation) values ('" +
+	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version) "
+	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
 	    "', '" + SqlUtils::EscapeSingleQuotes(view_query) + "', " + to_string((int)refresh_type) + ", " +
@@ -1584,7 +1638,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    group_recompute_mode_val + ", " + group_recompute_source_occurrences_val + ", " +
 	    (analysis.found_full_outer ? "true" : "false") + ", " + full_outer_join_cols_val + ", " +
 	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ", " +
-	    Value(creation_collation).ToSQLString() + ")";
+	    Value(creation_collation).ToSQLString() + ", " +
+	    (refresh_type == RefreshType::FULL_REFRESH && view_query != original_view_query
+	         ? Value(original_view_query).ToSQLString()
+	         : "null") +
+	    ", " +
+	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);

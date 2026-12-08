@@ -169,6 +169,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     LogicalType::BOOLEAN, off},
 	    {"openivm_shared_native_publication", "share storage for unordered native projection materialized views",
 	     LogicalType::BOOLEAN, off},
+	    {"openivm_in_place_upgrade", "retain the existing backing table when upgrading an eligible materialized view",
+	     LogicalType::BOOLEAN, off},
 	    {openivm::INTERNAL_SCHEMA_SETTING,
 	     "schema for OpenIVM internal maintenance tables within each data catalog; empty keeps them beside the "
 	     "materialized view and its sources",

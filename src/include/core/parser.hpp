@@ -63,6 +63,7 @@ struct MaterializedViewParseData : ParserExtensionParseData {
 	unique_ptr<SQLStatement> statement;
 	int64_t refresh_interval = -1; // seconds, -1 = not specified (manual only)
 	bool is_replace = false;       // CREATE OR REPLACE: drop old MV before creating
+	bool reclassify = false;       // Refresh-time replacement of an existing FULL_REFRESH view.
 	string alter_sql;              // non-empty for ALTER MATERIALIZED VIEW (executed directly in plan function)
 	string target_name;            // parsed catalog-qualified CREATE/ALTER target
 	string view_query;             // the CREATE's AS body, normalized to DuckDB SQL
@@ -73,6 +74,7 @@ struct MaterializedViewParseData : ParserExtensionParseData {
 		auto &data = dynamic_cast<MaterializedViewParseData &>(*copy);
 		data.refresh_interval = refresh_interval;
 		data.is_replace = is_replace;
+		data.reclassify = reclassify;
 		data.alter_sql = alter_sql;
 		data.target_name = target_name;
 		data.view_query = view_query;

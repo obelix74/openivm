@@ -9,7 +9,7 @@ The `openivm_refresh_mode` setting controls which strategy is used at refresh ti
 | Mode            | Behavior |
 |-----------------|---|
 | `auto`          | Same as `incremental`. |
-| `incremental`  (default)  | Uses the strategy selected at view creation. Views classified as `FULL_REFRESH` are recomputed in full; this is not an error. |
+| `incremental`  (default)  | Uses incremental maintenance when the view supports it. A view classified as `FULL_REFRESH` still recomputes until it can be reclassified. |
 | `full`          | Forces a complete recomputation, regardless of whether the view supports IVM. |
 
 Only `full` changes the refresh path; any other value behaves like `incremental`. Choosing between
@@ -33,6 +33,28 @@ PRAGMA refresh('monthly_totals');
 SET openivm_refresh_mode = 'full';
 PRAGMA refresh('monthly_totals');
 ```
+
+## Upgrading a full-refresh view
+
+Changing `openivm_refresh_mode` affects the next refresh. It does not rebuild a view when
+`SET` runs. An incremental view keeps its classification and maintenance state when
+you force a full refresh, so switching back to `incremental` resumes incremental maintenance.
+
+After an OpenIVM version change, an autocommit refresh in `incremental` or `auto` mode
+rechecks views that were classified as `FULL_REFRESH` and have a saved definition for
+reclassification. If the new compiler supports incremental maintenance and preserves the
+visible schema, the refresh rebuilds the view automatically, including its initial
+maintenance state. A view that still requires full refresh is checked once per version.
+
+`SET openivm_in_place_upgrade = true` lets an eligible single-source native projection
+keep its backing table and pending deltas when its query and layout already match the new
+plan. The default is `false`. Other eligible views use the same rebuild as
+`CREATE OR REPLACE MATERIALIZED VIEW`. In a chain, the normal downstream cascade applies
+the rebuilt parent's output changes to its descendants.
+
+Automatic reclassification covers views with native OpenIVM metadata and no refresh hooks.
+DuckLake snapshot-published views keep their existing refresh strategy. Views created before
+OpenIVM saved reclassification definitions need an explicit `CREATE OR REPLACE`.
 
 ## Upsert compilation by view type
 
