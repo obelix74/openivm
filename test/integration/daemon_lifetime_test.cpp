@@ -318,20 +318,23 @@ static void TestScheduledFailureStatus(const string &directory) {
 	}
 }
 
-static void TestCascadeAcrossSchemas(const string &directory) {
-	std::cerr << "CASE a cross-schema cascade runs the child hook once" << std::endl;
+static void TestCascadeAcrossSchemas(const string &directory, bool child_first) {
+	std::cerr << "CASE a cross-schema cascade runs the child hook once (child sorts first: " << child_first << ")"
+	          << std::endl;
 	DuckDB db(nullptr);
 	Connection con(db);
 	Configure(con, directory, false);
-	Execute(con, R"(
+	const string parent = child_first ? "other.parent" : "main.parent";
+	const string child = child_first ? "main.child" : "other.child";
+	auto sql = R"(
 SET GLOBAL openivm_disable_daemon = true;
 SET GLOBAL openivm_skip_empty_deltas = false;
 CREATE SCHEMA other;
 CREATE TABLE src(id INTEGER, k INTEGER);
 INSERT INTO src VALUES (1,1),(2,NULL);
-CREATE MATERIALIZED VIEW parent REFRESH EVERY '1 minute' AS SELECT * FROM src;
-CREATE MATERIALIZED VIEW other.child REFRESH EVERY '1 minute' AS SELECT k, COUNT(*) AS n FROM parent GROUP BY k;
-CREATE MATERIALIZED VIEW other.done REFRESH EVERY '1 minute' AS SELECT id FROM src;
+CREATE MATERIALIZED VIEW {parent} REFRESH EVERY '1 minute' AS SELECT * FROM src;
+CREATE MATERIALIZED VIEW {child} REFRESH EVERY '1 minute' AS SELECT k, COUNT(*) AS n FROM {parent} GROUP BY k;
+CREATE MATERIALIZED VIEW other.zz_done REFRESH EVERY '1 minute' AS SELECT id FROM src;
 SELECT CASE WHEN (SELECT list(type ORDER BY view_sql_name) FROM openivm_views) = [0,2,2]
             THEN true ELSE error('Unexpected scheduled view types') END;
 CREATE TABLE hook_log(n INTEGER);
@@ -340,16 +343,17 @@ SELECT view_name, 'INSERT INTO hook_log VALUES (1)', 'after'
 FROM openivm_views WHERE view_sql_name = 'child';
 INSERT INTO openivm_refresh_hooks
 SELECT view_name, 'INSERT INTO hook_log VALUES (2)', 'after'
-FROM openivm_views WHERE view_sql_name = 'done';
+FROM openivm_views WHERE view_sql_name = 'zz_done';
 BEGIN;
 INSERT INTO src VALUES (3,1),(4,NULL),(5,5);
 UPDATE src SET k=2 WHERE id=1;
 DELETE FROM src WHERE id IN (2,5);
 COMMIT;
-)");
+)";
+	Execute(con, StringUtil::Replace(StringUtil::Replace(sql, "{parent}", parent), "{child}", child));
 	MakeDue(con);
 	Execute(con, "PRAGMA refresh_start_daemon");
-	// The daemon visits the independent "done" schedule after the child.
+	// The daemon visits the independent "zz_done" schedule after the child.
 	auto deadline = steady_clock::now() + std::chrono::seconds(30);
 	while (!Scalar(con, "SELECT EXISTS (SELECT 1 FROM hook_log WHERE n=2)").GetValue<bool>()) {
 		if (steady_clock::now() >= deadline) {
@@ -358,11 +362,11 @@ COMMIT;
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 	if (Scalar(con, "SELECT COUNT(*) FROM hook_log WHERE n=1").GetValue<int64_t>() != 1) {
-		throw InvalidInputException("The cross-schema child hook ran more than once");
+		throw InvalidInputException("Expected exactly one execution of the cross-schema child hook");
 	}
-	CheckBag(con, "parent", "SELECT * FROM src");
-	CheckBag(con, "other.child", "SELECT k, COUNT(*) AS n FROM src GROUP BY k");
-	CheckBag(con, "other.done", "SELECT id FROM src");
+	CheckBag(con, parent, "SELECT * FROM src");
+	CheckBag(con, child, "SELECT k, COUNT(*) AS n FROM src GROUP BY k");
+	CheckBag(con, "other.zz_done", "SELECT id FROM src");
 }
 
 int main(int argc, char **argv) {
@@ -370,7 +374,8 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	try {
-		TestCascadeAcrossSchemas(argv[1]);
+		TestCascadeAcrossSchemas(argv[1], false);
+		TestCascadeAcrossSchemas(argv[1], true);
 		TestScheduledFailureStatus(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);

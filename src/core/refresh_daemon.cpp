@@ -7,7 +7,9 @@
 #include "duckdb/common/printer.hpp"
 #include "duckdb/main/connection.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace duckdb {
@@ -154,6 +156,43 @@ void RefreshDaemon::Run(shared_ptr<State> state) {
 	OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Stopped\n");
 }
 
+struct DueView {
+	const RefreshMetadata::ScheduledView *schedule;
+	int64_t interval;
+};
+
+static void OrderDueViews(Connection &con, RefreshMetadata &metadata, vector<DueView> &due,
+                          const string &cascade_mode) {
+	// Scheduled views arrive grouped by metadata location, where view keys are unique.
+	for (auto first = due.begin(); first != due.end();) {
+		auto &view = *first->schedule;
+		auto last = std::find_if(first + 1, due.end(), [&](const DueView &entry) {
+			return entry.schedule->metadata_catalog != view.metadata_catalog ||
+			       entry.schedule->metadata_schema != view.metadata_schema;
+		});
+		if (last - first > 1) {
+			vector<string> targets;
+			for (auto it = first; it != last; ++it) {
+				targets.push_back(it->schedule->view_name);
+			}
+			RefreshMetadata::UseLocation(con, MetadataLocation(view.metadata_catalog, view.metadata_schema));
+			auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
+			if (cascade_mode == "upstream") {
+				// Start at the leaves so their ancestors are handled in the same cascade.
+				std::reverse(order.begin(), order.end());
+			}
+			std::unordered_map<string, idx_t> rank;
+			for (idx_t i = 0; i < order.size(); ++i) {
+				rank.emplace(std::move(order[i]), i);
+			}
+			std::sort(first, last, [&](const DueView &left, const DueView &right) {
+				return rank.at(left.schedule->view_name) < rank.at(right.schedule->view_name);
+			});
+		}
+		first = last;
+	}
+}
+
 void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 	try {
 		Connection con(db);
@@ -187,24 +226,12 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 		}
 
-		// CascadeOrder returns view keys scoped to their metadata location.
-		std::unordered_set<string> refreshed_this_cycle;
+		vector<DueView> due;
 		for (auto &sv : scheduled) {
 			if (state.ShuttingDown()) {
-				break;
+				return;
 			}
-
-			// Cascade lookups below read the location that registered this view.
-			MetadataLocation location;
-			location.catalog = sv.metadata_catalog;
-			location.schema = sv.metadata_schema;
-			RefreshMetadata::UseLocation(con, location);
 			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
-			// Skip if already refreshed via cascade from an earlier view in this cycle
-			if (refreshed_this_cycle.count(SqlUtils::FullName(location.catalog, location.schema, sv.view_name))) {
-				continue;
-			}
-			// Determine effective interval (may be backed off)
 			auto backed_off = state.GetEffectiveInterval(view_key);
 			int64_t interval = backed_off < 0 ? sv.interval_seconds : backed_off;
 			// Check if the view is due for refresh
@@ -219,6 +246,27 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 					}
 				}
 			}
+
+			due.push_back({&sv, interval});
+		}
+		if (due.size() > 1 && (cascade_mode == "downstream" || cascade_mode == "upstream" || cascade_mode == "both")) {
+			OrderDueViews(con, metadata, due, cascade_mode);
+		}
+
+		// CascadeOrder returns view keys scoped to their metadata location.
+		std::unordered_set<string> refreshed_this_cycle;
+		for (auto &entry : due) {
+			if (state.ShuttingDown()) {
+				break;
+			}
+			auto &sv = *entry.schedule;
+			auto interval = entry.interval;
+			MetadataLocation location(sv.metadata_catalog, sv.metadata_schema);
+			if (refreshed_this_cycle.count(SqlUtils::FullName(location.catalog, location.schema, sv.view_name))) {
+				continue;
+			}
+			RefreshMetadata::UseLocation(con, location);
+			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
 
 			{
 				std::lock_guard<std::mutex> guard(state.status_mutex);
