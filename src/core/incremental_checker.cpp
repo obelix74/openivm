@@ -239,16 +239,10 @@ static bool HasSimpleOrderBy(const vector<BoundOrderByNode> &orders) {
 	return true;
 }
 
-static bool AnyExpression(vector<unique_ptr<Expression>> &expressions,
-                          const std::function<bool(const Expression &)> &predicate) {
-	for (auto &expr : expressions) {
-		bool found = false;
-		ExpressionIterator::EnumerateExpression(expr, [&](Expression &child) { found = found || predicate(child); });
-		if (found) {
-			return true;
-		}
-	}
-	return false;
+static bool AnyExpression(unique_ptr<Expression> &root, const std::function<bool(const Expression &)> &predicate) {
+	bool found = false;
+	ExpressionIterator::EnumerateExpression(root, [&](const Expression &child) { found = found || predicate(child); });
+	return found;
 }
 
 static optional<bool> TimestampLiteralVolatility(const BoundFunctionExpression &cast) {
@@ -316,9 +310,7 @@ static bool HasStableTrackedInputs(LogicalOperator &op, const case_insensitive_s
 	}
 	bool stable = true;
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
-		stable = stable && !(*root)->RequiresRebind();
-		ExpressionIterator::VisitExpression<BoundFunctionExpression>(
-		    **root, [&](const auto &expr) { stable = stable && !IsVolatileExpression(expr); });
+		stable = stable && !(*root)->RequiresRebind() && !AnyExpression(*root, IsVolatileExpression);
 	});
 	return stable && std::all_of(op.children.begin(), op.children.end(),
 	                             [&](const auto &child) { return HasStableTrackedInputs(*child, tracked_sources); });
@@ -375,23 +367,6 @@ static bool IsNonFoldableUnnestExpression(const Expression &expr) {
 	return !unnest.Child() || !unnest.Child()->IsFoldable();
 }
 
-/// Expressions whose non-deterministic functions make the operator incompatible with IVM.
-static vector<unique_ptr<Expression>> *VolatileCheckedExpressions(LogicalOperator &op) {
-	switch (op.type) {
-	case LogicalOperatorType::LOGICAL_UNNEST:
-	case LogicalOperatorType::LOGICAL_FILTER:
-	case LogicalOperatorType::LOGICAL_PROJECTION:
-	case LogicalOperatorType::LOGICAL_UNION:
-	case LogicalOperatorType::LOGICAL_DISTINCT:
-	case LogicalOperatorType::LOGICAL_WINDOW:
-		return &op.expressions;
-	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-		return &op.Cast<LogicalAggregate>().groups;
-	default:
-		return nullptr;
-	}
-}
-
 // Safety facts that propagate from a materialized CTE body regardless of how the outer query consumes it.
 // Unsupported constructs propagate through incremental_compatible instead.
 static bool PlanAnalysis::*const NON_LOCAL_FACTS[] = {
@@ -420,10 +395,10 @@ static bool PlanAnalysis::*const SHAPE_FACTS[] = {&PlanAnalysis::found_aggregati
 
 void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 	auto *node = &op;
-	auto *volatile_checked = VolatileCheckedExpressions(op);
-	if (volatile_checked && AnyExpression(*volatile_checked, IsVolatileExpression)) {
-		result.incremental_compatible = false;
-	}
+	// Join predicates and sort keys are stored outside op.expressions.
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		result.incremental_compatible = result.incremental_compatible && !AnyExpression(*root, IsVolatileExpression);
+	});
 	switch (node->type) {
 	// Infrastructure nodes — always compatible, no metadata
 	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
@@ -449,7 +424,8 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 		result.found_projection = true;
-		if (AnyExpression(node->expressions, IsNonFoldableUnnestExpression)) {
+		if (std::any_of(node->expressions.begin(), node->expressions.end(),
+		                [&](auto &expr) { return AnyExpression(expr, IsNonFoldableUnnestExpression); })) {
 			result.incremental_compatible = false;
 		}
 		break;
