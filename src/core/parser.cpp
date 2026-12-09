@@ -1286,9 +1286,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (reuse_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Reclassified %s without replacing storage (type %d)\n", view_name.c_str(),
 			                    int(refresh_type));
-			return finish_reclassification(
-			    ", type = " + to_string(int(refresh_type)) +
-			    ", reclassification_query = NULL, lineage_json = " + Value(lineage_json).ToSQLString());
+			auto clear_full_refresh_plan =
+			    metadata.GetFullRefreshPlan(view_name).IsNull() ? "" : ", full_refresh_plan = NULL";
+			return finish_reclassification(", type = " + to_string(int(refresh_type)) +
+			                               ", reclassification_query = NULL, lineage_json = " +
+			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
 			return finish_reclassification();
@@ -1619,6 +1621,26 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
+	string full_refresh_plan;
+	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
+	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
+		case_insensitive_set_t sources;
+		for (auto &entry : facts.source_table_info) {
+			auto &source = entry.second;
+			if (StringUtil::CIEquals(source.catalog_name, view_target_catalog)) {
+				sources.insert(SqlUtils::FullName(source.catalog_name, source.schema_name, source.table_name));
+			}
+		}
+		full_refresh_plan = FullRefreshPlanSignature(context, view_query, sources);
+	}
+	// Source metadata can be populated in an earlier transaction of the CREATE program.
+	auto full_refresh_plan_sql = full_refresh_plan.empty()
+	                                 ? "null"
+	                                 : "(SELECT epoch_us(min(last_refresh_ts))::VARCHAR || '/' || " +
+	                                       Value(full_refresh_plan).ToSQLString() + " FROM " +
+	                                       metadata_location.Table(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	                                       RefreshMetadata::ViewKeyPredicate(view_name) + ")";
+
 	auto view_row_sql =
 	    "insert or replace into " + string(openivm::VIEWS_TABLE) +
 	    " (view_name, view_sql_name, view_catalog, view_schema, sql_string, type, has_minmax, has_left_join, "
@@ -1626,7 +1648,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "refresh_interval, refresh_in_progress, group_columns, window_order_columns, aggregate_types, "
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
-	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version) "
+	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
+	    "full_refresh_plan) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1642,7 +1665,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	         ? Value(original_view_query).ToSQLString()
 	         : "null") +
 	    ", " +
-	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") + ")";
+	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
+	    ", " + full_refresh_plan_sql + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);

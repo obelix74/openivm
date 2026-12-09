@@ -533,6 +533,32 @@ string RefreshMetadata::GetViewSQLName(const string &view_key) {
 	return name.empty() ? view_key : name;
 }
 
+unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const vector<string> &view_keys) {
+	unordered_map<string, QualifiedName> names;
+	if (view_keys.empty()) {
+		return names;
+	}
+	vector<string> keys;
+	for (const auto &key : view_keys) {
+		keys.push_back(Value(key).ToSQLString());
+	}
+	auto rows =
+	    SqlUtils::QueryOrThrow(con,
+	                           "SELECT view_name, view_catalog, view_schema, view_sql_name FROM " +
+	                               string(openivm::VIEWS_TABLE) + " WHERE view_name COLLATE \"binary\" IN (" +
+	                               StringUtil::Join(keys, ", ") + ") AND sql_string IS NOT NULL AND sql_string <> ''",
+	                           "Cannot resolve materialized view source names: %s");
+	for (auto &row : rows->Collection().GetRows()) {
+		auto key = row.GetValue(0).ToString();
+		auto part = [&](idx_t i, const string &fallback) {
+			auto v = row.GetValue(i);
+			return Identifier(v.IsNull() || v.GetValue<string>().empty() ? fallback : v.GetValue<string>());
+		};
+		names.emplace(key, QualifiedName(part(1, ""), part(2, ""), part(3, key)));
+	}
+	return names;
+}
+
 string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name) {
 	auto result = con.Query(
 	    "SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
@@ -818,6 +844,10 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 	    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column, view_name,
 	    table_name);
 	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
+}
+
+Value RefreshMetadata::GetFullRefreshPlan(const string &view_name) {
+	return ReadOptionalViewValue(view_name, "full_refresh_plan");
 }
 
 string RefreshMetadata::GetViewQuery(const string &view_name) {

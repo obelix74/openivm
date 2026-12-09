@@ -115,6 +115,7 @@ public:
 	string ResolveViewName(const string &view_name, const string &catalog = "", const string &schema = "");
 	string FindViewKey(const string &catalog, const string &schema, const string &name);
 	string GetViewSQLName(const string &view_key);
+	unordered_map<string, QualifiedName> GetPublicViewNames(const vector<string> &view_keys);
 	string AllocateViewKey(const string &catalog, const string &schema, const string &name);
 
 	// Returns true if the given table name is NOT a tracked materialized view.
@@ -124,6 +125,8 @@ public:
 	// Get the stored SQL query for a materialized view.
 	// Returns empty string if not found.
 	string GetViewQuery(const string &view_name);
+	// NULL marks ineligible views. Otherwise the proof records its refresh time and the bound plan.
+	Value GetFullRefreshPlan(const string &view_name);
 
 	// Get the IVM type for a materialized view.
 	RefreshType GetViewType(const string &view_name);
