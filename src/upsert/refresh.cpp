@@ -45,7 +45,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
                                 const string &view_catalog_name, const string &view_schema_name,
                                 const string &view_name, const string &attached_db_catalog_name,
                                 const string &attached_db_schema_name, DeltaActivityResult *active_activity,
-                                const string &full_refresh_plan = "");
+                                const optional<string> &full_refresh_plan = {});
 
 // User-facing "schema.name" for error messages; view_key is the internal storage key.
 static string DisplayViewName(RefreshMetadata &metadata, const string &view_schema_name, const string &view_key) {
@@ -330,8 +330,11 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	    probe_meta.GetViewType(vn) == RefreshType::FULL_REFRESH) {
 		previous_plan = probe_meta.GetFullRefreshPlan(vn);
 	}
-	string skippable_plan;
-	if (!previous_plan.IsNull() && !view_record->deltas.empty()) {
+	optional<string> skippable_plan;
+	if (!previous_plan.IsNull()) {
+		skippable_plan.emplace();
+	}
+	if (skippable_plan && !view_record->deltas.empty()) {
 		// Native views can inherit a recovery marker, or have been rebuilt by
 		// a replayed program that advanced their watermarks without attesting its binding.
 		auto marker = view_record->view.find("refresh_in_progress");
@@ -712,7 +715,9 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			return program_result;
 		};
 
-		if (!previous_plan.IsNull()) {
+		if (skippable_plan && !precomputed_delta_activity) {
+			// Only establish the proof when a later empty refresh can reuse it. Pending deltas
+			// already require a rebuild, and its newer watermarks invalidate the previous proof.
 			// Bind under the transaction that evaluates the stored query, so concurrent
 			// catalog DDL cannot leave a proof for a different materialized result.
 			D_ASSERT(tx_open && !delete_retry_plan.IsActive());
@@ -1105,7 +1110,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
                                 const string &view_catalog_name, const string &view_schema_name,
                                 const string &view_name, const string &attached_db_catalog_name,
                                 const string &attached_db_schema_name, DeltaActivityResult *active_activity,
-                                const string &full_refresh_plan) {
+                                const optional<string> &full_refresh_plan) {
 	// An explicit recompute is also a repair path when no source deltas were captured.
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
@@ -1113,7 +1118,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	}
 	const bool full_refresh = metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH;
 	if (full_refresh) {
-		if (full_refresh_plan.empty()) {
+		if (!full_refresh_plan) {
 			return false;
 		}
 	} else {
@@ -1134,9 +1139,12 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	}
 
 	if (full_refresh) {
+		if (full_refresh_plan->empty()) {
+			return false;
+		}
 		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
-		if (ReadFullRefreshPlanSignature(con, metadata, view_name, view_catalog_name) != full_refresh_plan) {
+		if (ReadFullRefreshPlanSignature(con, metadata, view_name, view_catalog_name) != *full_refresh_plan) {
 			return false;
 		}
 	}

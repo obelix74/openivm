@@ -8,7 +8,8 @@ planning, SQL generation, and execution for that view.
 An eligible native DuckDB view classified as `FULL_REFRESH` can also skip its rebuild.
 OpenIVM checks that its tracked inputs have no pending deltas and that the stored query
 still binds to the same repeatable plan used to populate the view. A changed macro or
-source definition can require a rebuild even without pending deltas.
+source definition can require a rebuild even without pending deltas. The first empty refresh
+after a rebuild with source changes may need to establish a new proof.
 
 The check runs **after** upstream cascade refreshes, so upstream views have a chance to
 populate delta tables before the check. Skipping a view does not stop the cascade:
@@ -90,7 +91,7 @@ SET openivm_skip_empty_deltas = false;  -- disable: always run the refresh pipel
 
 ## When It Does Not Apply
 
-- At least one delta table contains rows (standard) or snapshot IDs differ (DuckLake)
+- A source changed or OpenIVM could not verify its delta activity
 - A `FULL_REFRESH` view has no binding proof. This includes volatile queries, untracked
   inputs, DuckLake-backed full refreshes, and definitions created before OpenIVM recorded
   the proof. Replacing an older view can establish the proof for an eligible query.

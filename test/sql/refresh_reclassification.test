@@ -102,6 +102,7 @@ SET type = 3, sql_string = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
     reclassification_query = 'SELECT id, k, v FROM memory.main.s WHERE id > 0',
     classification_version = 'previous'
 WHERE view_sql_name = 'projection';
+ALTER TABLE openivm_views DROP COLUMN full_refresh_plan;
 CREATE TEMP TABLE original_projection AS
 SELECT table_oid FROM duckdb_tables()
 WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'projection');
@@ -286,6 +287,28 @@ BEGIN;
 CREATE OR REPLACE MACRO cascade_shift(x) AS x + 3;
 PRAGMA refresh('cascade_macro');
 COMMIT;
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+statement ok
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 1;
+PRAGMA refresh('cascade_macro');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),
+       (SELECT COUNT(*) FROM (FROM cascade_expected_macro EXCEPT ALL FROM cascade_macro));
+----
+0	0
+
+# A rebuild with pending changes leaves the prior proof stale even if the old binding returns.
+statement ok
+CREATE OR REPLACE MACRO cascade_shift(x) AS x + 4;
+UPDATE cascade_src SET v = 13 WHERE id = 2;
+PRAGMA refresh('cascade_macro');
 
 query II
 SELECT (SELECT COUNT(*) FROM (FROM cascade_macro EXCEPT ALL FROM cascade_expected_macro)),

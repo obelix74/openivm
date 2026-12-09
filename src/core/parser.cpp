@@ -1286,10 +1286,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (reuse_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Reclassified %s without replacing storage (type %d)\n", view_name.c_str(),
 			                    int(refresh_type));
-			return finish_reclassification(
-			    ", type = " + to_string(int(refresh_type)) +
-			    ", reclassification_query = NULL, full_refresh_plan = NULL, lineage_json = " +
-			    Value(lineage_json).ToSQLString());
+			auto clear_full_refresh_plan =
+			    metadata.GetFullRefreshPlan(view_name).IsNull() ? "" : ", full_refresh_plan = NULL";
+			return finish_reclassification(", type = " + to_string(int(refresh_type)) +
+			                               ", reclassification_query = NULL, lineage_json = " +
+			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
 			return finish_reclassification();
