@@ -82,13 +82,17 @@ unique_ptr<LogicalOperator> AssembleJoinUnionAll(vector<unique_ptr<LogicalOperat
 	if (terms.empty()) {
 		return EmptyDeltaResult(binder, types).op;
 	}
-	auto result = std::move(terms[0]);
-	for (size_t i = 1; i < terms.size(); i++) {
-		auto union_table_index = binder.GenerateTableIndex();
-		result = make_uniq<LogicalSetOperation>(union_table_index, types.size(), std::move(result), std::move(terms[i]),
-		                                        LogicalOperatorType::LOGICAL_UNION, true);
-		result->types = types;
+	// DuckDB optimizes each UNION child recursively. Pair adjacent terms to keep the depth logarithmic.
+	for (idx_t width = 1; width < terms.size(); width *= 2) {
+		for (idx_t left = 0; left + width < terms.size(); left += 2 * width) {
+			auto union_table_index = binder.GenerateTableIndex();
+			terms[left] = make_uniq<LogicalSetOperation>(union_table_index, types.size(), std::move(terms[left]),
+			                                             std::move(terms[left + width]),
+			                                             LogicalOperatorType::LOGICAL_UNION, true);
+			terms[left]->types = types;
+		}
 	}
+	auto result = std::move(terms[0]);
 
 	auto union_bindings = result->GetColumnBindings();
 	vector<unique_ptr<Expression>> clean_exprs;
