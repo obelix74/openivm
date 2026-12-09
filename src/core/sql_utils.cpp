@@ -148,6 +148,13 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
+	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
+	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {
+		Settings::Set<MaxExpressionDepthSetting>(to, SetScope::SESSION, Value::UBIGINT(depth));
+	}
+}
+
 void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
 	auto &db_config = DBConfig::GetConfig(to);
 	ExtensionOption option;

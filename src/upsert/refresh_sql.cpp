@@ -246,6 +246,8 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	for (auto setting_name : PLANNING_SETTINGS) {
 		SqlUtils::CopySessionSetting(from, to, setting_name);
 	}
+	// Stored view SQL is parsed again on this connection, so it needs the caller's depth limit.
+	SqlUtils::CopyExpressionDepth(from, to);
 }
 
 namespace {

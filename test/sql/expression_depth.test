@@ -81,3 +81,31 @@ SELECT
     (SELECT COUNT(*) FROM (FROM expected_depth_full EXCEPT ALL FROM mv_depth_full));
 ----
 0	0
+
+# PRAGMA refresh_cost plans the stored query on a helper connection.
+statement ok
+INSERT INTO depth_src VALUES (5, 11);
+
+statement ok
+PRAGMA refresh_cost('mv_depth_projection');
+
+statement ok
+PRAGMA refresh_cost('mv_depth_full');
+
+# An autocommit refresh_pipeline binds every stored query on a helper connection first.
+statement ok
+PRAGMA refresh_pipeline('mv_depth_projection', 'mv_depth_full');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_depth_projection EXCEPT ALL FROM expected_depth_projection)),
+    (SELECT COUNT(*) FROM (FROM expected_depth_projection EXCEPT ALL FROM mv_depth_projection));
+----
+0	0
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_depth_full EXCEPT ALL FROM expected_depth_full)),
+    (SELECT COUNT(*) FROM (FROM expected_depth_full EXCEPT ALL FROM mv_depth_full));
+----
+0	0
