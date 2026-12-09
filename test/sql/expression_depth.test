@@ -4,6 +4,10 @@
 
 require openivm
 
+# Binding 1,001 nested negations recurses deeper than the 1 MB main-thread stack
+# Windows gives the test runner, so this check runs on the other platforms.
+require notwindows
+
 # The expressions below nest 1,001 negations, one past DuckDB's default limit
 # of 1,000, so they parse only with the session's raised limit.
 statement ok
