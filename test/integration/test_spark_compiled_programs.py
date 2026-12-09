@@ -391,6 +391,163 @@ def run_distinct_repair(binary: Path, database: Path) -> None:
     print("distinct_repair: ok")
 
 
+def setup_projected_lookup_chain(binary: Path, database: Path, keys) -> str:
+    fact_columns = ", ".join(f"k{i} VARCHAR" for i in range(8))
+    fact_rows = [(1, "'a'"), (1, "'a'"), (2, "NULL"), (3, "'z'"), (4, "'-1'")]
+    fact_values = ", ".join(f"({row_id}, {', '.join([key] * 8)})" for row_id, key in fact_rows)
+    setup = f"""
+CREATE TABLE f (id INTEGER, {fact_columns});
+INSERT INTO f VALUES {fact_values};
+CREATE MATERIALIZED VIEW fact_stage AS SELECT * FROM f WHERE id > 0;
+CREATE TABLE aux (id INTEGER, category VARCHAR);
+INSERT INTO aux VALUES (1, 'standard');
+"""
+    markers = []
+    for i, key in enumerate(keys):
+        setup += f"""
+CREATE TABLE dsrc{i} (k VARCHAR, tag INTEGER, id INTEGER);
+INSERT INTO dsrc{i} VALUES ('a', 1, 1), ('a', 2, 1), ('-1', 0, 1), (NULL, 0, 1);
+CREATE MATERIALIZED VIEW dim{i} AS
+  SELECT DISTINCT COALESCE(b.k, '-1') AS primary_key, b.tag, a.category FROM dsrc{i} b LEFT JOIN aux a ON a.id = b.id;
+"""
+        markers.append(
+            f"CASE WHEN EXISTS (SELECT 1 FROM dim{i} d WHERE src.k{key} = d.primary_key) "
+            f"THEN CAST(src.k{key} AS VARCHAR) ELSE CAST('-1' AS VARCHAR) END AS resolved{i}"
+        )
+    query = f"SELECT src.id, {', '.join(markers)} FROM fact_stage src"
+    run_duckdb(binary, database, setup + f"CREATE MATERIALIZED VIEW mv AS {query};")
+    return query
+
+
+def run_wide_projected_exists(binary: Path, root: Path) -> None:
+    database = root / "wide_projected_exists.db"
+    query = setup_projected_lookup_chain(binary, database, [0, 0, 0, 1, 2, 3, 4, 5])
+    if run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';") != "2":
+        raise AssertionError("the wide lookup chain must stay incremental")
+    program = compile_program(binary, database, "mv", "spark", {})
+    parity_query = (
+        f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
+        f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));"
+    )
+
+    def replay(program, changes):
+        run_duckdb(binary, database, "SET openivm_cascade_refresh = 'off';\n" + changes)
+        run_duckdb(binary, database, "\n".join(spark_to_duckdb(sql) for sql in program))
+        mismatches = run_duckdb(binary, database, parity_query)
+        if mismatches != "0,0":
+            raise AssertionError(f"wide_projected_exists: compiled refresh differs from the query: {mismatches}")
+
+    for changes in (
+        """
+DELETE FROM dsrc0 WHERE k = 'a' AND tag = 1;
+DELETE FROM dsrc1 WHERE k = 'a';
+INSERT INTO dsrc2 VALUES ('z', 1, 1), ('z', 2, 1);
+PRAGMA refresh('dim0'); PRAGMA refresh('dim1'); PRAGMA refresh('dim2');
+""",
+        """
+UPDATE f SET k0 = 'z', k5 = 'a' WHERE id = 1;
+DELETE FROM f WHERE id = 3;
+INSERT INTO f VALUES (6, NULL, 'a', '-1', 'z', 'a', NULL, 'a', 'z');
+PRAGMA refresh('fact_stage');
+""",
+        """
+DELETE FROM dsrc2 WHERE k = 'z';
+DELETE FROM dsrc0 WHERE k = 'a';
+INSERT INTO dsrc1 VALUES ('z', 5, 1), ('z', 6, 1);
+UPDATE f SET k1 = 'a', k4 = NULL WHERE id = 4;
+INSERT INTO f VALUES (7, 'z', 'a', 'a', 'a', 'a', 'a', 'a', 'a');
+DELETE FROM f WHERE id = 6;
+PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0'); PRAGMA refresh('dim1'); PRAGMA refresh('dim2');
+""",
+    ):
+        replay(program, changes)
+    replay(program, "DELETE FROM f; PRAGMA refresh('fact_stage');")
+
+    # With no fact rows, DuckDB can swap the preserved side of the lookup joins.
+    empty_program = compile_program(binary, database, "mv", "spark", {})
+    largest = max(len(sql.encode()) for sql in empty_program)
+    if largest > 150_000:
+        raise AssertionError(f"wide_projected_exists: empty-fact compile exceeded 150 KB ({largest} bytes)")
+    replay(
+        empty_program,
+        """
+INSERT INTO f VALUES (8, NULL, 'a', '-1', 'z', 'a', NULL, 'a', 'z'), (9, 'z', 'a', 'a', 'a', 'a', 'a', 'a', 'a');
+INSERT INTO dsrc0 VALUES ('z', 10, 1), ('z', 11, 1);
+PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0');
+""",
+    )
+    print("wide_projected_exists: ok")
+
+
+def run_projected_exists_join_limit(binary: Path, root: Path) -> None:
+    for width, expected_type in ((15, "2"), (16, "3")):
+        database = root / f"projected_exists_join_limit_{width}.db"
+        query = setup_projected_lookup_chain(binary, database, [0] * width)
+        view_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';")
+        if view_type != expected_type:
+            raise AssertionError(f"{width} lookups: expected view type {expected_type}, got {view_type}")
+        run_duckdb(
+            binary,
+            database,
+            "SET openivm_cascade_refresh = 'off'; DELETE FROM f WHERE id = 1; "
+            "INSERT INTO f SELECT 2, k0, k1, k2, k3, k4, k5, k6, k7 FROM f WHERE id = 4; "
+            "PRAGMA refresh('fact_stage'); PRAGMA refresh('mv');",
+        )
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
+            f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));",
+        )
+        if mismatches != "0,0":
+            raise AssertionError(f"{width} lookups: native refresh differs from the query: {mismatches}")
+    print("projected_exists_join_limit: ok")
+
+
+def run_projected_exists_unchanged_sources(binary: Path, root: Path) -> None:
+    database = root / "projected_exists_unchanged_sources.db"
+    query = """
+SELECT f.id,
+       CASE WHEN EXISTS (SELECT 1 FROM d1 WHERE f.k = d1.k) THEN f.k ELSE -1 END AS r1,
+       CASE WHEN EXISTS (SELECT 1 FROM d2 WHERE f.k = d2.k) THEN f.k ELSE -1 END AS r2
+FROM f
+"""
+    run_duckdb(
+        binary,
+        database,
+        f"""
+CREATE TABLE f (id INTEGER, k INTEGER);
+CREATE TABLE d1 (k INTEGER);
+CREATE TABLE d2 (k INTEGER);
+INSERT INTO f VALUES (1, 2), (1, 2), (2, NULL);
+INSERT INTO d1 VALUES (2), (2);
+INSERT INTO d2 VALUES (3), (3);
+CREATE MATERIALIZED VIEW mv AS {query};
+""",
+    )
+    fact, dim1, dim2 = (f"{database.stem}.main.{table}" for table in ("f", "d1", "d2"))
+    for fact_shape, changes_sql in (
+        (UNCHANGED, ""),
+        (GENERAL, "DELETE FROM f WHERE id = 1; UPDATE f SET k = 3 WHERE id = 2; INSERT INTO f VALUES (3, 2), (3, 2);"),
+    ):
+        program = compile_program(binary, database, "mv", "spark", {fact: fact_shape, dim1: UNCHANGED, dim2: UNCHANGED})
+        delta_sql = "\n".join(sql for sql in program if is_delta_statement(sql))
+        if re.search(r"openivm_delta_d[12]`", delta_sql):
+            raise AssertionError("the affected lookup delta must not read proven unchanged dimension deltas")
+        if ("openivm_delta_f`" in delta_sql) != (fact_shape == GENERAL):
+            raise AssertionError(f"unexpected fact delta scan for {fact_shape}")
+        run_duckdb(binary, database, changes_sql + "\n" + "\n".join(spark_to_duckdb(sql) for sql in program))
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
+            f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));",
+        )
+        if mismatches != "0,0":
+            raise AssertionError(f"{fact_shape} fact: compiled refresh differs from the query: {mismatches}")
+    print("projected_exists_unchanged_sources: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -599,6 +756,37 @@ DELETE FROM readings WHERE sensor_id = 'b2';
 """,
             expected_view_type=2,
         )
+        run_scenario(
+            binary,
+            root,
+            "projected_exists",
+            {},
+            """
+WITH staged AS (SELECT * FROM f)
+SELECT s.id,
+       CASE WHEN EXISTS (SELECT 1 FROM d WHERE d.k = s.a) THEN s.a ELSE '-1' END AS ra,
+       CASE WHEN EXISTS (SELECT 1 FROM d WHERE d.k = s.b) THEN s.b ELSE '-1' END AS rb
+FROM staged s
+""",
+            {},
+            extra_setup="""
+CREATE TABLE f (id INTEGER, a VARCHAR, b VARCHAR);
+CREATE TABLE d (k VARCHAR);
+INSERT INTO f VALUES (1, 'a', 'b'), (1, 'a', 'b'), (2, 'c', NULL), (3, 'z', 'z');
+INSERT INTO d VALUES ('a'), ('a'), (NULL);
+""",
+            after_compile_sql="""
+DELETE FROM d WHERE k = 'a';
+INSERT INTO d VALUES ('b'), ('b');
+UPDATE f SET a = 'b' WHERE id = 2;
+DELETE FROM f WHERE id = 3;
+INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
+""",
+            expected_view_type=2,
+        )
+        run_wide_projected_exists(binary, root)
+        run_projected_exists_join_limit(binary, root)
+        run_projected_exists_unchanged_sources(binary, root)
         # #242: compiled while only a has pending deltas; b changes afterwards and must still be maintained.
         run_scenario(
             binary,

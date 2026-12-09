@@ -1,7 +1,9 @@
 #include "core/parser_sql_extractors.hpp"
+#include "core/openivm_constants.hpp"
 #include "core/sql_utils.hpp"
 #include "core/openivm_debug.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/collate_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -14,6 +16,7 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -567,6 +570,187 @@ bool ExtractFilteredGroupCount(const string &sql, const vector<string> &output_n
 		}
 	}
 	return false;
+}
+
+bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_join_limit,
+                                   const DescribeLookupSource &describe) {
+	auto select = AsSelect(*statement.node);
+	if (!select || !select->from_table || select->from_table->sample || !select->modifiers.empty() ||
+	    !select->groups.grouping_sets.empty() || select->aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
+	    select->having || select->qualify || select->sample) {
+		return false;
+	}
+	string unused_table, left_alias;
+	if (!ReadSource(*select->from_table, unused_table, left_alias)) {
+		if (select->from_table->type != TableReferenceType::SUBQUERY || select->from_table->alias.empty()) {
+			return false;
+		}
+		left_alias = select->from_table->alias.GetIdentifierName();
+	}
+	struct Lookup {
+		ParsedExpression &projection;
+		CaseCheck &check;
+		SelectNode &right;
+		const ColumnRefExpression &left_key;
+		const ColumnRefExpression &right_key;
+	};
+	vector<Lookup> lookups;
+	vector<StarExpression *> stars;
+	auto contains_star = [](const ParsedExpression &expr) {
+		bool found = false;
+		ParsedExpressionIterator::VisitExpression<StarExpression>(expr, [&](const StarExpression &) { found = true; });
+		return found;
+	};
+	for (auto &expression : select->select_list) {
+		if (expression->GetExpressionClass() == ExpressionClass::STAR) {
+			auto &star = expression->Cast<StarExpression>();
+			if (!star.RelationName().empty() || star.IsColumns() || star.Expression() || !star.ExcludeList().empty() ||
+			    !star.ReplaceList().empty() || !star.RenameList().empty()) {
+				return false;
+			}
+			stars.push_back(&star);
+			continue;
+		}
+		if (contains_star(*expression)) {
+			return false;
+		}
+		idx_t subqueries = 0;
+		ParsedExpressionIterator::VisitExpression<SubqueryExpression>(
+		    *expression, [&](const SubqueryExpression &) { subqueries++; });
+		if (!subqueries) {
+			continue;
+		}
+		if (subqueries != 1 || expression->GetExpressionClass() != ExpressionClass::CASE) {
+			return false;
+		}
+		auto &checks = expression->Cast<CaseExpression>().CaseChecksMutable();
+		if (checks.size() != 1 || checks[0].when_expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+			return false;
+		}
+		auto &exists = checks[0].when_expr->Cast<SubqueryExpression>();
+		if (exists.GetSubqueryType() != SubqueryType::EXISTS) {
+			return false;
+		}
+		auto right = AsSelect(*exists.Subquery()->node);
+		if (!right || !right->from_table || right->from_table->sample || !right->where_clause ||
+		    right->where_clause->GetExpressionType() != ExpressionType::COMPARE_EQUAL || !right->modifiers.empty() ||
+		    !right->groups.grouping_sets.empty() || right->aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
+		    right->having || right->qualify || right->sample || !right->cte_map.map.empty() ||
+		    right->select_list.size() != 1 ||
+		    right->select_list[0]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		string right_alias;
+		if (!ReadSource(*right->from_table, unused_table, right_alias) ||
+		    StringUtil::CIEquals(left_alias, right_alias)) {
+			return false;
+		}
+		auto &comparison = right->where_clause->Cast<ComparisonExpression>();
+		auto qualified_key = [](const ParsedExpression &expr, const string &alias) -> const ColumnRefExpression * {
+			if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return nullptr;
+			}
+			auto &column = expr.Cast<ColumnRefExpression>();
+			const auto &names = column.ColumnNames();
+			return names.size() == 2 && StringUtil::CIEquals(names.front().GetIdentifierName(), alias) ? &column
+			                                                                                           : nullptr;
+		};
+		const ParsedExpression *lhs = &comparison.Left();
+		const ParsedExpression *rhs = &comparison.Right();
+		if (!qualified_key(*lhs, left_alias)) {
+			std::swap(lhs, rhs);
+		}
+		auto left_key = qualified_key(*lhs, left_alias);
+		auto right_key = qualified_key(*rhs, right_alias);
+		if (!left_key || !right_key) {
+			return false;
+		}
+		lookups.push_back({*expression, checks[0], *right, *left_key, *right_key});
+	}
+	if (lookups.empty()) {
+		return false;
+	}
+	// Each DISTINCT dimension is one join leaf, in addition to at least one fact leaf.
+	if (lookups.size() >= openivm::MAX_JOIN_TABLES) {
+		exceeds_join_limit = true;
+		return false;
+	}
+	case_insensitive_set_t referenced_names;
+	auto record_names = [&](const ParsedExpression &expr) {
+		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(expr, [&](const ColumnRefExpression &column) {
+			for (auto &part : column.ColumnNames()) {
+				referenced_names.insert(part.GetIdentifierName());
+			}
+		});
+	};
+	for (auto &expression : select->select_list) {
+		record_names(*expression);
+	}
+	if (select->where_clause) {
+		bool has_subquery = false;
+		ParsedExpressionIterator::VisitExpression<SubqueryExpression>(
+		    *select->where_clause, [&](const SubqueryExpression &) { has_subquery = true; });
+		if (has_subquery || contains_star(*select->where_clause)) {
+			return false;
+		}
+		record_names(*select->where_clause);
+	}
+	idx_t fact_leaf_bound = 0;
+	const auto left_types = describe(*select, *select->from_table, &fact_leaf_bound);
+	if (fact_leaf_bound > openivm::MAX_JOIN_TABLES - lookups.size()) {
+		exceeds_join_limit = true;
+		return false;
+	}
+	for (auto &lookup : lookups) {
+		const auto right_types = describe(*select, *lookup.right.from_table, nullptr);
+		// A local struct field reference can take precedence over the correlated qualifier.
+		if (right_types.count(left_alias)) {
+			return false;
+		}
+		auto left = left_types.find(lookup.left_key.GetColumnName().GetIdentifierName());
+		auto right = right_types.find(lookup.right_key.GetColumnName().GetIdentifierName());
+		// DISTINCT must use the same equality as the join. Implicit coercion can
+		// map distinct source keys such as '01' and '1' to the same match.
+		if (left == left_types.end() || right == right_types.end() || left->second != right->second ||
+		    (!left->second.IsIntegral() &&
+		     (left->second.id() != LogicalTypeId::VARCHAR || !StringType::GetCollation(left->second).empty()))) {
+			return false;
+		}
+	}
+	for (auto star : stars) {
+		star->RelationNameMutable() = Identifier(left_alias);
+	}
+	idx_t next_lookup = 0;
+	for (auto &lookup : lookups) {
+		string name;
+		do {
+			name = "openivm_exists_lookup_" + to_string(next_lookup++);
+		} while (StringUtil::CIEquals(name, left_alias) || left_types.count(name) || referenced_names.count(name));
+		Identifier key_name(name);
+		auto keys = make_uniq<SelectNode>();
+		keys->from_table = lookup.right.from_table->Copy();
+		auto key = lookup.right_key.Copy();
+		key->SetAlias(key_name);
+		keys->select_list.push_back(std::move(key));
+		keys->modifiers.push_back(make_uniq<DistinctModifier>());
+		auto key_stmt = make_uniq<SelectStatement>();
+		key_stmt->node = std::move(keys);
+		auto joined_key = make_uniq<ColumnRefExpression>(key_name, key_name);
+		auto join = make_uniq<JoinRef>();
+		join->type = JoinType::LEFT;
+		join->left = std::move(select->from_table);
+		join->right = make_uniq<SubqueryRef>(std::move(key_stmt), key_name);
+		join->condition =
+		    make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, lookup.left_key.Copy(), joined_key->Copy());
+		select->from_table = std::move(join);
+		auto present = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL);
+		present->GetChildrenMutable().push_back(std::move(joined_key));
+		lookup.projection.SetAlias(lookup.projection.GetName());
+		lookup.check.when_expr = std::move(present);
+	}
+	OPENIVM_DEBUG_PRINT("[CREATE MV] Rewrote %zu projected EXISTS lookups to distinct-key LEFT joins\n",
+	                    lookups.size());
+	return true;
 }
 
 static bool InlineCommonTableExpressions(QueryNode &node);

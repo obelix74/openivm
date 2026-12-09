@@ -39,6 +39,8 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -59,6 +61,19 @@
 #include <functional>
 
 namespace duckdb {
+
+// Bound projections can disappear before the delta join is collected. Counting all source branches is an upper
+// bound on the number of contiguous join leaves that can be exposed by that simplification.
+static idx_t ProjectedLookupSourceLeafBound(const LogicalOperator &plan) {
+	if (plan.children.empty()) {
+		return 1;
+	}
+	idx_t leaves = 0;
+	for (const auto &child : plan.children) {
+		leaves += ProjectedLookupSourceLeafBound(*child);
+	}
+	return leaves;
+}
 
 struct MaterializedViewTarget {
 	string catalog_name;
@@ -500,6 +515,32 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// rendering for a foreign dialect.
 	auto &select_statement = *statement->Cast<CreateStatement>().info->Cast<CreateTableInfo>().query;
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
+	bool rewritten_exists = false;
+	bool projected_exists_exceeds_join_limit = false;
+	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
+		rewritten_exists = RewriteProjectedExistsLookups(
+		    select_statement, projected_exists_exceeds_join_limit,
+		    [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
+			    auto probe = make_uniq<SelectStatement>();
+			    probe->node = scope.Copy();
+			    auto &select = probe->node->Cast<SelectNode>();
+			    select.from_table = source.Copy();
+			    select.select_list.clear();
+			    select.select_list.push_back(make_uniq<StarExpression>());
+			    select.where_clause.reset();
+			    Planner source_planner(context);
+			    PlanWithSourceColumns(source_planner, std::move(probe));
+			    if (leaf_bound) {
+				    InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
+				    *leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
+			    }
+			    case_insensitive_map_t<LogicalType> columns;
+			    for (idx_t i = 0; i < source_planner.names.size(); i++) {
+				    columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
+			    }
+			    return columns;
+		    });
+	}
 	// Plan the full CREATE TABLE AS SELECT statement (for plan walking)
 	auto full_plan_start = create_profile_now();
 	Planner planner(context);
@@ -625,7 +666,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		const bool unsupported_plan =
 		    !post_rewrite_facts.analysis.incremental_compatible &&
 		    !BuildCreateMVPlanFacts(plan.get(), current_catalog).analysis.incremental_compatible;
-		const bool keep_original_sql = has_query_dependent_binding || unsupported_plan;
+		const bool keep_original_sql =
+		    has_query_dependent_binding || unsupported_plan || projected_exists_exceeds_join_limit;
 		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
 		// Check the generated references before selecting it as the stored projection.
 		const bool check_join_selection_names =
@@ -689,7 +731,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				serialize_original();
 			}
 		} else {
-			// Preserve query-dependent values such as CURRENT_DATE across refreshes.
+			// Preserve query-dependent values and avoid serializing unsupported or oversized plans.
 			view_query = original_view_query;
 			lpts_fallback = true;
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Using original SQL without LPTS: %s\n", view_query.c_str());
@@ -775,7 +817,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		lpts_fallback = true;
 	}
 	auto classification_start = create_profile_now();
-	bool has_unsupported_incremental_construct = facts.has_unsupported_set_operation || facts.has_pivot;
+	// The original SQL still contains MARK joins if the normalized plan could not be stored.
+	bool has_unsupported_incremental_construct =
+	    facts.has_unsupported_set_operation || facts.has_pivot || (rewritten_exists && lpts_fallback);
 	if (has_unsupported_incremental_construct) {
 		// These views are maintained by full refresh, so store the user's query directly.
 		// The CREATE-time IVM rewrites can add hidden columns for incremental paths (e.g.

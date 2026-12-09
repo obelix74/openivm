@@ -12,6 +12,7 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
@@ -20,6 +21,8 @@
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "storage/ducklake_scan.hpp"
+
+#include <functional>
 
 namespace duckdb {
 
@@ -205,8 +208,9 @@ static unique_ptr<LogicalOperator> WeightSelection(Binder &binder, unique_ptr<Lo
 
 } // namespace
 
-// A non-linear selection produces a row delta by evaluating it over current and pre-delta base tables.
-DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
+using RestrictSelection = std::function<void(unique_ptr<LogicalOperator> &)>;
+
+static DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input, const RestrictSelection &restrict_selection) {
 	ClientContext &context = input.context.input.context;
 	Binder &binder = input.context.input.optimizer.binder;
 	OPENIVM_DEBUG_PRINT("[DeltaSelection] %s: diffing the selection over current and pre-delta base tables\n",
@@ -223,11 +227,17 @@ DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
 	auto old_selection = renumber_and_rebind_subtree(input.plan->Copy(context), binder).op;
 	DeltaSourceCache source_cache;
 	unordered_set<idx_t> ctes_in_subtree;
-	ReplaceScansWithOldState(input, context, binder, old_selection->children[0], *old_selection, source_cache,
-	                         ctes_in_subtree);
+	for (auto &child : old_selection->children) {
+		ReplaceScansWithOldState(input, context, binder, child, *old_selection, source_cache, ctes_in_subtree);
+	}
 
+	auto current_selection = renumber_and_rebind_subtree(input.plan->Copy(context), binder).op;
+	if (restrict_selection) {
+		restrict_selection(old_selection);
+		restrict_selection(current_selection);
+	}
 	vector<unique_ptr<LogicalOperator>> terms;
-	terms.push_back(WeightSelection(binder, renumber_and_rebind_subtree(input.plan->Copy(context), binder).op, 1));
+	terms.push_back(WeightSelection(binder, std::move(current_selection), 1));
 	terms.push_back(WeightSelection(binder, std::move(old_selection), -1));
 	types.push_back(input.mul_type);
 	auto result = AssembleJoinUnionAll(terms, types, binder);
@@ -249,6 +259,177 @@ DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
 	                    (unsigned long)mul_binding.table_index.index,
 	                    (unsigned long)mul_binding.column_index.GetIndex());
 	return {std::move(result), mul_binding};
+}
+
+// A non-linear selection produces a row delta by evaluating it over current and pre-delta base tables.
+DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
+	return CompileSelectionDiff(std::move(input), nullptr);
+}
+
+namespace {
+
+struct LookupKey {
+	ColumnBinding fact;
+	idx_t fact_child;
+	LogicalGet *dimension;
+	idx_t dimension_key;
+};
+
+static LogicalGet *LookupScan(LogicalOperator &node) {
+	if (node.type != LogicalOperatorType::LOGICAL_GET) {
+		return nullptr;
+	}
+	auto &scan = node.Cast<LogicalGet>();
+	return scan.GetTable() && scan.function.GetName().GetIdentifierName() == "seq_scan" ? &scan : nullptr;
+}
+
+static optional_idx FindLookupColumn(LogicalGet &scan, const ColumnBinding &binding) {
+	const auto bindings = scan.GetColumnBindings();
+	for (auto position : DeltaMatchColumns(scan)) {
+		if (bindings[position] == binding) {
+			return position;
+		}
+	}
+	return optional_idx();
+}
+
+static bool ReadLookupKey(LogicalComparisonJoin &join, vector<LookupKey> &keys) {
+	if ((join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) || join.conditions.size() != 1) {
+		return false;
+	}
+	const idx_t fact_child = join.join_type == JoinType::LEFT ? 0 : 1;
+	auto &dimension_child = *join.children[1 - fact_child];
+	if (dimension_child.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return false;
+	}
+	auto &set = dimension_child.Cast<LogicalAggregate>();
+	if (set.children.size() != 1 || set.groups.size() != 1 || !set.expressions.empty() ||
+	    set.GetColumnBindings().size() != 1 || set.grouping_sets.size() != 1 || set.grouping_sets[0].size() != 1 ||
+	    set.groups[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto dimension = LookupScan(*set.children[0]);
+	auto &condition = join.conditions[0];
+	if (!dimension || !condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+	    condition.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    condition.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &left = condition.GetLHS().Cast<BoundColumnRefExpression>();
+	auto &right = condition.GetRHS().Cast<BoundColumnRefExpression>();
+	auto &fact_key = fact_child == 0 ? left : right;
+	auto &dimension_key = fact_child == 0 ? right : left;
+	auto &group = set.groups[0]->Cast<BoundColumnRefExpression>();
+	const auto &type = fact_key.GetReturnType();
+	if (dimension_key.Binding() != set.GetColumnBindings()[0] || dimension_key.GetReturnType() != type ||
+	    group.GetReturnType() != type ||
+	    (!type.IsIntegral() && (type.id() != LogicalTypeId::VARCHAR || !StringType::GetCollation(type).empty()))) {
+		return false;
+	}
+	auto position = FindLookupColumn(*dimension, group.Binding());
+	if (!position.IsValid()) {
+		return false;
+	}
+	keys.push_back({fact_key.Binding(), fact_child, dimension, position.GetIndex()});
+	return true;
+}
+
+static unique_ptr<LogicalOperator> MatchKey(unique_ptr<LogicalOperator> rows, idx_t row_key,
+                                            unique_ptr<LogicalOperator> keys, idx_t lookup_key,
+                                            ExpressionType comparison) {
+	rows->ResolveOperatorTypes();
+	keys->ResolveOperatorTypes();
+	vector<JoinCondition> conditions;
+	conditions.emplace_back(
+	    make_uniq<BoundColumnRefExpression>(rows->types[row_key], rows->GetColumnBindings()[row_key]),
+	    make_uniq<BoundColumnRefExpression>(keys->types[lookup_key], keys->GetColumnBindings()[lookup_key]),
+	    comparison);
+	auto join = LogicalComparisonJoin::CreateJoin(JoinType::SEMI, JoinRefType::REGULAR, std::move(rows),
+	                                              std::move(keys), std::move(conditions));
+	join->ResolveOperatorTypes();
+	return join;
+}
+
+static unique_ptr<LogicalOperator> ProjectKey(Binder &binder, unique_ptr<LogicalOperator> rows, idx_t key) {
+	rows->ResolveOperatorTypes();
+	vector<unique_ptr<Expression>> columns;
+	columns.push_back(make_uniq<BoundColumnRefExpression>(rows->types[key], rows->GetColumnBindings()[key]));
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
+	projection->children.push_back(std::move(rows));
+	projection->ResolveOperatorTypes();
+	return std::move(projection);
+}
+
+} // namespace
+
+std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInput input) {
+	auto &context = input.context.input.context;
+	const auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
+	if (input.context.storage_type != RefreshType::SIMPLE_PROJECTION || !compile_facts.compile_only ||
+	    compile_facts.target_dialect != SqlDialect::SPARK) {
+		return {};
+	}
+	vector<LookupKey> keys;
+	auto *node = input.plan.get();
+	while (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		if (!ReadLookupKey(node->Cast<LogicalComparisonJoin>(), keys)) {
+			return {};
+		}
+		node = node->children[keys.back().fact_child].get();
+	}
+	auto fact = LookupScan(*node);
+	if (!fact || keys.empty()) {
+		return {};
+	}
+	vector<idx_t> fact_keys;
+	for (auto &key : keys) {
+		auto position = FindLookupColumn(*fact, key.fact);
+		if (!position.IsValid()) {
+			return {};
+		}
+		fact_keys.push_back(position.GetIndex());
+	}
+
+	auto &binder = input.context.input.optimizer.binder;
+	const auto anchor = fact_keys[0];
+	DeltaSourceCache source_cache;
+	// Every changed fact names its anchor in the raw delta, even if it was deleted. Dimension changes only name
+	// current facts; any formerly matching fact absent from the current input is already named by its own delta.
+	vector<unique_ptr<LogicalOperator>> arms;
+	if (!FactsProveSourceUnchanged(compile_facts, *fact->GetTable())) {
+		arms.push_back(
+		    ProjectKey(binder, CompileScanDeltaCopy(input, context, binder, *fact, source_cache).op, anchor));
+	}
+	for (idx_t i = 0; i < keys.size(); i++) {
+		auto &key = keys[i];
+		if (FactsProveSourceUnchanged(compile_facts, *key.dimension->GetTable())) {
+			continue;
+		}
+		auto delta = CompileScanDeltaCopy(input, context, binder, *key.dimension, source_cache).op;
+		auto current_fact = renumber_and_rebind_subtree(fact->Copy(context), binder).op;
+		arms.push_back(ProjectKey(binder,
+		                          MatchKey(std::move(current_fact), fact_keys[i], std::move(delta), key.dimension_key,
+		                                   ExpressionType::COMPARE_EQUAL),
+		                          anchor));
+	}
+	if (arms.empty()) {
+		auto types = input.plan->types;
+		types.push_back(input.mul_type);
+		auto empty = EmptyDeltaResult(binder, types);
+		ReplaceJoinOutputBindings(*input.root, *input.plan, input.plan->GetColumnBindings(),
+		                          empty.op->GetColumnBindings());
+		return empty;
+	}
+	auto affected = AssembleJoinUnionAll(arms, {fact->types[anchor]}, binder);
+	OPENIVM_DEBUG_PRINT("[DeltaJoin] Restricting %zu set lookups to affected fact anchors\n", keys.size());
+	return CompileSelectionDiff(input, [&](unique_ptr<LogicalOperator> &selection) {
+		auto *scan = &selection;
+		for (auto &key : keys) {
+			scan = &(*scan)->children[key.fact_child];
+		}
+		auto candidates = renumber_and_rebind_subtree(affected->Copy(context), binder).op;
+		*scan = MatchKey(std::move(*scan), anchor, std::move(candidates), 0, ExpressionType::COMPARE_NOT_DISTINCT_FROM);
+	});
 }
 
 DeltaPlanFragment CompileTopKDelta(DeltaOperatorInput input) {

@@ -25,7 +25,7 @@ existing view.
 | Construct | Why |
 |---|---|
 | Recursive CTEs | Semi-naive evaluation not yet implemented. |
-| `MARK` joins and semi/anti shapes outside the aux-state extractor | Complex correlated shapes need state OpenIVM does not maintain. Supported `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, `NOT EXISTS`, `IN (subquery)`, and NULL-aware `NOT IN (subquery)` projection shapes use the aux-state path; see [Semi and anti join](operators/semi-anti-join.md). |
+| `MARK` joins outside the projected equality `EXISTS` rewrite, and semi/anti shapes outside the aux-state extractor | Complex correlated shapes need state OpenIVM does not maintain. Supported `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, `NOT EXISTS`, `IN (subquery)`, and NULL-aware `NOT IN (subquery)` projection shapes use the aux-state path; see [Semi and anti join](operators/semi-anti-join.md). |
 | `POSITIONAL JOIN`, `TABLESAMPLE` / `USING SAMPLE` | Output depends on physical row positions or sampling, not on a local delta rule. A sample without a fixed seed is also volatile. |
 | `ASOF JOIN` outside window or grouped-aggregate shapes | ASOF joins are maintained by partition recompute (under a window) or group recompute (under a grouped aggregate); other shapes use full refresh. |
 | `LIMIT` without `ORDER BY` | Row selection depends on input order. For an ordered limit, use a unique tie-breaker to make selection deterministic. See [Top-k](operators/top-k.md). |

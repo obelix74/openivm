@@ -1950,6 +1950,10 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	ClientContext &context = input.context.input.context;
 	Binder &binder = input.context.input.optimizer.binder;
 	input.plan->ResolveOperatorTypes();
+	auto affected_lookup = TryCompileAffectedLookupDelta(input);
+	if (affected_lookup) {
+		return std::move(*affected_lookup);
+	}
 	vector<ColumnBinding> all_original_bindings = input.plan->GetColumnBindings();
 	bool ducklake_nterm_enabled = SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
 	bool collect_ducklake_leaves = ducklake_nterm_enabled && input.context.model.type == RefreshType::SIMPLE_PROJECTION;
