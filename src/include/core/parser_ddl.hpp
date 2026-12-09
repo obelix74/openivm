@@ -23,6 +23,7 @@ static constexpr const char *OPENIVM_DDL_PROFILE_TABLE_PREFIX = "openivm_profile
 static constexpr const char *OPENIVM_DDL_COLLATION_PREFIX = "openivm_creation_collation:";
 static constexpr const char *OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX = "openivm_create_delta_from_data:";
 static constexpr const char *OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX = "openivm_snapshot_publication:";
+static constexpr const char *OPENIVM_DDL_RECLASSIFICATION_PUBLISH = "openivm_reclassification_publish";
 // One statement of a staged program to archive, as compiled. Executor operations
 // above are archived as the SQL they executed.
 static constexpr const char *OPENIVM_DDL_ARCHIVE_STATEMENT_PREFIX = "openivm_archive_statement:";
@@ -40,6 +41,11 @@ struct TransactionalDDLInfo : TableFunctionInfo {
 };
 
 enum class DDLExecutionMode : uint8_t { CALLER_TRANSACTION, STAGED_CROSS_CATALOG };
+
+struct ReclassificationState : ClientContextState {
+	static ReclassificationState &Get(ClientContext &context);
+	bool publication_started = false;
+};
 
 // Where the DDL executor writes a staged program's compiled-SQL archive.
 enum class DDLArchiveMode : uint8_t {
