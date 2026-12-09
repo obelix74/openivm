@@ -318,11 +318,59 @@ static void TestScheduledFailureStatus(const string &directory) {
 	}
 }
 
+static void TestCascadeAcrossSchemas(const string &directory) {
+	std::cerr << "CASE a cross-schema cascade runs the child hook once" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory, false);
+	Execute(con, R"(
+SET GLOBAL openivm_disable_daemon = true;
+SET GLOBAL openivm_skip_empty_deltas = false;
+CREATE SCHEMA other;
+CREATE TABLE src(id INTEGER, k INTEGER);
+INSERT INTO src VALUES (1,1),(2,NULL);
+CREATE MATERIALIZED VIEW parent REFRESH EVERY '1 minute' AS SELECT * FROM src;
+CREATE MATERIALIZED VIEW other.child REFRESH EVERY '1 minute' AS SELECT k, COUNT(*) AS n FROM parent GROUP BY k;
+CREATE MATERIALIZED VIEW other.done REFRESH EVERY '1 minute' AS SELECT id FROM src;
+SELECT CASE WHEN (SELECT list(type ORDER BY view_sql_name) FROM openivm_views) = [0,2,2]
+            THEN true ELSE error('Unexpected scheduled view types') END;
+CREATE TABLE hook_log(n INTEGER);
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO hook_log VALUES (1)', 'after'
+FROM openivm_views WHERE view_sql_name = 'child';
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO hook_log VALUES (2)', 'after'
+FROM openivm_views WHERE view_sql_name = 'done';
+BEGIN;
+INSERT INTO src VALUES (3,1),(4,NULL),(5,5);
+UPDATE src SET k=2 WHERE id=1;
+DELETE FROM src WHERE id IN (2,5);
+COMMIT;
+)");
+	MakeDue(con);
+	Execute(con, "PRAGMA refresh_start_daemon");
+	// The daemon visits the independent "done" schedule after the child.
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (!Scalar(con, "SELECT EXISTS (SELECT 1 FROM hook_log WHERE n=2)").GetValue<bool>()) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The scheduler did not finish the cross-schema cascade");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	if (Scalar(con, "SELECT COUNT(*) FROM hook_log WHERE n=1").GetValue<int64_t>() != 1) {
+		throw InvalidInputException("The cross-schema child hook ran more than once");
+	}
+	CheckBag(con, "parent", "SELECT * FROM src");
+	CheckBag(con, "other.child", "SELECT k, COUNT(*) AS n FROM src GROUP BY k");
+	CheckBag(con, "other.done", "SELECT id FROM src");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		return 2;
 	}
 	try {
+		TestCascadeAcrossSchemas(argv[1]);
 		TestScheduledFailureStatus(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);

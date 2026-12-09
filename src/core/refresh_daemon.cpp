@@ -187,7 +187,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 		}
 
-		// Track views already refreshed this cycle (directly or via cascade) to avoid double work
+		// CascadeOrder returns view keys scoped to their metadata location.
 		std::unordered_set<string> refreshed_this_cycle;
 		for (auto &sv : scheduled) {
 			if (state.ShuttingDown()) {
@@ -201,7 +201,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			RefreshMetadata::UseLocation(con, location);
 			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
 			// Skip if already refreshed via cascade from an earlier view in this cycle
-			if (refreshed_this_cycle.count(view_key)) {
+			if (refreshed_this_cycle.count(SqlUtils::FullName(location.catalog, location.schema, sv.view_name))) {
 				continue;
 			}
 			// Determine effective interval (may be backed off)
@@ -256,7 +256,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 			// Mark this view and any cascaded views as done for this cycle
 			for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
-				refreshed_this_cycle.insert(SqlUtils::FullName(sv.catalog_name, sv.schema_name, node));
+				refreshed_this_cycle.insert(SqlUtils::FullName(location.catalog, location.schema, node));
 			}
 			auto duration_seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - before).count();
