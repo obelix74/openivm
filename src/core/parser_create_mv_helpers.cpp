@@ -157,7 +157,8 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      // The default_collation the view was created under; NULL for views created before it was recorded.
 	      {"default_collation varchar default null", ADDED},
 	      {"reclassification_query varchar default null", ADDED},
-	      {"classification_version varchar default null", ADDED}}},
+	      {"classification_version varchar default null", ADDED},
+	      {"full_refresh_plan varchar default null", ADDED}}},
 	    {openivm::REFRESH_HOOKS_TABLE,
 	     {"view_name varchar primary key, hook_sql varchar not null, mode varchar not null default 'after'"}},
 	    {openivm::DELTA_TABLES_TABLE,
