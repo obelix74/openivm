@@ -111,6 +111,7 @@ static const char *StrategyLabelForRefreshType(RefreshType view_type) {
 		return "semi_anti_recompute";
 	case RefreshType::FULL_REFRESH:
 	case RefreshType::TOP_K:
+	case RefreshType::RECURSIVE_SEMI_NAIVE:
 		return "full";
 	default:
 		return "incremental";
@@ -609,7 +610,8 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 	} else if (view_type == RefreshType::SEMI_ANTI_RECOMPUTE) {
 		strategy_compute = incremental_compute + estimated_delta_result;
 		strategy_upsert = estimated_delta_result * (1.0 + std::log2(std::max(mv_card, 1.0)));
-	} else if (view_type == RefreshType::FULL_REFRESH || view_type == RefreshType::TOP_K) {
+	} else if (view_type == RefreshType::FULL_REFRESH || view_type == RefreshType::TOP_K ||
+	           view_type == RefreshType::RECURSIVE_SEMI_NAIVE) {
 		strategy_compute = recompute_compute;
 		strategy_upsert = recompute_replace;
 	}
