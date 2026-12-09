@@ -5610,6 +5610,15 @@ bool PlanNeedsOriginalSqlForLpts(const CreateMVPlanFacts &facts) {
 	if (facts.has_pivot) {
 		return true;
 	}
+	if (facts.analysis.found_semi_anti_join && facts.windows.empty() && !FindViewOutputAggregate(facts.root)) {
+		for (auto &node : facts.plan_nodes_post_order) {
+			auto *join = dynamic_cast<LogicalJoin *>(node.plan_node);
+			if (join && join->join_type == JoinType::MARK) {
+				// LPTS can retain distinct right payloads and fan out a projected EXISTS.
+				return true;
+			}
+		}
+	}
 	for (auto *aggregate : facts.aggregates) {
 		for (auto &expr : aggregate->expressions) {
 			if (expr->GetExpressionType() != ExpressionType::BOUND_AGGREGATE) {

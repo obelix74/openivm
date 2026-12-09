@@ -1806,3 +1806,91 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM guarded_group_mv EXCEPT ALL SELECT *
        (SELECT COUNT(*) FROM (SELECT * FROM guarded_group_expected EXCEPT ALL SELECT * FROM guarded_group_mv));
 ----
 0	0
+
+# Projected correlated EXISTS preserves each customer row even when SELECT *
+# returns distinct right-side payloads (#327).
+statement ok
+CREATE TABLE mark_customer (c_custkey INTEGER);
+
+statement ok
+CREATE TABLE mark_orders (o_orderkey INTEGER, o_custkey INTEGER);
+
+statement ok
+INSERT INTO mark_customer VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO mark_orders VALUES (10, 1), (11, 1), (12, 1), (20, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_projected_exists AS
+SELECT c_custkey, EXISTS (SELECT * FROM mark_orders WHERE o_custkey = c_custkey) AS no_orders
+FROM mark_customer;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_projected_exists';
+----
+3
+
+statement ok
+CREATE VIEW expected_projected_exists AS
+SELECT c_custkey, EXISTS (SELECT * FROM mark_orders WHERE o_custkey = c_custkey) AS no_orders
+FROM mark_customer;
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
+
+# id=1 loses its last match, id=3 gains its first, and NULL remains unmatched.
+statement ok
+INSERT INTO mark_customer VALUES (3), (NULL);
+
+statement ok
+UPDATE mark_orders SET o_custkey = 3 WHERE o_orderkey = 10;
+
+statement ok
+DELETE FROM mark_orders WHERE o_custkey = 1;
+
+statement ok
+INSERT INTO mark_orders VALUES (30, 3), (31, NULL), (32, 1);
+
+statement ok
+DELETE FROM mark_orders WHERE o_orderkey = 32;
+
+statement ok
+PRAGMA refresh('mv_projected_exists');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
+
+statement ok
+DELETE FROM mark_orders;
+
+statement ok
+PRAGMA refresh('mv_projected_exists');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
+
+statement ok
+INSERT INTO mark_orders VALUES (10, 1), (11, 1), (12, NULL);
+
+statement ok
+PRAGMA refresh('mv_projected_exists');
+
+query II
+SELECT
+    (SELECT COUNT(*) FROM (FROM mv_projected_exists EXCEPT ALL FROM expected_projected_exists)),
+    (SELECT COUNT(*) FROM (FROM expected_projected_exists EXCEPT ALL FROM mv_projected_exists));
+----
+0	0
