@@ -7,7 +7,8 @@ planning, SQL generation, and execution for that view.
 
 An eligible native DuckDB view classified as `FULL_REFRESH` can also skip its rebuild.
 OpenIVM checks that its tracked inputs have no pending deltas and that the stored query
-still binds to the same repeatable plan used to populate the view. A changed macro or
+still binds to the same repeatable plan used to populate the view. This applies to standalone
+and cascaded views, including repeatable joins and set operations over tracked tables. A changed macro or
 source definition can require a rebuild even without pending deltas. The first empty refresh
 after a rebuild with source changes may need to establish a new proof.
 

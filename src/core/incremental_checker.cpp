@@ -299,24 +299,20 @@ bool IsVolatileExpression(const Expression &expr) {
 	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
 }
 
-static bool HasOnlyTrackedScans(LogicalOperator &op, const case_insensitive_set_t &tracked_sources) {
-	// Order-sensitive row selection needs a separate proof. Start with relational
-	// operators whose output bag depends only on the captured source bags.
-	switch (op.type) {
-	case LogicalOperatorType::LOGICAL_PROJECTION:
-	case LogicalOperatorType::LOGICAL_FILTER:
-	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-		break;
-	case LogicalOperatorType::LOGICAL_GET: {
-		auto table = op.Cast<LogicalGet>().GetTable();
-		return table && table->IsDuckTable() &&
-		       tracked_sources.count(
-		           SqlUtils::FullName(table->ParentCatalog().GetName(), table->ParentSchema().name, table->name)) != 0;
-	}
-	default:
+static bool HasStableTrackedInputs(LogicalOperator &op, const case_insensitive_set_t &tracked_sources) {
+	// Even seeded samples can depend on physical row groups. Secure views can
+	// depend on privileges outside the captured inputs.
+	if (op.type == LogicalOperatorType::LOGICAL_SAMPLE || op.type == LogicalOperatorType::LOGICAL_SECURE_VIEW) {
 		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		auto table = get.GetTable();
+		if (get.extra_info.sample_options || !table || !table->IsDuckTable() ||
+		    !tracked_sources.count(
+		        SqlUtils::FullName(table->ParentCatalog().GetName(), table->ParentSchema().name, table->name))) {
+			return false;
+		}
 	}
 	bool stable = true;
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
@@ -325,7 +321,7 @@ static bool HasOnlyTrackedScans(LogicalOperator &op, const case_insensitive_set_
 		    **root, [&](const auto &expr) { stable = stable && !IsVolatileExpression(expr); });
 	});
 	return stable && std::all_of(op.children.begin(), op.children.end(),
-	                             [&](const auto &child) { return HasOnlyTrackedScans(*child, tracked_sources); });
+	                             [&](const auto &child) { return HasStableTrackedInputs(*child, tracked_sources); });
 }
 
 string FullRefreshPlanSignature(ClientContext &context, const string &query,
@@ -350,7 +346,7 @@ string FullRefreshPlanSignature(ClientContext &context, const string &query,
 		});
 		planner.CreatePlan(std::move(statement));
 		if (!uses_builtin_functions || planner.properties.always_require_rebind ||
-		    !HasOnlyTrackedScans(*planner.plan, tracked_sources) || !LogicalSubtreeIsRepeatable(*planner.plan)) {
+		    !HasStableTrackedInputs(*planner.plan, tracked_sources) || !LogicalSubtreeIsRepeatable(*planner.plan)) {
 			return "";
 		}
 		MemoryStream stream;

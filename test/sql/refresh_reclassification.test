@@ -341,3 +341,74 @@ SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'cascade_volatile')
            WHERE c.operation = 'refresh' AND v.view_sql_name = 'cascade_volatile'));
 ----
 3	0	0	true
+
+# Standalone full-refresh views can prove unchanged inputs across joins and CTEs with set operations.
+statement ok
+CREATE TABLE broad_left (id INT, k INT, v INT);
+CREATE TABLE broad_right (id INT, k INT, v INT);
+INSERT INTO broad_left VALUES (1, 10, 4), (2, 20, 6), (3, NULL, 7);
+INSERT INTO broad_right VALUES (1, 10, 6), (2, 10, 8), (3, NULL, 9);
+CREATE MATERIALIZED VIEW broad_join AS
+    SELECT l.k, median(r.v) AS med, count(*) AS n
+    FROM broad_left l LEFT JOIN broad_right r ON l.k IS NOT DISTINCT FROM r.k GROUP BY l.k;
+CREATE VIEW broad_expected_join AS
+    SELECT l.k, median(r.v) AS med, count(*) AS n
+    FROM broad_left l LEFT JOIN broad_right r ON l.k IS NOT DISTINCT FROM r.k GROUP BY l.k;
+CREATE MATERIALIZED VIEW broad_set AS
+    WITH inputs AS MATERIALIZED (
+        SELECT k, v FROM broad_left UNION ALL SELECT k, v FROM broad_right
+        EXCEPT ALL SELECT k, v FROM broad_right WHERE v < 8
+    )
+    SELECT k, any_value(v ORDER BY v) AS first, len(array_agg(v)) AS n FROM inputs GROUP BY k;
+CREATE VIEW broad_expected_set AS
+    WITH inputs AS MATERIALIZED (
+        SELECT k, v FROM broad_left UNION ALL SELECT k, v FROM broad_right
+        EXCEPT ALL SELECT k, v FROM broad_right WHERE v < 8
+    )
+    SELECT k, any_value(v ORDER BY v) AS first, len(array_agg(v)) AS n FROM inputs GROUP BY k;
+
+query II
+SELECT COUNT(*), COUNT(*) FILTER (WHERE type = 3)
+FROM openivm_views WHERE view_sql_name IN ('broad_join', 'broad_set');
+----
+2	2
+
+statement ok
+PRAGMA refresh('broad_join');
+PRAGMA refresh('broad_set');
+
+query I
+SELECT COUNT(*) FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+WHERE c.operation = 'refresh' AND v.view_sql_name IN ('broad_join', 'broad_set');
+----
+0
+
+query IIII
+SELECT (SELECT COUNT(*) FROM (FROM broad_join EXCEPT ALL FROM broad_expected_join)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_join EXCEPT ALL FROM broad_join)),
+       (SELECT COUNT(*) FROM (FROM broad_set EXCEPT ALL FROM broad_expected_set)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_set EXCEPT ALL FROM broad_set));
+----
+0	0	0	0
+
+# Change one input, including first and last matches and a conflicting batch on a NULL key.
+statement ok
+INSERT INTO broad_right VALUES (4, 20, 10), (5, NULL, 12);
+UPDATE broad_right SET v = 13 WHERE id IN (4, 5);
+DELETE FROM broad_right WHERE id IN (1, 2, 5);
+PRAGMA refresh('broad_join');
+PRAGMA refresh('broad_set');
+
+query I
+SELECT COUNT(DISTINCT v.view_sql_name) FROM openivm_compiled_statements c JOIN openivm_views v USING (view_name)
+WHERE c.operation = 'refresh' AND v.view_sql_name IN ('broad_join', 'broad_set');
+----
+2
+
+query IIII
+SELECT (SELECT COUNT(*) FROM (FROM broad_join EXCEPT ALL FROM broad_expected_join)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_join EXCEPT ALL FROM broad_join)),
+       (SELECT COUNT(*) FROM (FROM broad_set EXCEPT ALL FROM broad_expected_set)),
+       (SELECT COUNT(*) FROM (FROM broad_expected_set EXCEPT ALL FROM broad_set));
+----
+0	0	0	0
