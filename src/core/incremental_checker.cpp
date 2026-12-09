@@ -1,9 +1,14 @@
 #include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/spark_expression_marker.hpp"
+#include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/hash_functions.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/enums/on_entry_not_found.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -21,6 +26,10 @@
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/logical_operator_repeatability.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/planner.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
@@ -288,6 +297,78 @@ bool IsVolatileExpression(const Expression &expr) {
 		return *timestamp_volatility;
 	}
 	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
+}
+
+static bool HasOnlyTrackedScans(LogicalOperator &op, const case_insensitive_set_t &tracked_sources) {
+	// Order-sensitive row selection needs a separate proof. Start with relational
+	// operators whose output bag depends only on the captured source bags.
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		break;
+	case LogicalOperatorType::LOGICAL_GET: {
+		auto table = op.Cast<LogicalGet>().GetTable();
+		return table && table->IsDuckTable() &&
+		       tracked_sources.count(
+		           SqlUtils::FullName(table->ParentCatalog().GetName(), table->ParentSchema().name, table->name)) != 0;
+	}
+	default:
+		return false;
+	}
+	bool stable = true;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		stable = stable && !(*root)->RequiresRebind();
+		ExpressionIterator::VisitExpression<BoundFunctionExpression>(
+		    **root, [&](const auto &expr) { stable = stable && !IsVolatileExpression(expr); });
+	});
+	return stable && std::all_of(op.children.begin(), op.children.end(),
+	                             [&](const auto &child) { return HasOnlyTrackedScans(*child, tracked_sources); });
+}
+
+string FullRefreshPlanSignature(ClientContext &context, const string &query,
+                                const case_insensitive_set_t &tracked_sources) {
+	if (tracked_sources.empty()) {
+		return "";
+	}
+	// Rebind before skipping. A macro, SQL view, implicit cast or ordering
+	// setting can change the plan without writing a source delta.
+	try {
+		auto statement = SqlUtils::TryParseSelect(query);
+		if (!statement) {
+			return "";
+		}
+		Planner planner(context);
+		bool uses_builtin_functions = true;
+		planner.binder->SetCatalogLookupCallback([&](CatalogEntry &entry) {
+			if (entry.type == CatalogType::SCALAR_FUNCTION_ENTRY ||
+			    entry.type == CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+				uses_builtin_functions = uses_builtin_functions && entry.internal;
+			}
+		});
+		planner.CreatePlan(std::move(statement));
+		if (!uses_builtin_functions || planner.properties.always_require_rebind ||
+		    !HasOnlyTrackedScans(*planner.plan, tracked_sources) || !LogicalSubtreeIsRepeatable(*planner.plan)) {
+			return "";
+		}
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.GetSerializationData().Set<ClientContext &>(context);
+		serializer.Begin();
+		planner.plan->Serialize(serializer);
+		serializer.End();
+		hash_bytes digest;
+		hash_str encoded;
+		sha256(*context.db->GetMbedTLSUtil(false), stream.GetData(), stream.GetPosition(), digest);
+		hex256(digest, encoded);
+		return string(DuckDB::LibraryVersion()) + "/" + SqlUtils::GetStringSetting(context, "TimeZone") + "/" +
+		       string(reinterpret_cast<const char *>(encoded), sizeof(encoded));
+	} catch (const Exception &ex) {
+		OPENIVM_DEBUG_PRINT("[REFRESH] Could not prove a repeatable full-refresh binding: %s\n", ex.what());
+		return "";
+	}
 }
 
 static bool IsNonFoldableUnnestExpression(const Expression &expr) {

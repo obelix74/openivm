@@ -864,9 +864,14 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
 	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
 	const bool duckdb = dialect == SqlDialect::DUCKDB;
+	// A full refresh that can attest its binding needs a new data generation even when
+	// an explicit transaction cannot advance the source watermark.
+	const auto refresh_time_sql = duckdb && !metadata.GetFullRefreshPlan(view_name).IsNull()
+	                                  ? ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL)
+	                                  : "";
 	string update_ts_sql;
 	if (!caller_transaction) {
-		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + " WHERE " +
+		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + refresh_time_sql + " WHERE " +
 		                RefreshMetadata::ViewKeyPredicate(view_name, "view_name", duckdb) + ";\n";
 	}
 
@@ -877,7 +882,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 		}
 		string resolved = metadata.ResolveDeltaQualifiedName(view_name, dt, attached_catalog, attached_schema);
 		if (caller_transaction) {
-			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + " WHERE " +
+			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + refresh_time_sql + " WHERE " +
 			                 RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, duckdb) + ";\n";
 		}
 		// Consumers are keyed by the source; the physical delta may sit in an internal schema.
@@ -1672,15 +1677,23 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 	return delta_specs;
 }
 
+static QualifiedName WithSourceLocation(const QualifiedName &name, const string &catalog, const string &schema) {
+	return QualifiedName(name.Catalog().GetIdentifierName().empty() ? Identifier(catalog) : name.Catalog(),
+	                     name.Schema().GetIdentifierName().empty() ? Identifier(schema) : name.Schema(), name.Name());
+}
+
 optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
                                                    const string &catalog_name, const string &schema_name) {
 	auto owner = PublishedSourceViewName(source_name);
-	if (owner == source_name || metadata.GetViewQuery(owner).empty()) {
+	if (owner == source_name) {
 		return {};
 	}
-	auto location = metadata.GetStoredViewLocation(owner, catalog_name, schema_name);
-	return QualifiedName(Identifier(location.catalog_name), Identifier(location.schema_name),
-	                     Identifier(metadata.GetViewSQLName(owner)));
+	auto names = metadata.GetPublicViewNames({owner});
+	auto name = names.find(owner);
+	if (name == names.end()) {
+		return {};
+	}
+	return WithSourceLocation(name->second, catalog_name, schema_name);
 }
 
 openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &view_name, string &view_query_sql,
@@ -1688,6 +1701,16 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &v
                                                 const string &view_catalog_name, const string &view_schema_name,
                                                 const string &attached_db_catalog_name,
                                                 const string &attached_db_schema_name) {
+	Parser parser(*con.context);
+	parser.ParseQuery(view_query_sql);
+	auto &statement = *parser.statements.at(0);
+	auto unqualified = [](const BaseTableRef &ref) {
+		return ref.GetQualifiedName().Catalog().GetIdentifierName().empty() &&
+		       ref.GetQualifiedName().Schema().GetIdentifierName().empty();
+	};
+	bool needs_qualification = false;
+	SqlUtils::VisitSourceReferences(
+	    statement, [&](BaseTableRef &ref) { needs_qualification = needs_qualification || unqualified(ref); });
 	case_insensitive_map_t<RefreshMetadata::SourceLocation> locations;
 	case_insensitive_set_t ambiguous_names;
 	RefreshMetadata metadata(con);
@@ -1701,40 +1724,52 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &v
 			locations[name] = location;
 		}
 	};
-	OPENIVM_DEBUG_PRINT("[UPSERT] Qualifying %zu sources for %s from one metadata snapshot\n", delta_sources.size(),
-	                    view_name.c_str());
-	for (auto &source : delta_sources) {
-		string catalog_name = source.catalog_name;
-		string schema_name = source.schema_name;
-		if (catalog_name.empty() || schema_name.empty()) {
-			auto loc =
-			    ResolveDuckLakeSourceLocation(con, view_name, source.table_name, view_catalog_name, view_schema_name,
-			                                  attached_db_catalog_name, attached_db_schema_name);
-			catalog_name = loc.catalog_name;
-			schema_name = loc.schema_name;
+	if (needs_qualification) {
+		vector<string> parent_keys;
+		vector<pair<string, RefreshMetadata::SourceLocation>> publications;
+		for (auto &source : delta_sources) {
+			string catalog_name = source.catalog_name;
+			string schema_name = source.schema_name;
+			if (catalog_name.empty() || schema_name.empty()) {
+				auto loc =
+				    ResolveDuckLakeSourceLocation(con, view_name, source.table_name, view_catalog_name,
+				                                  view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+				catalog_name = loc.catalog_name;
+				schema_name = loc.schema_name;
+			}
+			if (catalog_name.empty() || schema_name.empty()) {
+				continue;
+			}
+			auto base_name = BaseTableNameFromDeltaKey(
+			    RefreshMetadata::SourceTableName(source.table_name, catalog_name, schema_name));
+			add_location(base_name, {catalog_name, schema_name});
+			auto owner = PublishedSourceViewName(base_name);
+			if (owner != base_name) {
+				parent_keys.push_back(owner);
+				publications.emplace_back(std::move(owner),
+				                          RefreshMetadata::SourceLocation {catalog_name, schema_name});
+			}
 		}
-		if (catalog_name.empty() || schema_name.empty()) {
-			continue;
+		// Legacy SQL can name a public parent while its delta metadata names the internal publication.
+		auto public_names = metadata.GetPublicViewNames(parent_keys);
+		for (auto &publication : publications) {
+			auto name = public_names.find(publication.first);
+			if (name != public_names.end()) {
+				auto location =
+				    WithSourceLocation(name->second, publication.second.catalog_name, publication.second.schema_name);
+				add_location(location.Name().GetIdentifierName(),
+				             {location.Catalog().GetIdentifierName(), location.Schema().GetIdentifierName()});
+			}
 		}
-		string base_name =
-		    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog_name, schema_name));
-		add_location(base_name, {catalog_name, schema_name});
-		// Legacy original-SQL definitions can name a public parent MV while their delta
-		// metadata names its physical publication/backing relation in the internal schema.
-		if (auto public_source = ResolvePublicRefreshSource(metadata, base_name, catalog_name, schema_name)) {
-			add_location(public_source->Name().GetIdentifierName(),
-			             {public_source->Catalog().GetIdentifierName(), public_source->Schema().GetIdentifierName()});
-		}
+		OPENIVM_DEBUG_PRINT("[UPSERT] Qualified %zu source locations for %s (%zu public parents)\n", locations.size(),
+		                    view_name.c_str(), public_names.size());
 	}
-	Parser parser(*con.context);
-	parser.ParseQuery(view_query_sql);
 	bool qualified = false;
 	openivm::TimeTravelPins pins;
 	con.context->RunFunctionInTransaction([&]() {
-		pins = openivm::TimeTravelPins::Peel(*con.context, *parser.statements.at(0), [&](BaseTableRef &ref) {
+		pins = openivm::TimeTravelPins::Peel(*con.context, statement, [&](BaseTableRef &ref) {
 			auto location = locations.find(ref.Table().GetIdentifierName());
-			if (location != locations.end() && ref.GetQualifiedName().Catalog().GetIdentifierName().empty() &&
-			    ref.GetQualifiedName().Schema().GetIdentifierName().empty()) {
+			if (location != locations.end() && unqualified(ref)) {
 				if (ambiguous_names.find(ref.Table().GetIdentifierName()) != ambiguous_names.end()) {
 					throw BinderException(
 					    "OpenIVM cannot recover the schema of legacy unqualified source '%s' in '%s'; "

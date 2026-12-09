@@ -2,6 +2,7 @@
 #include "core/mv_profiler.hpp"
 
 #include "core/compiled_sql_archive.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/openivm_extension.hpp"
@@ -35,6 +36,7 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include <chrono>
 
 namespace duckdb {
@@ -42,7 +44,8 @@ namespace duckdb {
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const string &view_catalog_name, const string &view_schema_name,
                                 const string &view_name, const string &attached_db_catalog_name,
-                                const string &attached_db_schema_name, DeltaActivityResult *active_activity);
+                                const string &attached_db_schema_name, DeltaActivityResult *active_activity,
+                                const string &full_refresh_plan = "");
 
 // User-facing "schema.name" for error messages; view_key is the internal storage key.
 static string DisplayViewName(RefreshMetadata &metadata, const string &view_schema_name, const string &view_key) {
@@ -243,6 +246,26 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	return true;
 }
 
+// A binding proof cannot cover a source whose writes this native program does not track.
+static string ReadFullRefreshPlanSignature(Connection &con, RefreshMetadata &metadata, const string &view_name,
+                                           const string &catalog_name) {
+	case_insensitive_set_t tracked_sources;
+	for (auto &source : metadata.GetDeltaSources(view_name)) {
+		if (!StringUtil::CIEquals(source.catalog_name, catalog_name) ||
+		    !StringUtil::CIEquals(source.catalog_type, "duckdb")) {
+			return "";
+		}
+		auto name = BaseTableNameFromDeltaKey(
+		    RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name));
+		tracked_sources.insert(SqlUtils::FullName(source.catalog_name, source.schema_name, name));
+	}
+	string signature;
+	con.context->RunFunctionInTransaction([&]() {
+		signature = FullRefreshPlanSignature(*con.context, metadata.GetViewQuery(view_name), tracked_sources);
+	});
+	return signature;
+}
+
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
@@ -271,9 +294,10 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// It follows the lease: until then another client sharing remote metadata may refresh or replace
 	// the view. The lease is re-entrant, so it nests under the one RefreshNodeWithHooks holds.
 	auto view_record = probe_meta.LoadView(vn);
-	if (allow_reclassification && view_record &&
-	    TryReclassifyView(context, probe_con, probe_meta, metadata_location, *view_record, view_catalog_name,
-	                      view_schema_name)) {
+	const bool reclassified = allow_reclassification && view_record &&
+	                          TryReclassifyView(context, probe_con, probe_meta, metadata_location, *view_record,
+	                                            view_catalog_name, view_schema_name);
+	if (reclassified) {
 		view_record = probe_meta.LoadView(vn);
 	}
 	// Served from the record rather than another metadata read.
@@ -301,12 +325,33 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	}
 	DeltaActivityResult delta_activity;
 	DeltaActivityResult *precomputed_delta_activity = nullptr;
+	Value previous_plan;
+	if (allow_reclassification && !reclassified && !cross_system && view_record &&
+	    probe_meta.GetViewType(vn) == RefreshType::FULL_REFRESH) {
+		previous_plan = probe_meta.GetFullRefreshPlan(vn);
+	}
+	string skippable_plan;
+	if (!previous_plan.IsNull() && !view_record->deltas.empty()) {
+		// Native views can inherit a recovery marker, or have been rebuilt by
+		// a replayed program that advanced their watermarks without attesting its binding.
+		auto marker = view_record->view.find("refresh_in_progress");
+		auto &first_source = view_record->deltas.front();
+		auto refreshed_at = first_source.find("last_refresh_ts");
+		if (marker != view_record->view.end() && !marker->second.IsNull() && !marker->second.GetValue<bool>() &&
+		    refreshed_at != first_source.end() && !refreshed_at->second.IsNull()) {
+			auto prefix = to_string(refreshed_at->second.GetValue<timestamp_t>().value) + "/";
+			auto &proof = StringValue::Get(previous_plan);
+			if (StringUtil::StartsWith(proof, prefix)) {
+				skippable_plan = proof.substr(prefix.size());
+			}
+		}
+	}
 	// An interrupted view must recompute even without pending deltas, or its marker stays set.
 	if (skip_empty_refresh && !was_interrupted) {
 		// The shortcut advances DuckLake watermarks, which only the lease holder may do.
 		lease.Require(display_name);
 		if (TrySkipEmptyRefresh(context, probe_meta, probe_con, view_catalog_name, view_schema_name, vn,
-		                        attached_db_catalog_name, attached_db_schema_name, &delta_activity)) {
+		                        attached_db_catalog_name, attached_db_schema_name, &delta_activity, skippable_plan)) {
 			profiler.AddTotal();
 			profiler.Flush();
 			return;
@@ -667,6 +712,21 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			return program_result;
 		};
 
+		if (!previous_plan.IsNull()) {
+			// Bind under the transaction that evaluates the stored query, so concurrent
+			// catalog DDL cannot leave a proof for a different materialized result.
+			D_ASSERT(tx_open && !delete_retry_plan.IsActive());
+			auto actual_plan = ReadFullRefreshPlanSignature(exec_con, probe_meta, vn, view_catalog_name);
+			auto timestamp = MetaTransaction::Get(*exec_con.context).GetCurrentTransactionStartTimestamp();
+			auto proof = actual_plan.empty() ? "" : to_string(timestamp.value) + "/" + actual_plan;
+			if (proof != StringValue::Get(previous_plan)) {
+				// A replay carries this literal timestamp rather than attesting the replay's binding.
+				sql += "\nUPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
+				       " SET full_refresh_plan = " + Value(proof).ToSQLString() + " WHERE " +
+				       RefreshMetadata::ViewKeyPredicate(vn) + ";\n";
+				set_archived_program();
+			}
+		}
 		result = execute_program(sql, delete_retry_plan.IsActive() ? &delete_retry_plan : nullptr);
 		if (retry_required) {
 			D_ASSERT(tx_open);
@@ -1044,18 +1104,23 @@ static AuxCatalogTarget ResolveAuxCatalogTarget(RefreshMetadata &metadata, Conne
 static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadata, Connection &con,
                                 const string &view_catalog_name, const string &view_schema_name,
                                 const string &view_name, const string &attached_db_catalog_name,
-                                const string &attached_db_schema_name, DeltaActivityResult *active_activity) {
+                                const string &attached_db_schema_name, DeltaActivityResult *active_activity,
+                                const string &full_refresh_plan) {
 	// An explicit recompute is also a repair path when no source deltas were captured.
 	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
-	if (metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH) {
-		return false;
-	}
-	auto aux_target = ResolveAuxCatalogTarget(metadata, con, view_name, view_catalog_name, view_schema_name);
-	if (metadata.AuxStateNeedsRepair(view_name, aux_target.catalog_name, aux_target.schema_name)) {
-		return false;
+	const bool full_refresh = metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH;
+	if (full_refresh) {
+		if (full_refresh_plan.empty()) {
+			return false;
+		}
+	} else {
+		auto aux_target = ResolveAuxCatalogTarget(metadata, con, view_name, view_catalog_name, view_schema_name);
+		if (metadata.AuxStateNeedsRepair(view_name, aux_target.catalog_name, aux_target.schema_name)) {
+			return false;
+		}
 	}
 
 	auto delta_tables = metadata.GetDeltaTables(view_name);
@@ -1066,6 +1131,14 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 			*active_activity = std::move(activity);
 		}
 		return false;
+	}
+
+	if (full_refresh) {
+		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
+		if (ReadFullRefreshPlanSignature(con, metadata, view_name, view_catalog_name) != full_refresh_plan) {
+			return false;
+		}
 	}
 
 	for (auto &advance : activity.ducklake_snapshot_advances) {

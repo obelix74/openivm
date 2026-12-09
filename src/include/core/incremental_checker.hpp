@@ -8,6 +8,10 @@ namespace duckdb {
 
 bool IsVolatileExpression(const Expression &expr);
 
+// A binding proof for repeatable SELECTs reading only the given native scan identities.
+string FullRefreshPlanSignature(ClientContext &context, const string &query,
+                                const case_insensitive_set_t &tracked_sources);
+
 class Binder;
 class QueryNode;
 
