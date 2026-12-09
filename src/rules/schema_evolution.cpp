@@ -325,7 +325,7 @@ static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, Refr
 		if (sql.empty()) {
 			return false;
 		}
-		auto parser = Parser::GetBuiltinParser();
+		Parser parser(SqlUtils::BuiltinParserOptions(context));
 		parser.ParseQuery(sql);
 		if (parser.statements.empty() || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
 			throw CatalogException("Cannot rewrite materialized view '" + view_name +

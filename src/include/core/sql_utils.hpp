@@ -74,6 +74,9 @@ public:
 	static bool CanRetractOnInsert(const string &query_sql, bool projection);
 	static void WriteFile(const string &filename, bool append, const string &compiled_query);
 	static string EscapeSingleQuotes(const string &input);
+	// DuckDB's builtin grammar without parser extensions, with the session's max_expression_depth. Internal
+	// parses of a view's SQL use it, so a view the session's settings can create can also be parsed again.
+	static ParserOptions BuiltinParserOptions(ClientContext &context);
 	// Null for a parse error, multiple statements, or a statement other than SELECT.
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql);
 	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING

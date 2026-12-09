@@ -851,6 +851,12 @@ TableCatalogEntry &SqlUtils::GetTable(ClientContext &context, const string &cata
 	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)));
 }
 
+ParserOptions SqlUtils::BuiltinParserOptions(ClientContext &context) {
+	auto options = ParserOptions::Builtin();
+	options.max_expression_depth = Settings::Get<MaxExpressionDepthSetting>(context);
+	return options;
+}
+
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 	auto parser = Parser::GetBuiltinParser();
 	try {

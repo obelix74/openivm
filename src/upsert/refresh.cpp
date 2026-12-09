@@ -202,7 +202,7 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	                                                                     : query->second.GetValue<string>();
 	ErrorData failure;
 	try {
-		auto parser = Parser::GetBuiltinParser();
+		Parser parser(SqlUtils::BuiltinParserOptions(context));
 		parser.ParseQuery("CREATE TABLE IF NOT EXISTS " + target + " AS " + original);
 		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::CREATE_STATEMENT) {
 			throw InvalidInputException("Invalid stored definition for reclassifying materialized view %s", target);
@@ -1592,7 +1592,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
 	// can distinguish them from deltas retained for other consumers.
 	auto timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
-	ParserOptions options = ParserOptions::Builtin();
+	ParserOptions options = SqlUtils::BuiltinParserOptions(context);
 	options.extensions = nullptr;
 	Parser parser(options);
 	parser.ParseQuery(program);
