@@ -4,6 +4,8 @@
 #include "core/compiled_sql_archive.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/openivm_extension.hpp"
+#include "core/parser.hpp"
 #include "core/parser_ddl.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/published_view.hpp"
@@ -18,6 +20,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/enums/catalog_type.hpp"
+#include "duckdb/common/printer.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
@@ -25,6 +28,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
@@ -166,13 +170,86 @@ static bool WritesViewDelta(const string &statement, const string &view_name) {
 	return false;
 }
 
+static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, RefreshMetadata &metadata,
+                              const MetadataLocation &location, const RefreshMetadata::ViewRecord &record,
+                              const string &catalog, const string &schema) {
+	auto classified = record.view.find("classification_version");
+	if (classified == record.view.end() || classified->second.IsNull() || !location.IsNative()) {
+		return false;
+	}
+	auto version = OpenivmExtension().Version();
+	if (version.empty() || classified->second.GetValue<string>() == version ||
+	    metadata.GetViewType(record.view_name) != RefreshType::FULL_REFRESH ||
+	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
+		return false;
+	}
+	// Native upgrades need a single transaction for the backing data and metadata.
+	if (!StringUtil::CIEquals(location.catalog, catalog) && !metadata.IsDuckLakeCatalog(catalog)) {
+		return false;
+	}
+	// Run the lifecycle program before pinning source watermarks for this refresh.
+	Connection replacement(*context.db);
+	TransactionalMVLockState::ShareMutationOwner(context, *replacement.context);
+	replacement.context->config.user_settings = context.config.user_settings;
+	Settings::Set<DefaultCollationSetting>(*replacement.context, SetScope::SESSION,
+	                                       metadata.GetRefreshCollation(record.view_name, context));
+	auto target = SqlUtils::FullName(catalog, schema, metadata.GetViewSQLName(record.view_name));
+	auto query = record.view.find("reclassification_query");
+	auto original = query == record.view.end() || query->second.IsNull() ? metadata.GetViewQuery(record.view_name)
+	                                                                     : query->second.GetValue<string>();
+	ErrorData failure;
+	try {
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery("CREATE TABLE IF NOT EXISTS " + target + " AS " + original);
+		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::CREATE_STATEMENT) {
+			throw InvalidInputException("Invalid stored definition for reclassifying materialized view %s", target);
+		}
+		auto data = make_uniq<MaterializedViewParseData>(std::move(parser.statements.front()),
+		                                                 metadata.GetRefreshInterval(record.view_name));
+		data->target_name = target;
+		data->is_replace = true;
+		data->reclassify = true;
+		data->view_query = std::move(original);
+		data->original_query = "CREATE OR REPLACE MATERIALIZED VIEW " + target + " AS " + data->view_query;
+		auto statement = make_uniq<ExtensionStatement>(
+		    MaterializedViewParserExtension(MaterializedViewParserExtension::ParseCreateFunction,
+		                                    MaterializedViewParserExtension::PlanCreateFunction),
+		    std::move(data));
+		auto result = replacement.Query(std::move(statement));
+		if (!result->HasError()) {
+			return true;
+		}
+		failure = result->GetErrorObject();
+	} catch (const Exception &error) {
+		failure = ErrorData(error);
+	}
+	// Native replacement rolls back. A staged replacement can commit writes during publication.
+	const auto type = failure.Type();
+	if (ReclassificationState::Get(*replacement.context).publication_started) {
+		failure.Throw("Could not reclassify " + target + " after DuckLake replacement publication started: ");
+	}
+	if (Exception::InvalidatesDatabase(type) || type == ExceptionType::INTERRUPT ||
+	    type == ExceptionType::OUT_OF_MEMORY || type == ExceptionType::PERMISSION ||
+	    type == ExceptionType::DATA_CORRUPTION) {
+		failure.Throw("Could not reclassify materialized view " + target + ": ");
+	}
+	SqlUtils::QueryOrThrow(metadata_con,
+	                       "UPDATE " + location.Table(openivm::VIEWS_TABLE) +
+	                           " SET classification_version = " + Value(version).ToSQLString() + " WHERE " +
+	                           RefreshMetadata::ViewKeyPredicate(record.view_name),
+	                       "Could not record the reclassification attempt for %s: %s", target);
+	Printer::Print("Warning: could not upgrade materialized view " + target +
+	               ". OpenIVM will run a full refresh. Please report this error to OpenIVM: " + failure.RawMessage());
+	return true;
+}
+
 // Generate and execute refresh SQL for a single view while the caller owns the mutation gate.
 // When openivm_adaptive_refresh is on, also computes a cost estimate before execution
 // and records execution history for the learned cost model.
 static void RefreshViewAttempt(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                                const string &vn, bool cross_system, const string &attached_db_catalog_name,
                                const string &attached_db_schema_name, bool skip_empty_refresh, const string &after_hook,
-                               idx_t attempt) {
+                               idx_t attempt, bool allow_reclassification) {
 	MVProfiler profiler(context, "total_refresh", vn, view_catalog_name);
 	profiler.AddMeasuredStep("acquire_locks", 0, "database mutation gate pre-acquired");
 	Connection probe_con(*context.db.get());
@@ -194,6 +271,11 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// It follows the lease: until then another client sharing remote metadata may refresh or replace
 	// the view. The lease is re-entrant, so it nests under the one RefreshNodeWithHooks holds.
 	auto view_record = probe_meta.LoadView(vn);
+	if (allow_reclassification && view_record &&
+	    TryReclassifyView(context, probe_con, probe_meta, metadata_location, *view_record, view_catalog_name,
+	                      view_schema_name)) {
+		view_record = probe_meta.LoadView(vn);
+	}
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
 	// Before anything reads source deltas, including the empty-delta shortcut below.
@@ -910,11 +992,12 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 static void RefreshViewSerialized(ClientContext &context, const string &view_catalog_name,
                                   const string &view_schema_name, const string &vn, bool cross_system,
                                   const string &attached_db_catalog_name, const string &attached_db_schema_name,
-                                  bool skip_empty_refresh, const string &after_hook = "") {
+                                  bool skip_empty_refresh, const string &after_hook, bool allow_reclassification) {
 	for (idx_t attempt = 0;; attempt++) {
 		try {
 			RefreshViewAttempt(context, view_catalog_name, view_schema_name, vn, cross_system, attached_db_catalog_name,
-			                   attached_db_schema_name, skip_empty_refresh, after_hook, attempt);
+			                   attached_db_schema_name, skip_empty_refresh, after_hook, attempt,
+			                   allow_reclassification);
 			return;
 		} catch (ConcurrentSourceChangeException &ex) {
 			if (attempt + 1 >= MAX_CONCURRENT_SOURCE_ATTEMPTS) {
@@ -1145,7 +1228,8 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 			RefreshViewSerialized(context, view_catalog_name, view_schema_name, view_name, cross_system,
 			                      attached_db_catalog_name, attached_db_schema_name,
 			                      !has_refresh_hook || pending_after_hook,
-			                      !staged_after_hook && hook_mode == "after" ? hook_sql : "");
+			                      !staged_after_hook && hook_mode == "after" ? hook_sql : "",
+			                      !has_refresh_hook && context.transaction.IsAutoCommit());
 		}
 
 		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace")) {

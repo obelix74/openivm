@@ -526,6 +526,12 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	};
 	for (auto &q : ddl) {
 		require_lifecycle();
+		if (q == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
+			// A failed staging query can still leave the original view intact.
+			flush_pending();
+			ReclassificationState::Get(context).publication_started = true;
+			continue;
+		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_PROFILE_TABLE_PREFIX)) {
 			profiler.SetProfileTable(q.substr(strlen(OPENIVM_DDL_PROFILE_TABLE_PREFIX)));
 			continue;
@@ -1697,6 +1703,10 @@ string RenderTransactionalDDL(ClientContext &context, const vector<Value> &param
 	}
 	append_statement("SELECT true AS \"MATERIALIZED VIEW CREATION\"");
 	return sql;
+}
+
+ReclassificationState &ReclassificationState::Get(ClientContext &context) {
+	return *context.registered_state->GetOrCreate<ReclassificationState>("openivm_reclassification");
 }
 
 void ExecuteStagedDDL(ClientContext &context, const vector<Value> &parameters) {
