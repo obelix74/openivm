@@ -8,7 +8,11 @@
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 
+#include <optional>
+
 namespace duckdb {
+
+std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInput input);
 
 struct JoinLeafInfo {
 	vector<size_t> path;

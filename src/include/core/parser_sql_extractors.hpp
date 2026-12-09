@@ -2,6 +2,7 @@
 #define OPENIVM_PARSER_SQL_EXTRACTORS_HPP
 
 #include "duckdb.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "core/refresh_metadata.hpp"
 
 namespace duckdb {
@@ -67,6 +68,12 @@ bool ExtractCountDistinctAggregate(const string &original_sql, const vector<stri
                                    const vector<string> &output_names, CountDistinctExtract &out);
 bool ExtractFilteredGroupCount(const string &original_sql, const vector<string> &output_names,
                                FilteredGroupCountExtract &out);
+class SelectNode;
+using DescribeLookupSource =
+    std::function<case_insensitive_map_t<LogicalType>(SelectNode &, TableRef &, optional_ptr<idx_t>)>;
+bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_join_limit,
+                                   const DescribeLookupSource &describe);
+
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).
 // Rewrites each relation a query reads, also in subqueries, to qualify(relation) when that is a
 // catalog.schema.table name; references to the query's CTEs stay. Keeps references' names as aliases.
