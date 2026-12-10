@@ -1054,3 +1054,87 @@ FROM openivm_compile_with_facts('sph_shape_proj',
 WHERE stmt_kind = 'data';
 ----
 true
+
+# Issue #317: nested group keys holding floating zeros count their -0.0 and +0.0 rows. Spark programs, including the
+# aux-state DISTINCT path, render those counts with Spark functions, and the DuckDB-only sign fix-up is not emitted.
+statement ok
+CREATE TABLE sph_nested_zero(g DOUBLE, v INT);
+
+statement ok
+INSERT INTO sph_nested_zero VALUES ('-0.0', 1), (1.0, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_list AS SELECT [g] AS k, COUNT(*) c FROM sph_nested_zero GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_struct AS SELECT DISTINCT {'x': g, 'y z': [g]} AS st FROM sph_nested_zero;
+
+statement ok
+SET openivm_distinct_aux_state=true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_aux AS
+    SELECT [g] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+SET openivm_distinct_aux_state=false;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph_nested_zero_%' ORDER BY view_sql_name;
+----
+sph_nested_zero_aux	8
+sph_nested_zero_list	0
+sph_nested_zero_struct	0
+
+statement ok
+INSERT INTO sph_nested_zero VALUES (0.0, 3);
+
+statement ok
+DELETE FROM sph_nested_zero WHERE v = 1;
+
+statement ok
+UPDATE sph_nested_zero SET v = v + 10 WHERE g = 1.0 OR v = 3;
+
+foreach view list struct aux
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND string_agg(sql, ' ') LIKE '%array_contains(transform(%'
+   AND NOT regexp_matches(string_agg(sql, ' '),
+       '(list_transform|list_contains|list_bool_or|list_aggr|struct_extract|struct_pack|signbit|lambda )')
+FROM openivm_compile_with_facts('sph_nested_zero_{view}', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+endloop
+
+# The same views refresh natively and match their defining queries.
+statement ok
+CREATE VIEW sph_nested_zero_list_expected AS SELECT [g] AS k, COUNT(*) c FROM sph_nested_zero GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_struct_expected AS SELECT DISTINCT {'x': g, 'y z': [g]} AS st FROM sph_nested_zero;
+
+statement ok
+CREATE VIEW sph_nested_zero_aux_expected AS
+    SELECT [g] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+foreach view list struct aux
+
+statement ok
+PRAGMA refresh('sph_nested_zero_{view}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_nested_zero_{view} EXCEPT ALL SELECT * FROM sph_nested_zero_{view}_expected) UNION ALL (SELECT * FROM sph_nested_zero_{view}_expected EXCEPT ALL SELECT * FROM sph_nested_zero_{view}));
+----
+0
+
+endloop
+
+query III
+SELECT (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_list WHERE k = [0.0::DOUBLE]),
+       (SELECT string_agg(st::VARCHAR, ',') FROM sph_nested_zero_struct WHERE st.x = 0),
+       (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_aux WHERE k = [0.0::DOUBLE]);
+----
+[0.0]	{'x': 0.0, 'y z': [0.0]}	[0.0]

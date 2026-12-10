@@ -1701,10 +1701,9 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, true) + ")";
 			auto to_negative = "(" + positive_zeros->second + " = 0 AND " +
 			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, false) + ")";
-			assignments.push_back(quoted_key + " = CASE WHEN " + to_positive + " THEN " +
-			                      SqlUtils::NestedZeroSignSQL(quoted_key, type, false) + " WHEN " + to_negative +
-			                      " THEN " + SqlUtils::NestedZeroSignSQL(quoted_key, type, true) + " ELSE " +
-			                      quoted_key + " END");
+			assignments.push_back(quoted_key + " = " +
+			                      SqlUtils::NestedZeroRepresentativeSQL(quoted_key, type, negative_zeros->second,
+			                                                            positive_zeros->second));
 			flips.push_back(to_positive);
 			flips.push_back(to_negative);
 			continue;
@@ -2263,6 +2262,17 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			updated_column_expressions[key] = SqlUtils::FloatingRepresentativeSQL(
 			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")",
 			    updated_column_expressions.at(aggregate_raw_names.at(count->second)), group_count);
+			continue;
+		}
+		auto negative_zeros = negative_zero_counts.find(quoted_key);
+		auto positive_zeros = positive_zero_counts.find(quoted_key);
+		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
+		    options.dialect == SqlDialect::DUCKDB) {
+			// Likewise for a nested key: derived outputs read the representative its sign fix-up stores.
+			updated_column_expressions[key] = SqlUtils::NestedZeroRepresentativeSQL(
+			    "COALESCE(v." + quoted_key + ", d." + quoted_key + ")", key_type(key),
+			    updated_column_expressions.at(aggregate_raw_names.at(negative_zeros->second)),
+			    updated_column_expressions.at(aggregate_raw_names.at(positive_zeros->second)));
 		}
 	}
 
@@ -2292,7 +2302,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	// Delta evaluates the selected MERGE action. Reuse its lookup when the key
 	// needs no stored representative or outer-join state.
 	const bool finalize_in_actions = options.spark_merge_actions && insert_only && !has_match_count &&
-	                                 group_sign_counts.empty() && !quoted_derived_output_expressions.empty();
+	                                 group_sign_counts.empty() && negative_zero_counts.empty() &&
+	                                 !quoted_derived_output_expressions.empty();
 	auto render_finalized = [&](const string &expression, const unordered_map<string, string> &values,
 	                            const string &count) {
 		auto rendered = options.render_derived_output ? options.render_derived_output(expression, values)

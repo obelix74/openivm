@@ -1098,10 +1098,17 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	string finite_input =
 	    "(" + sum_input + " < CAST('Infinity' AS DOUBLE) AND " + sum_input + " > CAST('-Infinity' AS DOUBLE))";
 	// Returns the rendered source expression of a group column (the quoted column when it has none).
-	auto group_input = [&](const string &column) {
-		auto group = group_expressions.find(column);
-		auto value = group == group_expressions.end() ? SqlUtils::QuoteIdentifier(column) : group->second;
+	// Renders a DuckDB expression over the input for the target dialect.
+	auto render_input = [&](const string &value) {
 		return render_input_expression ? render_input_expression(value) : value;
+	};
+	// The source expression of a group column (the quoted column when it has none), before rendering.
+	auto raw_group_input = [&](const string &column) {
+		auto group = group_expressions.find(column);
+		return group == group_expressions.end() ? SqlUtils::QuoteIdentifier(column) : group->second;
+	};
+	auto group_input = [&](const string &column) {
+		return render_input(raw_group_input(column));
 	};
 	vector<string> projections;
 	for (idx_t i = 0; i < column_names.size(); i++) {
@@ -1129,9 +1136,11 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			                                        : openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
 			auto key_index =
 			    NumericCast<idx_t>(std::find(column_names.begin(), column_names.end(), key) - column_names.begin());
-			expression = "CASE WHEN " +
-			             SqlUtils::NestedSignedZeroSQL(group_input(key), options.column_types.at(key_index), negative) +
-			             " THEN 1 ELSE 0 END";
+			// Render the whole predicate, so other dialects get their own lambda and list syntax.
+			expression = render_input(
+			    "CASE WHEN " +
+			    SqlUtils::NestedSignedZeroSQL(raw_group_input(key), options.column_types.at(key_index), negative) +
+			    " THEN 1 ELSE 0 END");
 		} else if (StringUtil::StartsWith(column, openivm::NAN_COUNT_COL_PREFIX)) {
 			expression = "CASE WHEN isnan(" + sum_input + ") THEN 1 ELSE 0 END";
 		} else if (StringUtil::StartsWith(column, openivm::POS_INF_COUNT_COL_PREFIX) ||

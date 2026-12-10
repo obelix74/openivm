@@ -84,21 +84,26 @@ static bool ReachesFloatingLeaves(const LogicalType &type) {
 	}
 }
 
+// Uses only functions LPTS maps to Spark, Hive and Trino (list_transform, list_contains, struct_extract, ascii),
+// so the bound predicate and a stored expression rendered for those dialects stay valid there.
 static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
 	if (type.IsFloating()) {
-		return "(" + value + " = 0 AND " + (negative ? "" : "NOT ") + "signbit(" + value + "))";
+		return "CASE WHEN " + value + " = 0 THEN ascii(CAST(" + value + " AS VARCHAR)) " + (negative ? "=" : "<>") +
+		       " 45 ELSE false END";
 	}
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
 		auto element = "openivm_zero_" + to_string(depth);
-		return "COALESCE(list_bool_or(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
-		       NestedSignedZero(element, child, negative, depth + 1) + ", false))), false)";
+		return "COALESCE(list_contains(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
+		       NestedSignedZero(element, child, negative, depth + 1) + ", false)), true), false)";
 	}
 	vector<string> fields;
 	auto &children = StructType::GetChildTypes(type);
+	const bool unnamed = StructType::IsUnnamed(type);
 	for (idx_t i = 0; i < children.size(); i++) {
 		if (HasFloatingLeaf(children[i].second)) {
-			auto field = "struct_extract_at(" + value + ", " + to_string(i + 1) + ")";
+			auto field = unnamed ? "struct_extract_at(" + value + ", " + to_string(i + 1) + ")"
+			                     : "struct_extract(" + value + ", " + Value(children[i].first).ToSQLString() + ")";
 			fields.push_back("COALESCE(" + NestedSignedZero(field, children[i].second, negative, depth) + ", false)");
 		}
 	}
@@ -144,6 +149,17 @@ string SqlUtils::NestedZeroSignSQL(const string &value, const LogicalType &type,
 		return value;
 	}
 	return NestedZeroSign(value, type, negative, 0);
+}
+
+string SqlUtils::NestedZeroRepresentativeSQL(const string &value, const LogicalType &type, const string &negative_count,
+                                             const string &positive_count) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return value;
+	}
+	return "CASE WHEN " + negative_count + " = 0 AND " + NestedSignedZeroSQL(value, type, true) + " THEN " +
+	       NestedZeroSignSQL(value, type, false) + " WHEN " + positive_count + " = 0 AND " +
+	       NestedSignedZeroSQL(value, type, false) + " THEN " + NestedZeroSignSQL(value, type, true) + " ELSE " +
+	       value + " END";
 }
 
 static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {

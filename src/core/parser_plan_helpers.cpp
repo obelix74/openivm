@@ -331,13 +331,26 @@ private:
 	const column_binding_map_t<ColumnBinding> &remap;
 };
 
+// Collects every column binding the plan's expressions reference.
+class ReferencedBindingCollector : public LogicalOperatorVisitor {
+public:
+	unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *expr_ptr) override {
+		bindings.insert(expr.Binding());
+		return nullptr;
+	}
+	column_binding_set_t bindings;
+};
+
 // DuckDB groups a BIT value by its byte-comparable sort key and selects the value itself through a hidden
-// FIRST(x) aggregate aliased __collated_group. The sort key is injective, so grouping by x is equivalent and
-// leaves an ordinary group key that incremental maintenance supports. Other group collations (intervals,
-// TIMETZ, VARIANT, collated strings) merge distinct values, and FIRST picks among them; those stay as bound.
-static void CollectInjectiveGroupCollations(LogicalOperator &op, column_binding_map_t<ColumnBinding> &remap) {
+// FIRST(x) aggregate aliased __collated_group, routing every reference to the group through that FIRST. The sort
+// key is injective, so grouping by x is equivalent and leaves an ordinary group key that incremental maintenance
+// supports. Only this binder-generated state is rewritten: a sort key the query itself groups by has no hidden
+// FIRST, or is referenced as a BLOB output. Other group collations (intervals, TIMETZ, VARIANT, collated strings)
+// merge distinct values, and FIRST picks among them; those stay as bound.
+static void CollectInjectiveGroupCollations(LogicalOperator &op, const column_binding_set_t &referenced,
+                                            column_binding_map_t<ColumnBinding> &remap) {
 	for (auto &child : op.children) {
-		CollectInjectiveGroupCollations(*child, remap);
+		CollectInjectiveGroupCollations(*child, referenced, remap);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return;
@@ -349,7 +362,8 @@ static void CollectInjectiveGroupCollations(LogicalOperator &op, column_binding_
 	vector<bool> removed(aggregate.expressions.size(), false);
 	for (idx_t group_idx = 0; group_idx < aggregate.groups.size(); group_idx++) {
 		auto &group = aggregate.groups[group_idx];
-		if (group->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		if (group->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+		    referenced.count(ColumnBinding(aggregate.group_index, ProjectionIndex(group_idx)))) {
 			continue;
 		}
 		auto &sort_key = group->Cast<BoundFunctionExpression>();
@@ -357,7 +371,7 @@ static void CollectInjectiveGroupCollations(LogicalOperator &op, column_binding_
 		    sort_key.GetChildren().size() != 1) {
 			continue;
 		}
-		auto value = std::move(sort_key.GetChildrenMutable()[0]);
+		auto &value = sort_key.GetChildrenMutable()[0];
 		for (idx_t aggr_idx = 0; aggr_idx < aggregate.expressions.size(); aggr_idx++) {
 			auto &expression = *aggregate.expressions[aggr_idx];
 			if (removed[aggr_idx] || expression.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
@@ -370,9 +384,10 @@ static void CollectInjectiveGroupCollations(LogicalOperator &op, column_binding_
 				removed[aggr_idx] = true;
 				remap[ColumnBinding(aggregate.aggregate_index, ProjectionIndex(aggr_idx))] =
 				    ColumnBinding(aggregate.group_index, ProjectionIndex(group_idx));
+				group = std::move(value);
+				break;
 			}
 		}
-		group = std::move(value);
 	}
 	idx_t kept = 0;
 	for (idx_t aggr_idx = 0; aggr_idx < aggregate.expressions.size(); aggr_idx++) {
@@ -390,14 +405,17 @@ static void CollectInjectiveGroupCollations(LogicalOperator &op, column_binding_
 }
 
 static void StripInjectiveGroupCollations(LogicalOperator &plan) {
+	ReferencedBindingCollector collector;
+	collector.VisitOperator(plan);
 	column_binding_map_t<ColumnBinding> remap;
-	CollectInjectiveGroupCollations(plan, remap);
+	CollectInjectiveGroupCollations(plan, collector.bindings, remap);
 	if (remap.empty()) {
 		return;
 	}
 	BindingRemapper(remap).VisitOperator(plan);
 	plan.ResolveOperatorTypes();
-	OPENIVM_DEBUG_PRINT("[PlanRewrite] Grouped %zu BIT keys by value instead of their sort key\n", remap.size());
+	OPENIVM_DEBUG_PRINT("[PlanRewrite] Grouped BIT keys by value instead of their sort key (%zu remapped)\n",
+	                    remap.size());
 }
 
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement) {

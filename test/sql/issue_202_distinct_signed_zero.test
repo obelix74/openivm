@@ -280,6 +280,13 @@ CREATE MATERIALIZED VIEW z317_group AS SELECT {'x': k, 'y': [k::FLOAT, NULL], 'n
 statement ok
 CREATE VIEW z317_group_expected AS SELECT {'x': k, 'y': [k::FLOAT, NULL], 'n': 'a'} AS nk, COUNT(*) c, SUM(id) s FROM z317 GROUP BY nk;
 
+# Outputs derived from a nested key read the representative its sign fix-up stores.
+statement ok
+CREATE MATERIALIZED VIEW z317_derived AS SELECT [k] AS lk, signbit(([k])[1]) AS neg, CAST([k] AS VARCHAR) AS txt, COUNT(*) c FROM z317 GROUP BY lk;
+
+statement ok
+CREATE VIEW z317_derived_expected AS SELECT [k] AS lk, signbit(([k])[1]) AS neg, CAST([k] AS VARCHAR) AS txt, COUNT(*) c FROM z317 GROUP BY lk;
+
 # The aux-state DISTINCT path (type 8) feeds the same nested-key sign counts from its tuple transitions.
 statement ok
 SET openivm_distinct_aux_state=true;
@@ -293,7 +300,7 @@ SET openivm_distinct_aux_state=false;
 statement ok
 CREATE VIEW z317_aux_expected AS SELECT lk, SUM(id) s FROM (SELECT DISTINCT [k] AS lk, id FROM z317) d GROUP BY lk;
 
-foreach variant list struct array group aux
+foreach variant list struct array group derived aux
 
 query I
 SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
@@ -333,7 +340,7 @@ UPDATE z317 SET g = 6 WHERE id = 8;
 statement ok
 DELETE FROM z317 WHERE id IN (7, 8);
 
-foreach variant list struct array group aux
+foreach variant list struct array group derived aux
 
 statement ok
 PRAGMA refresh('z317_${variant}');
@@ -379,7 +386,7 @@ DELETE FROM z317 WHERE id IN (4, 5, 6);
 statement ok
 UPDATE z317 SET k = -1.5 WHERE id = 3;
 
-foreach variant list struct array group aux
+foreach variant list struct array group derived aux
 
 statement ok
 PRAGMA refresh('z317_${variant}');
@@ -406,6 +413,70 @@ SELECT lk::VARCHAR FROM z317_list WHERE lk = [0.0::DOUBLE];
 ----
 [-0.0]
 
+# Round 2b: a +0.0 row joins the -0.0 key, so its rows mix signs and either representative is valid; values still
+# match. Round 2c then deletes every -0.0 row in a batch with churn: the stored key and its derived outputs flip.
+statement ok
+INSERT INTO z317 VALUES (13,1,0.0),(14,7,5.0);
+
+statement ok
+DELETE FROM z317 WHERE id = 14;
+
+foreach variant list struct array group derived aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM z317 WHERE id IN (9, 12);
+
+statement ok
+INSERT INTO z317 VALUES (15,2,'-0.0'),(16,3,7.0);
+
+statement ok
+DELETE FROM z317 WHERE id = 15;
+
+statement ok
+UPDATE z317 SET k = 7.5 WHERE id = 16;
+
+foreach variant list struct array group derived aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query II
+SELECT neg, txt FROM z317_derived WHERE lk = [0.0::DOUBLE];
+----
+false	[0.0]
+
 # Round 3: the issue's exact repro, every row deleted and a single +0.0 row inserted.
 statement ok
 DELETE FROM z317;
@@ -413,7 +484,7 @@ DELETE FROM z317;
 statement ok
 INSERT INTO z317 VALUES (11, 1, 0.0);
 
-foreach variant list struct array group aux
+foreach variant list struct array group derived aux
 
 statement ok
 PRAGMA refresh('z317_${variant}');

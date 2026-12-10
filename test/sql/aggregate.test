@@ -6740,7 +6740,7 @@ endloop
 
 # Issue #317: DuckDB groups BIT keys by an injective sort key and selects the value through a hidden FIRST.
 # The view groups by the value itself and stays incremental, also for BIT keys nested in an expression,
-# HAVING and DISTINCT.
+# HAVING and DISTINCT. A sort key the query groups by itself stays a BLOB key, alone or next to the BIT value.
 statement ok
 CREATE TABLE bit_key_src(id INT, g INT, bt BIT, v INT);
 INSERT INTO bit_key_src VALUES (1,1,'1',10),(2,2,'0',20),(3,1,'1',5),(4,3,'0101',7),(5,3,'101',8),(6,4,NULL,1);
@@ -6754,17 +6754,28 @@ CREATE MATERIALIZED VIEW bit_key_having AS SELECT bt, SUM(v) s FROM bit_key_src 
 CREATE VIEW bit_key_having_expected AS SELECT bt, SUM(v) s FROM bit_key_src GROUP BY bt HAVING SUM(v) > 5;
 CREATE MATERIALIZED VIEW bit_key_distinct AS SELECT DISTINCT bt, g FROM bit_key_src;
 CREATE VIEW bit_key_distinct_expected AS SELECT DISTINCT bt, g FROM bit_key_src;
+CREATE MATERIALIZED VIEW bit_key_sortkey AS SELECT bitstring_byte_comparable(bt) AS k, COUNT(*) c FROM bit_key_src GROUP BY k;
+CREATE VIEW bit_key_sortkey_expected AS SELECT bitstring_byte_comparable(bt) AS k, COUNT(*) c FROM bit_key_src GROUP BY k;
+CREATE MATERIALIZED VIEW bit_key_both AS SELECT bitstring_byte_comparable(bt) AS k, bt, SUM(v) s FROM bit_key_src GROUP BY k, bt;
+CREATE VIEW bit_key_both_expected AS SELECT bitstring_byte_comparable(bt) AS k, bt, SUM(v) s FROM bit_key_src GROUP BY k, bt;
 
 query II
 SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'bit_key_%' ORDER BY view_sql_name;
 ----
+bit_key_both	0
 bit_key_distinct	0
 bit_key_having	4
 bit_key_int	0
 bit_key_multi	0
 bit_key_plain	0
+bit_key_sortkey	0
 
-foreach variant plain int multi having distinct
+foreach variant plain int multi having distinct sortkey both
+
+query I
+SELECT count(*) FROM (SELECT typeof(COLUMNS(*)) FROM bit_key_{variant} EXCEPT SELECT typeof(COLUMNS(*)) FROM bit_key_{variant}_expected);
+----
+0
 
 query I
 SELECT count(*) FROM ((SELECT * FROM bit_key_{variant} EXCEPT ALL SELECT * FROM bit_key_{variant}_expected) UNION ALL (SELECT * FROM bit_key_{variant}_expected EXCEPT ALL SELECT * FROM bit_key_{variant}));
@@ -6784,7 +6795,7 @@ UPDATE bit_key_src SET bt='0' WHERE id=6;
 INSERT INTO bit_key_src VALUES (11,7,'0000',6);
 DELETE FROM bit_key_src WHERE id=10;
 
-foreach variant plain int multi having distinct
+foreach variant plain int multi having distinct sortkey both
 
 statement ok
 PRAGMA refresh('bit_key_{variant}');
@@ -6802,7 +6813,7 @@ UPDATE bit_key_src SET bt='1', v=-v WHERE id=4;
 INSERT INTO bit_key_src VALUES (12,2,'0',1),(13,2,'00',2);
 UPDATE bit_key_src SET bt='000' WHERE id=13;
 
-foreach variant plain int multi having distinct
+foreach variant plain int multi having distinct sortkey both
 
 statement ok
 PRAGMA refresh('bit_key_{variant}');
@@ -6817,13 +6828,17 @@ endloop
 query II
 SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'bit_key_%' ORDER BY view_sql_name;
 ----
+bit_key_both	0
 bit_key_distinct	0
 bit_key_having	4
 bit_key_int	0
 bit_key_multi	0
 bit_key_plain	0
+bit_key_sortkey	0
 
 statement ok
+DROP VIEW bit_key_both;
+DROP VIEW bit_key_sortkey;
 DROP VIEW bit_key_distinct;
 DROP VIEW bit_key_having;
 DROP VIEW bit_key_multi;
