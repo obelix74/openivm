@@ -1223,13 +1223,13 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
                                        const vector<string> &unique_keys, const string &temp_table,
                                        const vector<string> &columns, const vector<LogicalType> &column_types,
-                                       bool insert_by_name) {
+                                       bool use_insert_columns) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		// Shared publication has a defaulted ordinal. Binding the query as a subquery
-		// also deduplicates its column names the same way as the initial CTAS.
-		auto insert = insert_by_name ? " BY NAME SELECT * FROM (\n" + view_query_sql + "\n) openivm_full_output"
-		                             : " " + view_query_sql;
-		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + insert + ";\n";
+		// Shared publication defaults its ordinal. The explicit target list preserves
+		// the stored column names even when a source rename changes a query alias.
+		auto target_columns = use_insert_columns ? " (" + JoinQuotedColumns(columns) + ")" : "";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + target_columns + " " + view_query_sql +
+		       ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports

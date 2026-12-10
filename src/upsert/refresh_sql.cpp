@@ -877,41 +877,42 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				record_column(column);
 			}
 		}
-		publication_query = published_query.ToString();
-		publication_source_query = publication_query;
-		Parser publication_parser(SqlUtils::BuiltinParserOptions(context));
-		publication_parser.ParseQuery(publication_query);
-		auto &node = publication_parser.statements[0]->Cast<SelectStatement>().node;
-		publication_has_filter =
-		    node->type != QueryNodeType::SELECT_NODE || bool(node->Cast<SelectNode>().where_clause);
-		for (auto &modifier : node->modifiers) {
-			global_publication |= modifier->type == ResultModifierType::LIMIT_MODIFIER ||
-
-			                      modifier->type == ResultModifierType::ORDER_MODIFIER;
-		}
-
-		if (disable_row_group_pruner && duckdb_target && !target_is_ducklake && global_publication) {
-			// Native row-group pruning can omit a Top-N winner after deletes (#284).
-			*disable_row_group_pruner = SqlUtils::HasRowLimit(*publication_parser.statements[0]);
-		}
-		if (target_dialect == SqlDialect::SPARK) {
-			if (!internal_catalog_prefix.empty()) {
-				publication_prefix = DialectQuoteIdent(internal_catalog_name, SqlDialect::SPARK) + "." +
-				                     DialectQuoteIdent(internal_schema_name, SqlDialect::SPARK) + ".";
-			}
-			if (native_shared_storage) {
-				// The local data view expands to the publication table. Spark publishes from
-				// its own backing table, which holds the same columns apart from the ordinal.
-				publication_source_query = "SELECT *, CAST(0 AS BIGINT) AS " +
-				                           DialectQuoteIdent(openivm::PUBLISHED_ORDINAL_COL, target_dialect) +
-				                           " FROM " + publication_prefix +
-				                           DialectQuoteIdent(data_table_bare, target_dialect);
-			} else {
-				publication_source_query = RenderStoredViewQueryForDialect(con, publication_query, publication_columns,
-				                                                           target_dialect, openivm::TimeTravelPins());
-			}
-		}
 		if (!shared_storage) {
+			publication_query = published_query.ToString();
+			publication_source_query = publication_query;
+			Parser publication_parser(SqlUtils::BuiltinParserOptions(context));
+			publication_parser.ParseQuery(publication_query);
+			auto &node = publication_parser.statements[0]->Cast<SelectStatement>().node;
+			publication_has_filter =
+			    node->type != QueryNodeType::SELECT_NODE || bool(node->Cast<SelectNode>().where_clause);
+			for (auto &modifier : node->modifiers) {
+				global_publication |= modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+
+				                      modifier->type == ResultModifierType::ORDER_MODIFIER;
+			}
+
+			if (disable_row_group_pruner && duckdb_target && !target_is_ducklake && global_publication) {
+				// Native row-group pruning can omit a Top-N winner after deletes (#284).
+				*disable_row_group_pruner = SqlUtils::HasRowLimit(*publication_parser.statements[0]);
+			}
+			if (target_dialect == SqlDialect::SPARK) {
+				if (!internal_catalog_prefix.empty()) {
+					publication_prefix = DialectQuoteIdent(internal_catalog_name, SqlDialect::SPARK) + "." +
+					                     DialectQuoteIdent(internal_schema_name, SqlDialect::SPARK) + ".";
+				}
+				if (native_shared_storage) {
+					// The local data view expands to the publication table. Spark publishes from
+					// its own backing table, which holds the same columns apart from the ordinal.
+					publication_source_query = "SELECT *, CAST(0 AS BIGINT) AS " +
+					                           DialectQuoteIdent(openivm::PUBLISHED_ORDINAL_COL, target_dialect) +
+					                           " FROM " + publication_prefix +
+					                           DialectQuoteIdent(data_table_bare, target_dialect);
+				} else {
+					publication_source_query = RenderStoredViewQueryForDialect(
+					    con, publication_query, publication_columns, target_dialect, openivm::TimeTravelPins());
+				}
+			}
+
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, {}, "", target_dialect, "", "", delta_metadata_tables,
@@ -930,10 +931,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// the visible bag before and after the shared table is updated.
 		auto previous = SqlUtils::QuoteIdentifier("openivm_publish_previous_" + view_name);
 		auto snapshot = "CREATE TEMP TABLE " + previous + " AS SELECT * FROM " + data_table + ";\n";
-		auto publish =
-		    BuildPublishViewSQL(view_name, publication_prefix, publication_source_query, publication_columns,
-		                        publication_types, false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
-		                        delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
+		auto publish = BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types,
+		                                   false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
+		                                   delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
 		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
@@ -1098,11 +1098,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, source.table_name, snapshot_expr,
 		                                                        delta_metadata_table, source_table_id, duckdb_target);
 	};
-	// A keyed recompute upsert writes the data table's own columns, and needs their types to keep
-	// floating zero keys in sync. Only indexed native data tables use that form.
+	// Shared storage needs the visible target columns. A keyed upsert also needs the
+	// indexed table's column types to keep floating zero keys in sync.
 	vector<string> upsert_columns;
 	vector<LogicalType> upsert_types;
 	auto read_upsert_columns = [&]() {
+		if (shared_storage) {
+			upsert_columns = publication_columns;
+			upsert_columns.erase(
+			    std::remove(upsert_columns.begin(), upsert_columns.end(), openivm::PUBLISHED_ORDINAL_COL),
+			    upsert_columns.end());
+			return;
+		}
 		if (!index_delta_view_catalog_entry || !duckdb_target || !upsert_columns.empty()) {
 			return;
 		}
@@ -2217,16 +2224,20 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Restricted to DuckDB output: the safe form emits a keyed MERGE upsert against the index. DuckLake output also
 		// has no unique indexes for ON CONFLICT.
 		vector<string> recompute_unique_keys;
-		if (index_delta_view_catalog_entry && duckdb_target &&
-		    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING)) {
+		if (shared_storage) {
+			read_upsert_columns();
+		} else if (index_delta_view_catalog_entry && duckdb_target &&
+		           (view_query_type == RefreshType::AGGREGATE_GROUP ||
+		            view_query_type == RefreshType::AGGREGATE_HAVING)) {
 			recompute_unique_keys = group_cols;
 			read_upsert_columns();
 		}
 		upsert_query =
-		    aux_rebuild + (shared_storage
-		                       ? SqlUtils::BuildFullRecomputeSQL(data_table, full_recompute_query, {}, "", {}, {}, true)
-		                       : CompileFullRecompute(view_name, full_recompute_query, internal_catalog_prefix, false,
-		                                              recompute_unique_keys, upsert_columns, upsert_types));
+		    aux_rebuild +
+		    (shared_storage
+		         ? SqlUtils::BuildFullRecomputeSQL(data_table, full_recompute_query, {}, "", upsert_columns, {}, true)
+		         : CompileFullRecompute(view_name, full_recompute_query, internal_catalog_prefix, false,
+		                                recompute_unique_keys, upsert_columns, upsert_types));
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 		break;
 	}

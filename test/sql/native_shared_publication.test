@@ -435,3 +435,35 @@ SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM shared_full_ref)),
 endloop
 
 endloop
+
+# An original-SQL set operation can pick up a new output alias from its left arm after a source rename.
+statement ok
+CREATE TABLE shared_rename_a(x INT);
+CREATE TABLE shared_rename_b(x INT);
+INSERT INTO shared_rename_a VALUES (1), (2), (2), (NULL);
+INSERT INTO shared_rename_b VALUES (2), (NULL);
+CREATE MATERIALIZED VIEW shared_rename AS SELECT x FROM shared_rename_a EXCEPT ALL SELECT x FROM shared_rename_b;
+CREATE MATERIALIZED VIEW shared_rename_child AS SELECT x FROM shared_rename;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('shared_rename', 'shared_rename_child') ORDER BY view_sql_name;
+----
+shared_rename	3
+shared_rename_child	2
+
+statement ok
+ALTER TABLE shared_rename_a RENAME COLUMN x TO y;
+INSERT INTO shared_rename_a VALUES (4), (4), (9), (NULL);
+UPDATE shared_rename_a SET y = 5 WHERE y = 1;
+DELETE FROM shared_rename_a WHERE y = 9;
+DELETE FROM shared_rename_b WHERE x IS NULL;
+PRAGMA refresh('shared_rename');
+
+query IIII
+WITH expected AS (SELECT y AS x FROM shared_rename_a EXCEPT ALL SELECT x FROM shared_rename_b)
+SELECT (SELECT count(*) FROM (SELECT x FROM shared_rename EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL SELECT x FROM shared_rename)),
+       (SELECT count(*) FROM (SELECT x FROM shared_rename_child EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL SELECT x FROM shared_rename_child));
+----
+0	0	0	0
