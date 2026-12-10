@@ -8,6 +8,12 @@ namespace duckdb {
 
 bool IsVolatileExpression(const Expression &expr);
 
+// Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
+// ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.
+inline bool IsRecomputeOnlyAggregate(const string &name) {
+	return name == "arg_min" || name == "arg_max" || name == "any_value";
+}
+
 // A binding proof for repeatable SELECTs reading only the given native scan identities.
 string FullRefreshPlanSignature(ClientContext &context, const string &query,
                                 const case_insensitive_set_t &tracked_sources);

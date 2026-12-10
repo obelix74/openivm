@@ -1,6 +1,7 @@
 #include "core/plan_rewrite.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/plan_rewrite_internal.hpp"
@@ -1091,12 +1092,11 @@ static void InjectGroupCountStar(unique_ptr<LogicalOperator> &plan) {
 		    bound.GetAlias().GetIdentifierName() == openivm::DISTINCT_COUNT_COL) {
 			return;
 		}
-		if (bound.Function().GetName().GetIdentifierName() == "arg_min" ||
-		    bound.Function().GetName().GetIdentifierName() == "arg_max") {
+		if (IsRecomputeOnlyAggregate(bound.Function().GetName().GetIdentifierName())) {
 			has_argminmax = true;
 		}
 	}
-	// ARG_MIN/ARG_MAX always use group-recompute. Skip hidden count injection so the
+	// ARG_MIN/ARG_MAX/ANY_VALUE always use group-recompute. Skip hidden count injection so the
 	// data table schema remains the user-visible aggregate output. Checked after the
 	// loop so count_star / distinct_count in the same view still short-circuit
 	// correctly regardless of expression order.

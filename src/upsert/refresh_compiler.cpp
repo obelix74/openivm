@@ -1,6 +1,7 @@
 #include "upsert/refresh_compiler.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
@@ -1952,7 +1953,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	// has_minmax=true is set by TWO unrelated conditions in the classifier:
 	//   (a) the view has an actual MIN/MAX/ARG_MIN/ARG_MAX aggregate — insert-only can use
 	//       GREATEST/LEAST in MERGE (fast path for MIN/MAX), mixed needs group-recompute.
-	//       For ARG_MIN/ARG_MAX the caller always passes insert_only=false via has_argminmax,
+	//       For ARG_MIN/ARG_MAX/ANY_VALUE the caller always passes insert_only=false via has_argminmax,
 	//       so (has_minmax && !insert_only) below handles group-recompute — this block
 	//       correctly stays quiet (has_real_minmax=true) to avoid double-triggering.
 	//   (b) the view has a LEFT/RIGHT/OUTER JOIN + a "computed" aggregate
@@ -1960,12 +1961,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	//       Larson & Zhou MERGE template — group-recompute is REQUIRED for
 	//       every delta shape, including insert-only. See the classifier
 	//       comment in parser.cpp (`query_1502/1696/1746/1749`).
-	// Distinguish: case (a) has "min"/"max"/"arg_min"/"arg_max" in aggregate_types;
+	// Distinguish: case (a) has "min"/"max" or a recompute-only aggregate in aggregate_types;
 	// case (b) does not. Force group-recompute for (b) since the MERGE path produces
 	// incorrect MV state when a new right-side row converts an existing
 	// NULL-padded LEFT JOIN row into a match.
 	if (has_minmax && std::none_of(aggregate_types.begin(), aggregate_types.end(), [](const string &t) {
-		    return t == "min" || t == "max" || t == "arg_min" || t == "arg_max";
+		    return t == "min" || t == "max" || IsRecomputeOnlyAggregate(t);
 	    })) {
 		needs_group_recompute = true;
 		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] has_minmax=true with no MIN/MAX in agg_types — LEFT JOIN + "

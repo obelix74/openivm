@@ -6,6 +6,7 @@
 
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
@@ -1478,8 +1479,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	bool has_unstripped_having =
 	    view_query_type == RefreshType::AGGREGATE_HAVING && metadata.GetHavingPredicate(view_name).empty();
-	bool has_argminmax = std::any_of(agg_types.begin(), agg_types.end(),
-	                                 [](const string &t) { return t == "arg_min" || t == "arg_max"; });
+	bool has_argminmax = std::any_of(agg_types.begin(), agg_types.end(), IsRecomputeOnlyAggregate);
 	bool aggregate_insert_only = !has_argminmax && (has_minmax ? insert_only && minmax_incremental : skip_agg_delete);
 
 	// AGGREGATE_GROUP cascade-delta dispatch.

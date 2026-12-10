@@ -1,6 +1,7 @@
 #include "core/ivm_view_classifier.hpp"
 
 #include "core/ivm_delta_model.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/sql_utils.hpp"
@@ -378,8 +379,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysis, const DeltaViewModelInput &input,
                               bool has_nonredundant_distinct, bool distinct_stateful, bool semi_anti_stateful) {
 	auto has_argminmax =
-	    std::any_of(analysis.aggregate_types.begin(), analysis.aggregate_types.end(),
-	                [](const string &agg_type) { return agg_type == "arg_min" || agg_type == "arg_max"; });
+	    std::any_of(analysis.aggregate_types.begin(), analysis.aggregate_types.end(), IsRecomputeOnlyAggregate);
 	if (input.has_unsupported_incremental_construct) {
 		model.type = RefreshType::FULL_REFRESH;
 	} else if (!analysis.incremental_compatible) {

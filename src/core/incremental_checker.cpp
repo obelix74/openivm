@@ -47,8 +47,8 @@ namespace duckdb {
 
 static const unordered_set<string> &GetSupportedAggregates() {
 	static const unordered_set<string> kSet = {
-	    "count_star", "count",    "sum",      "min",     "max",      "avg",     "list",    "stddev", "stddev_samp",
-	    "stddev_pop", "variance", "var_samp", "var_pop", "bool_and", "bool_or", "arg_min", "arg_max"};
+	    "count_star", "count",    "sum",      "min",     "max",      "avg",     "list",    "stddev",  "stddev_samp",
+	    "stddev_pop", "variance", "var_samp", "var_pop", "bool_and", "bool_or", "arg_min", "arg_max", "any_value"};
 	return kSet;
 }
 
@@ -536,7 +536,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 						result.incremental_compatible = false;
 					}
 				}
-				result.found_minmax |= name == "min" || name == "max" || name == "arg_min" || name == "arg_max";
+				result.found_minmax |= name == "min" || name == "max" || IsRecomputeOnlyAggregate(name);
 				// LIST aggregates aren't element-wise summable — different deltas
 				// produce lists of different lengths/contents. Mark the view so the
 				// upsert compiler uses group-recompute (delete affected groups,

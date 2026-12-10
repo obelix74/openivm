@@ -412,3 +412,172 @@ SELECT COUNT(*) FROM (
 0
 
 endloop
+
+# ==========================================
+# Aliases (min_by, max_by, argmin, argmax) and ANY_VALUE (#337)
+# ==========================================
+# Aliases take exactly the ARG_MIN/ARG_MAX path. ANY_VALUE returns the first
+# non-NULL value in scan order, so it is never patched from a delta: affected
+# groups are recomputed from the base table, also for insert-only deltas.
+
+statement ok
+CREATE TABLE av (g INT, id INT, v INT, s VARCHAR);
+
+statement ok
+INSERT INTO av VALUES
+    (1, 1, 1, 'a'), (1, 2, 2, 'b'),
+    (2, 3, NULL, NULL), (2, 4, 7, 'c'),
+    (3, 5, NULL, NULL),
+    (4, 6, 4, 'd'), (4, 7, 5, 'e');
+
+statement ok
+CREATE MATERIALIZED VIEW av_any AS SELECT g, any_value(v) AS l FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_any AS SELECT g, any_value(v) AS l FROM av GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW av_mixed AS
+SELECT g, any_value(s) AS s, MIN(v) AS lo, any_value(v) AS l, SUM(v) AS total, COUNT(*) AS n FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_mixed AS
+SELECT g, any_value(s) AS s, MIN(v) AS lo, any_value(v) AS l, SUM(v) AS total, COUNT(*) AS n FROM av GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW av_having AS SELECT g, any_value(v) AS l FROM av GROUP BY g HAVING COUNT(*) > 1;
+
+statement ok
+CREATE VIEW expected_av_having AS SELECT g, any_value(v) AS l FROM av GROUP BY g HAVING COUNT(*) > 1;
+
+statement ok
+CREATE MATERIALIZED VIEW av_scalar AS SELECT any_value(v) AS l, COUNT(*) AS n FROM av;
+
+statement ok
+CREATE VIEW expected_av_scalar AS SELECT any_value(v) AS l, COUNT(*) AS n FROM av;
+
+statement ok
+CREATE MATERIALIZED VIEW av_min_by AS SELECT g, min_by(s, id) AS a, max_by(s, id) AS b FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_min_by AS SELECT g, min_by(s, id) AS a, max_by(s, id) AS b FROM av GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW av_argmax AS SELECT g, argmax(s, id) AS a, argmin(s, id) AS b FROM av GROUP BY g;
+
+statement ok
+CREATE VIEW expected_av_argmax AS SELECT g, argmax(s, id) AS a, argmin(s, id) AS b FROM av GROUP BY g;
+
+# Incremental, not full refresh (3).
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'av\_%' ESCAPE '\' ORDER BY view_sql_name;
+----
+av_any	0
+av_argmax	0
+av_having	6
+av_min_by	0
+av_mixed	0
+av_scalar	1
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# Insert-only batch: group 3 stores NULL and receives a non-NULL value; group 1
+# already has a value that must stay the first one in scan order.
+statement ok
+INSERT INTO av VALUES (3, 8, NULL, NULL), (3, 9, 6, 'f'), (3, 10, 3, 'g'), (1, 11, 0, 'h'), (5, 12, NULL, NULL);
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# Stress: batch conflicting DML before one refresh. Delete each group's current
+# ANY_VALUE, update values to and from NULL, re-insert, and empty a group.
+statement ok
+DELETE FROM av WHERE (g, id) IN (SELECT g, arg_min(id, id) FILTER (WHERE v IS NOT NULL) FROM av GROUP BY g);
+
+statement ok
+UPDATE av SET v = NULL, s = NULL WHERE g = 4;
+
+statement ok
+UPDATE av SET v = 42, s = 'z' WHERE g = 2 AND v IS NULL;
+
+statement ok
+INSERT INTO av VALUES (1, 13, 99, 'i'), (4, 14, NULL, NULL), (6, 15, 8, 'j'), (6, 16, NULL, NULL);
+
+statement ok
+UPDATE av SET v = v + 100 WHERE g = 1;
+
+statement ok
+DELETE FROM av WHERE g = 5;
+
+statement ok
+DELETE FROM av WHERE g = 6 AND v = 8;
+
+statement ok
+INSERT INTO av VALUES (5, 17, 1, 'k'), (3, 18, NULL, NULL);
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop
+
+# Delete every row, then refill.
+statement ok
+DELETE FROM av;
+
+statement ok
+INSERT INTO av VALUES (1, 20, NULL, NULL), (1, 21, 5, 'x'), (2, 22, 6, 'y');
+
+foreach mv av_any av_mixed av_having av_scalar av_min_by av_argmax
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv});
+----
+0
+
+endloop

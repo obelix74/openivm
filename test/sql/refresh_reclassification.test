@@ -184,17 +184,17 @@ CREATE SCHEMA cascade_parent;
 CREATE TABLE cascade_src (id INT, k INT, v INT);
 INSERT INTO cascade_src VALUES (1, 10, 4), (2, 10, NULL), (3, NULL, 7);
 CREATE MATERIALIZED VIEW cascade_parent.cascade_first AS
-    SELECT k, MAX(v) AS hi, len(array_agg(id)) AS n FROM cascade_src GROUP BY k;
+    SELECT k, MAX(v) AS hi, len(string_agg(id::VARCHAR, ',')) AS n FROM cascade_src GROUP BY k;
 CREATE MATERIALIZED VIEW cascade_second AS
-    SELECT k, MAX(hi) AS hi, len(array_agg(n)) AS n FROM cascade_parent.cascade_first GROUP BY k;
+    SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_parent.cascade_first GROUP BY k;
 CREATE MATERIALIZED VIEW cascade_third AS
-    SELECT k, any_value(hi ORDER BY hi) AS hi, len(array_agg(n)) AS n FROM cascade_second GROUP BY k;
+    SELECT k, median(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_second GROUP BY k;
 CREATE VIEW cascade_expected_first AS
-    SELECT k, MAX(v) AS hi, len(array_agg(id)) AS n FROM cascade_src GROUP BY k;
+    SELECT k, MAX(v) AS hi, len(string_agg(id::VARCHAR, ',')) AS n FROM cascade_src GROUP BY k;
 CREATE VIEW cascade_expected_second AS
-    SELECT k, MAX(hi) AS hi, len(array_agg(n)) AS n FROM cascade_expected_first GROUP BY k;
+    SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_expected_first GROUP BY k;
 CREATE VIEW cascade_expected_third AS
-    SELECT k, any_value(hi ORDER BY hi) AS hi, len(array_agg(n)) AS n FROM cascade_expected_second GROUP BY k;
+    SELECT k, median(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_expected_second GROUP BY k;
 
 query II
 SELECT COUNT(*), COUNT(*) FILTER (WHERE type = 3)
@@ -232,7 +232,7 @@ SELECT (SELECT COUNT(*) FROM (FROM cascade_parent.cascade_first EXCEPT ALL FROM 
 # A pending delta now reaches the third view, so all three are rebuilt.
 statement ok
 UPDATE openivm_views
-SET sql_string = 'SELECT k, MAX(hi) AS hi, len(array_agg(n)) AS n FROM cascade_first GROUP BY k'
+SET sql_string = 'SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, '','')) AS n FROM cascade_first GROUP BY k'
 WHERE view_sql_name = 'cascade_second';
 UPDATE cascade_src SET v = 12 WHERE id = 3;
 PRAGMA refresh('cascade_parent.cascade_first');
@@ -258,8 +258,8 @@ SELECT (SELECT COUNT(*) FROM (FROM cascade_parent.cascade_first EXCEPT ALL FROM 
 # A changed binding also requires a refresh, even without source writes.
 statement ok
 CREATE MACRO cascade_shift(x) AS x + 1;
-CREATE MATERIALIZED VIEW cascade_macro AS SELECT any_value(cascade_shift(v) ORDER BY id) AS v FROM cascade_src;
-CREATE VIEW cascade_expected_macro AS SELECT any_value(cascade_shift(v) ORDER BY id) AS v FROM cascade_src;
+CREATE MATERIALIZED VIEW cascade_macro AS SELECT string_agg(cascade_shift(v)::VARCHAR, ',' ORDER BY id) AS v FROM cascade_src;
+CREATE VIEW cascade_expected_macro AS SELECT string_agg(cascade_shift(v)::VARCHAR, ',' ORDER BY id) AS v FROM cascade_src;
 CREATE OR REPLACE MACRO cascade_shift(x) AS x + 2;
 PRAGMA refresh('cascade_macro');
 
