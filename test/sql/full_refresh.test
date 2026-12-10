@@ -379,7 +379,7 @@ statement ok
 INSERT INTO fr_source VALUES (1, 1, 'Alpha', '-0.0'::DOUBLE), (2, 1, NULL, 4), (3, 1, NULL, 4);
 
 statement ok
-CREATE VIEW fr_expected AS SELECT label, any_value(val ORDER BY seq) AS val, len(array_agg(seq)) AS n FROM fr_source GROUP BY id, label;
+CREATE VIEW fr_expected AS SELECT label, any_value(val) AS val, median(seq)::BIGINT AS n FROM fr_source GROUP BY id, label;
 
 statement ok
 CREATE MATERIALIZED VIEW fr_parent AS SELECT * FROM fr_expected;

@@ -2005,17 +2005,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// TABLE AS so those unqualified names resolve in the MV's catalog.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
-	// A linear projection can publish its already-computed signed maintenance
-	// delta. Use the existing publication table as its only physical storage.
+	// The original query has no OpenIVM helper columns, even when the normalized plan does.
 	bool share_native_storage =
-	    refresh_type == RefreshType::SIMPLE_PROJECTION &&
-	    SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !parse_data_ref.is_replace &&
-	    !metadata_spans_databases &&
-	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
-	    facts.ducklake_table_info.empty() && !analysis.found_left_join && !analysis.found_full_outer &&
+	    !parse_data_ref.is_replace && !metadata_spans_databases && facts.ducklake_table_info.empty() &&
+	    !stored_order_ordinal && Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
 	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
-	    std::none_of(output_names.begin(), output_names.end(), IncrementalTableNames::IsInternalColumn) &&
-	    (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false));
+	    (lpts_fallback || std::none_of(physical_output_names.begin(), physical_output_names.end(),
+	                                   IncrementalTableNames::IsInternalColumn)) &&
+	    (refresh_type == RefreshType::FULL_REFRESH ||
+	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
+	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !analysis.found_left_join &&
+	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {
 		// Keep the initial data and publication in one DuckLake commit. Native

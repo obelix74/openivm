@@ -859,7 +859,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	         ? CompileFullRecompute(view_name, view_query_sql, catalog_prefix, false,
 	                                upsert_columns.empty() ? vector<string>() : metadata.GetGroupColumns(view_name),
 	                                upsert_columns, upsert_types)
-	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", {}, {}, true)) +
+	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", upsert_columns, {}, true)) +
 	    "\n";
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
 	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
