@@ -331,22 +331,22 @@ static void TestCascadedEmptyRefreshWaitsForInterval(const string &directory) {
 		    .GetValue<int64_t>();
 	};
 	auto parent_before = refreshes("mv");
+	auto child_before = refreshes("child");
 	// Both views are due by their watermarks, with no pending changes.
 	MakeDue(con);
 	auto deadline = steady_clock::now() + std::chrono::seconds(30);
-	while (refreshes("mv") == parent_before) {
+	while (refreshes("mv") == parent_before || refreshes("child") == child_before) {
 		if (steady_clock::now() >= deadline) {
-			throw InvalidInputException("The daemon never refreshed the due parent");
+			throw InvalidInputException("The daemon did not refresh both due views");
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
-	auto child_after_cascade = refreshes("child");
 	// Several one-second wakes pass; the one-minute interval has not.
 	std::this_thread::sleep_for(std::chrono::milliseconds(4500));
-	auto child_later = refreshes("child");
-	if (child_later != child_after_cascade) {
-		throw InvalidInputException("The cascaded child refreshed %lld more time(s) within its interval",
-		                            static_cast<long long>(child_later - child_after_cascade));
+	auto child_count = refreshes("child") - child_before;
+	if (child_count != 1) {
+		throw InvalidInputException("Expected one cascaded child refresh within the interval, saw %lld",
+		                            static_cast<long long>(child_count));
 	}
 	if (refreshes("mv") != parent_before + 1) {
 		throw InvalidInputException("Expected one scheduled parent refresh within the interval");

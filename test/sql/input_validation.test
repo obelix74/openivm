@@ -589,7 +589,7 @@ table "taken_table" already exists
 statement error
 CREATE MATERIALIZED VIEW taken_view AS SELECT k FROM t;
 ----
-view "taken_view" already exists
+Catalog Error: view "taken_view" already exists
 
 statement error
 CREATE MATERIALIZED VIEW r_manual AS SELECT k FROM t;

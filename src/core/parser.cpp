@@ -502,17 +502,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	add_create_profile_step("create_compile_name_resolution", name_resolution_start,
 	                        "target_ducklake=" + string(target_is_ducklake ? "true" : "false"));
 
-	// Apply the session's active catalog to `con` so unqualified table references in the
-	// MV query resolve in the user's catalog (e.g. `dl.main`) rather than the physical
-	// default. Without this, `CREATE MATERIALIZED VIEW mv AS SELECT * FROM WAREHOUSE`
-	// issued under `USE dl.main` fails during planning with "Table WAREHOUSE does not
-	// exist" because the fresh connection resolves against the physical-default catalog.
-	if (caller_location_differs) {
-		auto use_start = create_profile_now();
-		con.Query("USE " + current_catalog_schema);
-		add_create_profile_step("create_compile_use_context", use_start, current_catalog_schema);
-	}
-
 	if (!parse_data_ref.is_replace) {
 		// Fail before registering cleanup DDL. Otherwise a duplicate CREATE attempt
 		// can fail on the pre-existing backing table and then cleanup would drop the
@@ -544,6 +533,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			throw CatalogException("%s \"%s\" already exists in \"%s\".\"%s\"", kind, sql_view_name,
 			                       view_target_catalog, view_target_schema);
 		}
+	}
+
+	// Check the registry above before switching from the metadata schema to the
+	// user's catalog and schema for unqualified references in the MV query.
+	if (caller_location_differs) {
+		auto use_start = create_profile_now();
+		con.Query("USE " + current_catalog_schema);
+		add_create_profile_step("create_compile_use_context", use_start, current_catalog_schema);
 	}
 
 	// Plan through the caller context so objects created earlier in the same
