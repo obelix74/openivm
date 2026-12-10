@@ -42,6 +42,25 @@ WHERE contains(sql, 'scalar_aggregate_marker');
 1
 
 statement ok
+CREATE TABLE spark_quoted_source ("payload$id" VARCHAR, region VARCHAR);
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_projection AS
+SELECT * FROM spark_quoted_source WHERE region = 'east';
+
+query I
+SELECT COUNT(*) FROM duckdb_columns()
+WHERE table_name = 'spark_quoted_projection' AND column_name = 'payload$id';
+----
+1
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_PROJECTION' AND contains(sql, '`payload$id`');
+----
+true
+
+statement ok
 CREATE MATERIALIZED VIEW marker_projection AS
 SELECT id, __openivm_spark_expression('projection_marker', NULL::BOOLEAN, 'Ä', '(?i)ä') AS x
 FROM marker_source;

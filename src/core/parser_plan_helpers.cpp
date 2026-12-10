@@ -5583,9 +5583,17 @@ static void DeduplicateOutputNames(vector<string> &output_names) {
 }
 
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names) {
+	return PrepareOutputNames(select_plan, planner_names, false);
+}
+
+vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,
+                                  bool preserve_spark_names) {
 	auto output_names = planner_names;
 	for (auto &name : output_names) {
-		name = SanitizeOutputName(name);
+		// Spark resolves quoted user columns by name when publishing the backing table.
+		if (!preserve_spark_names || name.find('$') == string::npos) {
+			name = SanitizeOutputName(name);
+		}
 	}
 	if (select_plan) {
 		AppendHiddenOutputNames(select_plan, output_names);

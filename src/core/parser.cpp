@@ -603,13 +603,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		PlanRewrite(context, *select_planner.binder, select_plan, select_output_names, select_rewrite_needs);
 
 		// Hidden sort outputs need the same aggregate state as visible outputs.
-		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
+		output_names = PrepareOutputNames(select_plan.get(), select_output_names, spark_expression_markers);
 		StripPublicationModifiers(context, select_plan, output_names, top_k_suffix, top_k_order_suffix);
 		stored_query_has_top_k = TotalizeTopKOrders(context, *select_planner.binder, *select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
 		InjectDerivedAggregateInputs(select_plan, spark_expression_markers);
-		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
+		output_names = PrepareOutputNames(select_plan.get(), select_output_names, spark_expression_markers);
 		// Strip HAVING filter from plan — data table stores all groups.
 		// The predicate is extracted as SQL (using output aliases) for the VIEW WHERE clause.
 		having_predicate = StripHavingFilter(context, select_plan, output_names);
@@ -617,7 +617,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		InjectSumNonNullCounts(context, select_plan);
 		InjectGroupSignCounts(context, *select_planner.binder, select_plan);
 		InjectHiddenWindowPartitionKeys(*select_plan);
-		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
+		output_names = PrepareOutputNames(select_plan.get(), select_output_names, spark_expression_markers);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
 
 		select_plan->ResolveOperatorTypes();

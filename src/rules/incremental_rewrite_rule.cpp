@@ -196,6 +196,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		planner.plan = std::move(projection);
 		OPENIVM_DEBUG_PRINT("[IVM Rewrite] Retained raw state inputs for derived aggregate deltas\n");
 	}
+	const bool spark_target = openivm::CompileFactsContextSlot::Get(input.context).target_dialect == SqlDialect::SPARK;
 	vector<string> key_columns;
 	if (window_partition_keys) {
 		// The output filter or a pruned window result may disappear during optimization. Its input
@@ -204,7 +205,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		for (auto &column : metadata.GetWindowPartitionColumns(view)) {
 			key_columns.push_back(RefreshMetadata::ParseWindowColumn(column).first);
 		}
-		auto output_names = PrepareOutputNames(planner.plan.get(), IdentifiersToStrings(planner.names));
+		auto output_names = PrepareOutputNames(planner.plan.get(), IdentifiersToStrings(planner.names), spark_target);
 		planner.plan = BuildWindowPartitionKeyPlan(*planner.binder, planner.plan, output_names, key_columns);
 	}
 	OPENIVM_DEBUG_PRINT("[REWRITE] CreatePlan done\n");
@@ -231,9 +232,9 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		throw NotImplementedException("Plan contains single node, this is not supported");
 	}
 
-	auto output_names = window_partition_keys
-	                        ? key_columns
-	                        : PrepareOutputNames(optimized_plan.get(), IdentifiersToStrings(planner.names));
+	auto output_names = window_partition_keys ? key_columns
+	                                          : PrepareOutputNames(optimized_plan.get(),
+	                                                               IdentifiersToStrings(planner.names), spark_target);
 	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names);
 	LogDeltaModelSummary(delta_model);
 
