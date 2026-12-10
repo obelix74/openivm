@@ -1162,7 +1162,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                   !flag_result->Collection().GetValue(0, 0).IsNull() &&
 		                   flag_result->Collection().GetValue(0, 0).GetValue<bool>();
 		if (interrupted) {
-			Printer::Print("Warning: recovering '" + view_name + "' from interrupted refresh via full recompute.");
+			Printer::Print("Warning: recovering '" + RefreshMetadata::KeyDisplayName(view_name) +
+			               "' from interrupted refresh via full recompute.");
 		}
 		// Dependent views read this view's delta. A plain recompute would replace the rows
 		// without emitting the change, so recover through the cascading full refresh below.
@@ -1928,7 +1929,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
 		RefreshMetadata::CountDistinctAuxMeta aux_meta;
 		if (!metadata.GetCountDistinctAuxMeta(view_name, aux_meta)) {
-			throw InvalidInputException("COUNT_DISTINCT_INCREMENTAL view '%s' has no aux metadata", view_name);
+			throw InvalidInputException("COUNT_DISTINCT_INCREMENTAL view '%s' has no aux metadata",
+			                            RefreshMetadata::KeyDisplayName(view_name));
 		}
 		ensure_aux_state(
 		    aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta), {aux_meta.source}, [&]() {
@@ -2031,7 +2033,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.sum_out.c_str());
 			break;
 		}
-		throw InvalidInputException("DISTINCT_INCREMENTAL view '%s' has no aux metadata", view_name);
+		throw InvalidInputException("DISTINCT_INCREMENTAL view '%s' has no aux metadata",
+		                            RefreshMetadata::KeyDisplayName(view_name));
 	}
 	case RefreshType::SEMI_ANTI_RECOMPUTE: {
 		RefreshMetadata::SemiAntiAuxMeta aux_meta;
@@ -2189,7 +2192,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.left_cols.size());
 			break;
 		}
-		throw InvalidInputException("SEMI_ANTI_RECOMPUTE view '%s' has no aux metadata", view_name);
+		throw InvalidInputException("SEMI_ANTI_RECOMPUTE view '%s' has no aux metadata",
+		                            RefreshMetadata::KeyDisplayName(view_name));
 	}
 	case RefreshType::GROUP_RECOMPUTE: {
 		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
@@ -2243,7 +2247,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	default:
 		throw InternalException("Invalid refresh type %d while compiling refresh for materialized view '%s'",
-		                        static_cast<int>(dispatch_refresh_type), view_name);
+		                        static_cast<int>(dispatch_refresh_type), RefreshMetadata::KeyDisplayName(view_name));
 	}
 	add_profile_step("generate_refresh_sql.dispatch", dispatch_start,
 	                 "refresh_type=" + string(RefreshTypeName(dispatch_refresh_type)) +

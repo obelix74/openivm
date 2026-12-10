@@ -1811,13 +1811,11 @@ PRAGMA refresh_pipeline('');
 ----
 non-empty
 
-statement ok
-SET openivm_cascade_refresh='invalid';
-
+# Unknown cascade modes are rejected when set (#315), so a pipeline never sees one.
 statement error
-PRAGMA refresh_pipeline('pipe_a');
+SET openivm_cascade_refresh='invalid';
 ----
-unknown cascade mode
+Invalid openivm_cascade_refresh 'invalid': expected one of off, upstream, downstream, both
 
 statement ok
 SET openivm_cascade_refresh='upstream';

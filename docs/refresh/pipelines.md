@@ -33,7 +33,7 @@ The `openivm_cascade_refresh` setting controls how `PRAGMA refresh()` handles de
 | `downstream` (default) | After refreshing the named view, refresh all descendant views that depend on it. |
 | `both` | Refresh ancestors first, then the named view, then descendants. |
 
-Ancestors and descendants are refreshed in dependency order. Cascaded views skip themselves when their own deltas are empty and run their [refresh hooks](../refresh_hooks.md) like the named view; a hook failure stops the cascade with an error. Unrecognized values behave like `off` in `PRAGMA refresh` and are rejected by `refresh_pipeline`. The [refresh daemon](automatic-refresh.md) reads the global value, so use `SET GLOBAL openivm_cascade_refresh = ...` for scheduled refreshes.
+Ancestors and descendants are refreshed in dependency order. Cascaded views skip themselves when their own deltas are empty and run their [refresh hooks](../refresh_hooks.md) like the named view; a hook failure stops the cascade with an error. `SET` rejects unrecognized values. The [refresh daemon](automatic-refresh.md) reads the global value, so use `SET GLOBAL openivm_cascade_refresh = ...` for scheduled refreshes.
 
 Cascades order only the graph reachable from the named view. In a diamond `A → P → Z ← Q ← B`, refreshing `P` and
 then `Q` with `downstream` refreshes `Z` twice, and the first time it sees a stale `Q`. Refresh the shared descendant

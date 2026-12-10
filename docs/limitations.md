@@ -61,7 +61,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 
 ## Join limitations
 
-- Maximum **16 tables** in a single join (`openivm::MAX_JOIN_TABLES`).
+- Maximum **16 tables** in a single join (`openivm::MAX_JOIN_TABLES`). `CREATE MATERIALIZED VIEW` rejects a wider join when the view would be maintained by the per-input delta join (projection, scalar and grouped aggregate MERGE strategies); group-recompute, window-partition and full-refresh views are not limited.
 - `INNER JOIN`, `CROSS JOIN`, and arbitrary-predicate joins use the inclusion-exclusion
   delta rule by default. Eligible `SIMPLE_PROJECTION` refresh SQL compiled for external
   engines uses the regular-table N-term rule instead, and joins whose leaves are all
@@ -201,6 +201,12 @@ other dialects.
   deltas cannot carry them. Use a key column instead. A real column named `rowid` is an
   ordinary column and is allowed. A failed `CREATE OR REPLACE` leaves the existing view
   unchanged.
+
+- **Temporary tables and reserved column names.** A materialized view cannot read a
+  `TEMP` table: change capture and refresh run on other connections, which cannot see it.
+  A source column may not be named `openivm_multiplicity` or `openivm_timestamp`, the
+  columns OpenIVM appends to its change tables. `CREATE MATERIALIZED VIEW` rejects both,
+  and `ALTER TABLE` cannot add or rename a column to a reserved name on a tracked source.
 
 - **Schema evolution** is supported for `ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`
   on base tables. `RENAME TO` and `ALTER COLUMN TYPE` are rejected on tracked sources. Dropping a referenced column is

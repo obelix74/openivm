@@ -252,6 +252,33 @@ static bool HasOuterProjectionOverDistinct(const CreateMVPlanFacts &facts) {
 	return !spine.projections.empty() && spine.bottom && spine.bottom->type == LogicalOperatorType::LOGICAL_DISTINCT;
 }
 
+// One ungrouped aggregate above a tree of inner joins, e.g. SELECT SUM(a.v) FROM a JOIN b ON ...: the join delta
+// is bilinear and the scalar aggregate is maintained like one over a single table. Its outputs are aggregate
+// values, never keys of a join over an aggregate.
+static bool IsUngroupedAggregateOverInnerJoins(const CreateMVPlanFacts &facts) {
+	const auto &analysis = facts.analysis;
+	if (!analysis.found_aggregation || !analysis.found_join || analysis.group_count > 0 ||
+	    facts.aggregates.size() != 1 || facts.has_union_before_aggregate || analysis.found_left_join ||
+	    analysis.found_semi_anti_join || analysis.found_delim_join || analysis.found_single_join ||
+	    analysis.found_asof_join || analysis.found_positional_join || analysis.found_nested_aggregate ||
+	    analysis.found_window || analysis.found_distinct || analysis.found_grouping_sets) {
+		return false;
+	}
+	// The aggregate must sit above every join: only single-input operators lead to it from the root. A filter on
+	// that path filters the aggregate's result, which can drop the scalar row, and the scalar UPDATE path never
+	// inserts a missing row.
+	for (auto *op = facts.root; op;) {
+		if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			return op == facts.aggregates[0];
+		}
+		if (op->type == LogicalOperatorType::LOGICAL_FILTER || op->children.size() != 1) {
+			return false;
+		}
+		op = op->children[0].get();
+	}
+	return false;
+}
+
 static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &facts, const vector<string> &output_names,
                               idx_t visible_output_count) {
 	const auto &analysis = facts.analysis;
@@ -328,7 +355,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 		ResolveAggregateGroupColumnsThroughJoinKeys(facts, model.group_columns, output_names);
 	}
 
-	if (analysis.found_join && analysis.found_aggregation &&
+	if (analysis.found_join && analysis.found_aggregation && !IsUngroupedAggregateOverInnerJoins(facts) &&
 	    !GroupColumnsAreVisibleOutputs(model.group_columns, output_names, visible_output_count)) {
 		model.group_columns.clear();
 		AddVisibleNonAggregateOutputNames(model.group_columns, facts, output_names, visible_output_count);
