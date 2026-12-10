@@ -24,6 +24,20 @@ class QueryNode;
 /// Result of a single-pass plan analysis: IVM compatibility check + metadata extraction.
 struct PlanAnalysis {
 	bool incremental_compatible = true;
+	// The first construct that cleared incremental_compatible, reported when the view falls back to full refresh.
+	string incompatible_reason;
+	void MarkIncompatible(const string &reason) {
+		if (incremental_compatible) {
+			incremental_compatible = false;
+			incompatible_reason = reason;
+		}
+	}
+	// Merge another analysis' compatibility, keeping the first reason.
+	void MergeCompatibility(const PlanAnalysis &other) {
+		if (!other.incremental_compatible) {
+			MarkIncompatible(other.incompatible_reason);
+		}
+	}
 	bool found_aggregation = false;
 	bool found_projection = false;
 	bool found_having = false;

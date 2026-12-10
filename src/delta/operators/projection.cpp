@@ -1,7 +1,10 @@
 #include "delta/delta_operator.hpp"
+#include "delta/delta_helpers.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 namespace duckdb {
@@ -15,6 +18,21 @@ DeltaPlanFragment CompileProjectionDelta(DeltaOperatorInput input) {
 	ColumnBinding child_mul_binding = child_mul.mul_binding;
 
 	auto projection_node = unique_ptr_cast<LogicalOperator, LogicalProjection>(std::move(input.plan));
+	if (input.GuardsZeroWeightMarkers()) {
+		// Column references only pass values on; every computed expression runs only on weighted rows.
+		for (auto &expr : projection_node->expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
+			    expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			auto type = expr->GetReturnType();
+			auto alias = expr->GetAlias();
+			auto weighted = CompareWeightToZero(ExpressionType::COMPARE_NOTEQUAL, input.mul_type, child_mul_binding);
+			expr = make_uniq<BoundCaseExpression>(std::move(weighted), std::move(expr),
+			                                      make_uniq<BoundConstantExpression>(Value(type)));
+			expr->SetAlias(alias);
+		}
+	}
 	projection_node->expressions.emplace_back(
 	    make_uniq<BoundColumnRefExpression>(openivm::MULTIPLICITY_COL, input.mul_type, child_mul_binding));
 	projection_node->types.clear();

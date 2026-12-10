@@ -212,7 +212,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	// This is still the stored base-view plan. Its scans have not been replaced with delta scans yet,
 	// so current base-table facts must never be folded into it. The user setting only controls the
 	// subsequent optimization of the finished incremental plan in GenerateRefreshSQL().
-	ScopedDisabledOptimizers disabled_optimizers(input.context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
+	ScopedDisabledOptimizers disabled_optimizers(input.context, openivm::TEMPLATE_DISABLED_OPTIMIZERS);
 	Optimizer optimizer(*planner.binder, input.context);
 	auto optimized_plan = optimizer.Optimize(std::move(planner.plan));
 	// LPTS stores repeated logical subplans once in a compact CTE graph so DuckDB

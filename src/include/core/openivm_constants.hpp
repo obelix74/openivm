@@ -113,6 +113,12 @@ static constexpr idx_t MAX_JOIN_TABLES = 16;
 constexpr const char *TEMPLATE_DATA_DEPENDENT_OPTIMIZERS =
     "statistics_propagation,partial_aggregate_pushdown,late_materialization";
 
+// Also disabled while planning the stored view query into the template, which keeps the operators that CREATE
+// classified: outer-join simplification turns LEFT JOIN ... WHERE <right key> IS NULL into an ANTI join, which a
+// view classified as an outer-join projection has no delta rule for (#334).
+constexpr const char *TEMPLATE_DISABLED_OPTIMIZERS =
+    "statistics_propagation,partial_aggregate_pushdown,late_materialization,outer_join_simplification";
+
 // Disabled wherever the deeply-nested generated refresh SQL is planned/executed. deliminator
 // recurses through OpenIVM's chained CTE/subquery expansions (N-term telescoping over many tables)
 // and overflows the optimizer; the generated plan is already explicitly decorrelated so it has no

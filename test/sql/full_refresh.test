@@ -364,6 +364,137 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# ============================================================
+# Issue #335: every FULL_REFRESH view records why it is not incremental
+# ============================================================
+
+statement ok
+CREATE TABLE why_a (a INT, b INT);
+
+statement ok
+CREATE TABLE why_b (a INT, c INT);
+
+statement ok
+INSERT INTO why_a VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO why_b VALUES (2, 200), (3, 300);
+
+statement ok
+CREATE MATERIALIZED VIEW why_random AS SELECT a, random() AS r FROM why_a;
+
+statement ok
+CREATE MATERIALIZED VIEW why_intersect AS SELECT a FROM why_a INTERSECT SELECT a FROM why_b;
+
+statement ok
+CREATE MATERIALIZED VIEW why_limit AS SELECT a FROM why_a LIMIT 3;
+
+statement ok
+CREATE MATERIALIZED VIEW why_semi_union AS
+SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a);
+
+statement ok
+CREATE MATERIALIZED VIEW why_incremental AS SELECT a, b FROM why_a;
+
+query IIT
+SELECT view_sql_name, type, full_refresh_reason FROM openivm_views WHERE view_sql_name LIKE 'why_%' ORDER BY 1;
+----
+why_incremental	2	NULL
+why_intersect	3	INTERSECT or EXCEPT
+why_limit	3	LIMIT without ORDER BY
+why_random	3	non-deterministic expression random()
+why_semi_union	3	a semi/anti join (EXISTS, IN, NOT EXISTS) in a shape semi/anti maintenance does not cover
+
+statement ok
+INSERT INTO why_a VALUES (3, 30);
+
+statement ok
+DELETE FROM why_b WHERE a = 2;
+
+statement ok
+PRAGMA refresh('why_intersect');
+
+statement ok
+PRAGMA refresh('why_semi_union');
+
+query II
+SELECT (SELECT count(*) FROM (FROM why_intersect EXCEPT ALL (SELECT a FROM why_a INTERSECT SELECT a FROM why_b))),
+       (SELECT count(*) FROM ((SELECT a FROM why_a INTERSECT SELECT a FROM why_b) EXCEPT ALL FROM why_intersect));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM why_semi_union EXCEPT ALL (SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)))),
+       (SELECT count(*) FROM ((SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)) EXCEPT ALL FROM why_semi_union));
+----
+0	0
+
+# A view from before full_refresh_reason existed gets its reason when reclassification keeps it on full refresh,
+# and records the version so later refreshes do not retry.
+statement ok
+UPDATE openivm_views SET full_refresh_reason = NULL, classification_version = 'previous'
+WHERE view_sql_name = 'why_random';
+
+statement ok
+INSERT INTO why_a VALUES (4, 40);
+DELETE FROM why_a WHERE a = 1;
+UPDATE why_a SET b = 21 WHERE a = 2;
+
+statement ok
+PRAGMA refresh('why_random');
+
+query IIT
+SELECT type, classification_version IN ('previous') OR classification_version IS NULL, full_refresh_reason
+FROM openivm_views WHERE view_sql_name = 'why_random';
+----
+3	false	non-deterministic expression random()
+
+# random() differs per evaluation; every deterministic column matches the base query.
+query II
+SELECT (SELECT count(*) FROM (SELECT a FROM why_random EXCEPT ALL SELECT a FROM why_a)),
+       (SELECT count(*) FROM (SELECT a FROM why_a EXCEPT ALL SELECT a FROM why_random));
+----
+0	0
+
+# A catalog attached after LOAD can still have the prior metadata schema.
+statement ok
+ATTACH '{TEST_DIR}/full_refresh_reason_old.db' AS reason_old;
+
+statement ok
+CREATE TABLE reason_old.src(a INT);
+INSERT INTO reason_old.src VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW reason_old.mv AS SELECT a, random() AS r FROM reason_old.src;
+
+statement ok
+UPDATE reason_old.openivm_views SET classification_version = 'previous';
+ALTER TABLE reason_old.openivm_views DROP COLUMN full_refresh_reason;
+DETACH reason_old;
+
+statement ok
+ATTACH '{TEST_DIR}/full_refresh_reason_old.db' AS reason_old;
+
+statement ok
+INSERT INTO reason_old.src VALUES (2);
+
+statement ok
+PRAGMA refresh('reason_old.mv');
+
+query IIT
+SELECT type, classification_version != 'previous', full_refresh_reason FROM reason_old.openivm_views;
+----
+3	true	non-deterministic expression random()
+
+query II
+SELECT (SELECT count(*) FROM (SELECT a FROM reason_old.mv EXCEPT ALL SELECT a FROM reason_old.src)),
+       (SELECT count(*) FROM (SELECT a FROM reason_old.src EXCEPT ALL SELECT a FROM reason_old.mv));
+----
+0	0
+
+statement ok
+DETACH reason_old;
+
 # A direct refresh knows the publication has consumers. They can still advance
 # independently, so the first consumer must leave the delta for the second.
 statement ok

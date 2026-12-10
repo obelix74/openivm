@@ -448,6 +448,13 @@ DeltaPlanFragment EmptyDeltaResult(Binder &binder, const vector<LogicalType> &ty
 	return {std::move(empty), mul_binding};
 }
 
+unique_ptr<Expression> CompareWeightToZero(ExpressionType comparison, const LogicalType &mul_type,
+                                           ColumnBinding mul_binding) {
+	return BoundComparisonExpression::Create(
+	    comparison, make_uniq<BoundColumnRefExpression>(mul_type, mul_binding),
+	    make_uniq<BoundConstantExpression>(Value::INTEGER(0).DefaultCastAs(mul_type)));
+}
+
 DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Binder &binder, LogicalGet *old_get,
                                      const string &view_name, DeltaSourceCache *cache, bool honor_source_projection) {
 	DeltaSourceCache local_cache;

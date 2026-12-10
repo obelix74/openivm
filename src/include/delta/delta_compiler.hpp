@@ -17,6 +17,10 @@ struct DeltaCompileContext {
 	const DeltaViewModel &model;
 	// The persisted type decides if DISTINCT and aggregates emit result rows or aggregate state.
 	RefreshType storage_type;
+	//! Set once a filter keeps rejected outer-join keys as weight-0 rows (#334). Every operator compiled after it
+	//! (its ancestors among them) evaluates expressions only on weighted rows: the original query never sees a marker.
+	//! Delta rows otherwise always weigh +-1 or a product of those, so the guard changes nothing for them.
+	bool zero_weight_markers = false;
 };
 
 class DeltaCompiler {

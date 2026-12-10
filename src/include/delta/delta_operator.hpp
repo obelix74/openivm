@@ -11,6 +11,7 @@ namespace duckdb {
 	X(SCAN_DELTA)                                                                                                      \
 	X(FILTER_LINEAR)                                                                                                   \
 	X(FILTER_HAVING_STRIP)                                                                                             \
+	X(FILTER_OUTER_JOIN_KEY_MARKER)                                                                                    \
 	X(PROJECTION_APPEND_MULTIPLICITY)                                                                                  \
 	X(AGGREGATE_GROUP_BY_MULTIPLICITY)                                                                                 \
 	X(JOIN_INCLUSION_EXCLUSION)                                                                                        \
@@ -44,6 +45,11 @@ struct DeltaOperatorInput {
 
 	DeltaPlanFragment CompileChild(unique_ptr<LogicalOperator> &child, LogicalOperator *&child_root) const;
 	DeltaPlanFragment CompileCopiedSubtree(unique_ptr<LogicalOperator> &subtree, LogicalOperator *&subtree_root) const;
+	//! Whether weight-0 key markers can reach this operator's input (DeltaCompileContext::zero_weight_markers).
+	//! A copied subtree reads current base data and never carries them.
+	bool GuardsZeroWeightMarkers() const {
+		return context.zero_weight_markers && !copied_subtree;
+	}
 
 	DeltaCompileContext &context;
 	unique_ptr<LogicalOperator> &plan;

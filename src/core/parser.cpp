@@ -476,11 +476,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto replaced_sources = parse_data_ref.is_replace
 	                            ? metadata.GetDeltaSources(view_name, view_target_catalog, view_target_schema)
 	                            : vector<RefreshMetadata::DeltaSource>();
-	auto finish_reclassification = [&](const string &assignments = "") {
+	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
+	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
+	auto finish_reclassification = [&](const string &assignments = "", bool stays_full = false) {
 		result.parameters.emplace_back(
 		    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) + " SET classification_version = " +
-		    (assignments.empty() ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") + assignments +
-		    " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
+		    (assignments.empty() || stays_full ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") +
+		    assignments + " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
 		return std::move(result);
 	};
@@ -559,29 +561,35 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
 	bool rewritten_exists = false;
 	bool projected_exists_exceeds_join_limit = false;
+	// Binds one source of a lookup rewrite in its SELECT's scope, returning its columns and a bound on its join leaves.
+	DescribeLookupSource describe_lookup_source = [&](SelectNode &scope, TableRef &source,
+	                                                  optional_ptr<idx_t> leaf_bound) {
+		auto probe = make_uniq<SelectStatement>();
+		probe->node = scope.Copy();
+		auto &select = probe->node->Cast<SelectNode>();
+		select.from_table = source.Copy();
+		select.select_list.clear();
+		select.select_list.push_back(make_uniq<StarExpression>());
+		select.where_clause.reset();
+		Planner source_planner(context);
+		PlanWithSourceColumns(source_planner, std::move(probe));
+		if (leaf_bound) {
+			InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
+			*leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
+		}
+		case_insensitive_map_t<LogicalType> columns;
+		for (idx_t i = 0; i < source_planner.names.size(); i++) {
+			columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
+		}
+		return columns;
+	};
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
-		rewritten_exists = RewriteProjectedExistsLookups(
-		    select_statement, projected_exists_exceeds_join_limit,
-		    [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
-			    auto probe = make_uniq<SelectStatement>();
-			    probe->node = scope.Copy();
-			    auto &select = probe->node->Cast<SelectNode>();
-			    select.from_table = source.Copy();
-			    select.select_list.clear();
-			    select.select_list.push_back(make_uniq<StarExpression>());
-			    select.where_clause.reset();
-			    Planner source_planner(context);
-			    PlanWithSourceColumns(source_planner, std::move(probe));
-			    if (leaf_bound) {
-				    InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
-				    *leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
-			    }
-			    case_insensitive_map_t<LogicalType> columns;
-			    for (idx_t i = 0; i < source_planner.names.size(); i++) {
-				    columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
-			    }
-			    return columns;
-		    });
+		rewritten_exists = RewriteProjectedExistsLookups(select_statement, projected_exists_exceeds_join_limit,
+		                                                 describe_lookup_source);
+	}
+	if (time_travel_pins.Empty() && RewriteUnionAntiExistsLookups(select_statement, describe_lookup_source)) {
+		// Like the projected lookups, the original SQL still holds the anti join this rewrite removed.
+		rewritten_exists = true;
 	}
 	// Plan the full CREATE TABLE AS SELECT statement (for plan walking)
 	auto full_plan_start = create_profile_now();
@@ -819,7 +827,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog);
 	if (has_query_dependent_binding) {
-		facts.analysis.incremental_compatible = false;
+		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");
 	}
 	unordered_set<string> table_names;
@@ -1398,11 +1406,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			auto clear_full_refresh_plan =
 			    metadata.GetFullRefreshPlan(view_name).IsNull() ? "" : ", full_refresh_plan = NULL";
 			return finish_reclassification(", type = " + to_string(int(refresh_type)) +
-			                               ", reclassification_query = NULL, lineage_json = " +
+			                               ", reclassification_query = NULL, full_refresh_reason = NULL, "
+			                               "lineage_json = " +
 			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
-			return finish_reclassification();
+			// A view migrated from before full_refresh_reason existed gets its reason here.
+			return finish_reclassification(
+			    ", full_refresh_reason = " + Value(view_model.full_refresh_reason).ToSQLString(), true);
 		}
 	}
 	int64_t lineage_duration_ms =
@@ -1432,16 +1443,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		source.source_key = view_model.group_recompute_source_key;
 	}
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
-
-	if (view_model.warn_unsupported_incremental) {
-		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' uses constructs not supported for incremental maintenance. "
-		               "Full refresh will be used.");
-	}
-	if (view_model.warn_unrecognized_pattern) {
-		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' has an unrecognized query pattern. Full refresh will be used.");
-	}
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
@@ -1731,6 +1732,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
+	if (refresh_type == RefreshType::FULL_REFRESH) {
+		D_ASSERT(!view_model.full_refresh_reason.empty());
+		Printer::Print("Warning: materialized view '" + sql_view_name +
+		               "' uses constructs not supported for incremental maintenance (" +
+		               view_model.full_refresh_reason + "). Full refresh will be used.");
+	}
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -1759,7 +1766,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan) "
+	    "full_refresh_plan, full_refresh_reason) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1776,7 +1783,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	         : "null") +
 	    ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
-	    ", " + full_refresh_plan_sql + ")";
+	    ", " + full_refresh_plan_sql + ", " +
+	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
+	    ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);

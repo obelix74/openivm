@@ -110,10 +110,12 @@ struct DeltaViewModel {
 	bool distinct_at_top = false;
 	bool union_distinct_over_agg = false;
 	bool has_projection_lineage = false;
+	bool has_outer_join_keys = false;
 	bool has_left_join_key_source = false;
 	bool has_left_join_nullable = false;
-	bool warn_unsupported_incremental = false;
 	bool warn_unrecognized_pattern = false;
+	// Why a FULL_REFRESH view is not maintained incrementally; empty for every other type.
+	string full_refresh_reason;
 
 	bool HasDistinctAux() const {
 		return !distinct_aux.aux_table.empty();
