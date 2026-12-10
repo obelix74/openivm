@@ -1187,3 +1187,47 @@ SELECT (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_list WHERE k = [
        (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_aux WHERE k = [0.0::DOUBLE]);
 ----
 [0.0]	{'x': 0.0, 'y z': [0.0]}	[0.0]
+
+# A struct field whose name matches a generated column name (field t0_g, column g) keeps its own name in Spark SQL:
+# the CTE column renaming leaves member names after a dereference alone.
+statement ok
+CREATE TABLE sph_member(g INTEGER, s STRUCT(t0_g INTEGER, g INTEGER));
+
+statement ok
+INSERT INTO sph_member VALUES (1, {'t0_g': 10, 'g': 100}), (2, {'t0_g': 20, 'g': 200});
+
+statement ok
+CREATE MATERIALIZED VIEW sph_member_mv AS SELECT g, s.t0_g AS v, COUNT(*) c FROM sph_member GROUP BY ALL;
+
+statement ok
+CREATE VIEW sph_member_mv_expected AS SELECT g, s.t0_g AS v, COUNT(*) c FROM sph_member GROUP BY ALL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_member_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_member VALUES (3, {'t0_g': 30, 'g': 300}), (1, {'t0_g': 10, 'g': 400});
+
+statement ok
+DELETE FROM sph_member WHERE g = 2;
+
+statement ok
+UPDATE sph_member SET s = {'t0_g': 31, 'g': 301} WHERE g = 3;
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%.`t0_g`%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(struct_extract|\)\.`g`)')
+FROM openivm_compile_with_facts('sph_member_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_member_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_member_mv EXCEPT ALL SELECT * FROM sph_member_mv_expected) UNION ALL (SELECT * FROM sph_member_mv_expected EXCEPT ALL SELECT * FROM sph_member_mv));
+----
+0
