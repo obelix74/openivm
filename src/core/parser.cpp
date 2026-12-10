@@ -530,6 +530,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (already_exists) {
 			// Name what actually holds the name: a table, a plain view, or a materialized view.
 			string kind = "materialized view";
+			// Tables and views share one catalog set, so this lookup also returns a plain view.
 			auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, view_target_catalog,
 			                                   view_target_schema, sql_view_name);
 			if (entry && entry->type == CatalogType::TABLE_ENTRY) {

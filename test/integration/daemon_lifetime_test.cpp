@@ -312,6 +312,68 @@ static void TestEmptyRefreshWaitsForInterval(const string &directory) {
 	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "changes after an empty refresh");
 }
 
+// A due parent's cascade also refreshes its due child. When neither has changes, the child keeps its watermark,
+// so the daemon must start the child's interval too instead of refreshing it again alone on the next wake.
+static void TestCascadedEmptyRefreshWaitsForInterval(const string &directory) {
+	std::cerr << "CASE an empty cascaded refresh waits a full interval" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	Execute(con, "SET GLOBAL openivm_profile_refresh = true;");
+	CreateScheduledView(con, PROJ_QUERY);
+	const string child_query = "SELECT id % 7 AS k, COUNT(*) AS n FROM mv GROUP BY ALL";
+	Execute(con, "CREATE MATERIALIZED VIEW child REFRESH EVERY '1 minute' AS " + child_query + ";");
+	CheckBag(con, "child", child_query);
+	auto refreshes = [&](const string &view) {
+		return Scalar(con, "SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile WHERE view_name = "
+		                   "(SELECT view_name FROM openivm_views WHERE view_sql_name = '" +
+		                       view + "')")
+		    .GetValue<int64_t>();
+	};
+	auto parent_before = refreshes("mv");
+	// Both views are due by their watermarks, with no pending changes.
+	MakeDue(con);
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (refreshes("mv") == parent_before) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The daemon never refreshed the due parent");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	auto child_after_cascade = refreshes("child");
+	// Several one-second wakes pass; the one-minute interval has not.
+	std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+	auto child_later = refreshes("child");
+	if (child_later != child_after_cascade) {
+		throw InvalidInputException("The cascaded child refreshed %lld more time(s) within its interval",
+		                            static_cast<long long>(child_later - child_after_cascade));
+	}
+	if (refreshes("mv") != parent_before + 1) {
+		throw InvalidInputException("Expected one scheduled parent refresh within the interval");
+	}
+	auto status = con.Query("PRAGMA refresh_status('child')");
+	if (status->HasError()) {
+		throw InvalidInputException(status->GetError());
+	}
+	auto next = status->Collection().GetValue(3, 0);
+	if (next.IsNull() || Timestamp::GetEpochSeconds(next.GetValue<timestamp_t>()) <
+	                         Timestamp::GetEpochSeconds(Timestamp::GetCurrentTimestamp()) + 50) {
+		throw InvalidInputException("refresh_status reports the child as overdue: next_refresh %s", next.ToString());
+	}
+	CheckBag(con, "mv", PROJ_QUERY);
+	CheckBag(con, "child", child_query);
+	// Changes made now still reach both views once they are due.
+	ChangeSource(con, 1);
+	MakeDue(con);
+	deadline = steady_clock::now() + std::chrono::seconds(60);
+	while (!BagEqual(con, "mv", PROJ_QUERY) || !BagEqual(con, "child", child_query)) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("Scheduled refresh never reached changes after an empty cascade");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	}
+}
+
 static void TestScheduledFailureStatus(const string &directory) {
 	std::cerr << "CASE scheduled refresh failure and recovery are visible" << std::endl;
 	DuckDB db(nullptr);
@@ -425,6 +487,7 @@ int main(int argc, char **argv) {
 		TestCascadeAcrossSchemas(argv[1], false);
 		TestCascadeAcrossSchemas(argv[1], true);
 		TestEmptyRefreshWaitsForInterval(argv[1]);
+		TestCascadedEmptyRefreshWaitsForInterval(argv[1]);
 		TestScheduledFailureStatus(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);

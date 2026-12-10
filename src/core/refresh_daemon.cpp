@@ -279,6 +279,12 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 
 		// CascadeOrder returns view keys scoped to their metadata location.
 		std::unordered_set<string> refreshed_this_cycle;
+		std::unordered_map<string, const RefreshMetadata::ScheduledView *> scheduled_by_key;
+		for (auto &view : scheduled) {
+			MetadataLocation view_location(view.metadata_catalog, view.metadata_schema);
+			scheduled_by_key.emplace(SqlUtils::FullName(view_location.catalog, view_location.schema, view.view_name),
+			                         &view);
+		}
 		for (auto &entry : due) {
 			if (state.ShuttingDown()) {
 				break;
@@ -327,13 +333,22 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 				Printer::Print("Warning: auto-refresh of '" + sv.display_name + "' failed: " + error);
 				continue;
 			}
-			// Mark this view and any cascaded views as done for this cycle
-			for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
-				refreshed_this_cycle.insert(SqlUtils::FullName(location.catalog, location.schema, node));
-			}
+			// Mark this view and any cascaded views as done for this cycle. Each scheduled one also starts its
+			// cooldown: a cascaded view without changes keeps its watermark and would otherwise refresh again alone.
 			{
 				std::lock_guard<std::mutex> guard(state.backoff_mutex);
 				state.last_scheduled_refresh[view_key] = {started_at, sv.last_update};
+				for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
+					auto node_key = SqlUtils::FullName(location.catalog, location.schema, node);
+					refreshed_this_cycle.insert(node_key);
+					auto cascaded = scheduled_by_key.find(node_key);
+					if (cascaded != scheduled_by_key.end()) {
+						auto &node_view = *cascaded->second;
+						state.last_scheduled_refresh[SqlUtils::FullName(node_view.catalog_name, node_view.schema_name,
+						                                                node_view.view_name)] = {started_at,
+						                                                                         node_view.last_update};
+					}
+				}
 			}
 			auto duration_seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - before).count();
