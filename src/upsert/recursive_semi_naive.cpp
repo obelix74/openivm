@@ -361,8 +361,9 @@ string BuildRecursiveSemiNaiveInsertSQL(const string &view_query_sql, const vect
 
 	auto columns_sql = QuotedColumnList(columns);
 	// The original recursive UNION casts both arms to the CTE's column types before it deduplicates, and the
-	// data table has those types. Cast here too, before the membership check, so a step like n + 0.6 over an
-	// INT closure compares as the stored INT value.
+	// data table has those types. Cast every term on its own, before any UNION and before the membership check:
+	// a step like n + 0.6 over an INT closure then compares as the stored INT value, and a BIGINT base term is
+	// never widened to DOUBLE by a UNION with a DOUBLE step term, which would lose precision.
 	auto cast_to_closure_types = [&](const string &inner_sql, const string &alias) {
 		string list;
 		for (idx_t i = 0; i < columns.size(); i++) {
@@ -384,15 +385,16 @@ string BuildRecursiveSemiNaiveInsertSQL(const string &view_query_sql, const vect
 		return "NOT EXISTS (SELECT 1 FROM " + data_table + " openivm_rec_old WHERE " + predicate + ")";
 	};
 	string seed_sql;
-	for (auto &term : seed_terms) {
-		seed_sql += (seed_sql.empty() ? "" : "\n    UNION\n    ") + term;
+	for (idx_t i = 0; i < seed_terms.size(); i++) {
+		seed_sql += (seed_sql.empty() ? "" : "\n    UNION\n    ") +
+		            cast_to_closure_types(seed_terms[i], "openivm_rec_seed_raw" + to_string(i));
 	}
-	auto sql =
-	    "INSERT INTO " + data_table + " (" + columns_sql + ")\nWITH RECURSIVE " + new_name + "(" + columns_sql +
-	    ") AS (\n  SELECT * FROM (" + cast_to_closure_types("\n    " + seed_sql + "\n  ", "openivm_rec_seed_raw") +
-	    ") openivm_rec_seed\n  WHERE " + not_in_closure("openivm_rec_seed") + "\n  UNION\n  SELECT * FROM (" +
-	    cast_to_closure_types(recursive_step->ToString(), "openivm_rec_step_raw") + ") openivm_rec_step\n  WHERE " +
-	    not_in_closure("openivm_rec_step") + "\n)\nSELECT " + columns_sql + " FROM " + new_name + ";\n";
+	auto sql = "INSERT INTO " + data_table + " (" + columns_sql + ")\nWITH RECURSIVE " + new_name + "(" + columns_sql +
+	           ") AS (\n  SELECT * FROM (\n    " + seed_sql + "\n  ) openivm_rec_seed\n  WHERE " +
+	           not_in_closure("openivm_rec_seed") + "\n  UNION\n  SELECT * FROM (" +
+	           cast_to_closure_types(recursive_step->ToString(), "openivm_rec_step_raw") +
+	           ") openivm_rec_step\n  WHERE " + not_in_closure("openivm_rec_step") + "\n)\nSELECT " + columns_sql +
+	           " FROM " + new_name + ";\n";
 	OPENIVM_DEBUG_PRINT("[RECURSIVE] Semi-naive insert for '%s':\n%s\n", shape.cte_name.c_str(), sql.c_str());
 	return sql;
 }

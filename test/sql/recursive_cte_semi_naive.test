@@ -657,6 +657,66 @@ SELECT count(*) FROM (SELECT * FROM counted_ref EXCEPT ALL SELECT * FROM counted
 ----
 0
 
+# A BIGINT base term must not be widened by a UNION with a DOUBLE step term before the cast.
+statement ok
+CREATE TABLE big_src (n BIGINT);
+
+statement ok
+INSERT INTO big_src VALUES (1);
+
+statement ok
+CREATE TABLE big_e (a BIGINT, b BIGINT);
+
+statement ok
+INSERT INTO big_e VALUES (1, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW wide AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM big_src
+    UNION
+    SELECT CAST(big_e.b AS DOUBLE) FROM c JOIN big_e ON big_e.a = c.n
+)
+SELECT * FROM c;
+
+statement ok
+CREATE VIEW wide_ref AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM big_src
+    UNION
+    SELECT CAST(big_e.b AS DOUBLE) FROM c JOIN big_e ON big_e.a = c.n
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'wide';
+----
+12
+
+# 2^53 + 1 has no exact DOUBLE, so a widened UNION would store 9007199254740992.
+statement ok
+INSERT INTO big_src VALUES (9007199254740993);
+
+statement ok
+PRAGMA refresh('wide');
+
+query I
+SELECT n FROM wide ORDER BY n;
+----
+1
+2
+9007199254740993
+
+query I
+SELECT count(*) FROM (SELECT * FROM wide EXCEPT ALL SELECT * FROM wide_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM wide_ref EXCEPT ALL SELECT * FROM wide);
+----
+0
+
 # ============================================================
 # Columns qualified by schema stay FULL_REFRESH
 # ============================================================
