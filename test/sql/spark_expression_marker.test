@@ -228,6 +228,29 @@ WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
 ----
 0
 
+# Use enough distinct delta sources to take the current-diff cascade.
+foreach arm 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+
+statement ok
+CREATE TABLE spark_witness_{arm}(k INTEGER, v DOUBLE);
+
+endloop
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_witness AS
+SELECT k AS `k$id`, MIN(v) AS `n$id`
+FROM query_table(list_transform(range(32), lambda i: 'spark_witness_' || CAST(i AS VARCHAR)))
+GROUP BY k;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_witness',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'openivm_current_')
+  AND contains(sql, 'concat(`n$id`,')
+  AND NOT contains(sql, '"n$id"');
+----
+1
+
 statement ok
 CREATE MATERIALIZED VIEW spark_window_key AS
 SELECT k AS `k$id`, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn

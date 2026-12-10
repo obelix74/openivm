@@ -1367,7 +1367,7 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 			return;
 		}
 		for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
-			auto name = SqlUtils::QuoteIdentifier(column.GetName().GetIdentifierName());
+			auto name = SqlUtils::QuoteIdentifier(column.GetName().GetIdentifierName(), dialect);
 			auto type = column.GetType();
 			auto witness = SqlUtils::ValueIdentitySQL(name, type);
 			if (dialect != SqlDialect::DUCKDB && StringUtil::StartsWith(witness, "openivm_internal_value_key(")) {
