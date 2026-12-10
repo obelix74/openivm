@@ -165,6 +165,27 @@ string SparkPortableRefreshSQL(string sql) {
 	};
 	for (idx_t i = 0; i < tokens.size(); i++) {
 		auto word = token_text(i);
+		if (StringUtil::CIEquals(word, "COLLATE") && i + 1 < tokens.size() &&
+		    StringUtil::CIEquals(token_text(i + 1), "\"binary\"")) {
+			// Spark 3.5 compares strings byte-wise and has no COLLATE clause.
+			edits.push_back({tokens[i].start, tokens[i + 1].start + token_text(i + 1).size(), ""});
+			i++;
+			continue;
+		}
+		if (!word.empty() && (word.front() == '"' || word.front() == '`')) {
+			idx_t end;
+			const auto parts = SqlUtils::ReadQualifiedIdentifier(sql, tokens[i].start, end);
+			if (!parts.empty()) {
+				const auto quoted = StringUtil::Join(parts, parts.size(), ".", [](const string &part) {
+					return DialectQuoteIdent(part, SqlDialect::SPARK);
+				});
+				edits.push_back({tokens[i].start, end, quoted});
+				while (i + 1 < tokens.size() && tokens[i + 1].start < end) {
+					i++;
+				}
+				continue;
+			}
+		}
 		if (word == "make_timestamp" && sql.compare(tokens[i].start, utc_now_sql.size(), utc_now_sql) == 0) {
 			auto end = tokens[i].start + utc_now_sql.size();
 			edits.push_back({tokens[i].start, end, "current_timestamp()"});
@@ -734,11 +755,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// or a source stored in the metadata catalog) is collected and runs after the watermarks.
 	const string cleanup_data_catalog = cross_system ? internal_catalog_name : string();
 	string data_table_bare = IncrementalTableNames::DataTableName(view_name);
-	bool shared_storage = target_is_native && SharesNativePublicationStorage(context, internal_catalog_name,
-	                                                                         internal_schema_name, view_name);
-	if (shared_storage && !duckdb_target) {
-		throw NotImplementedException("Shared native publication requires DuckDB refresh SQL");
-	}
+	const bool native_shared_storage =
+	    target_is_native &&
+	    SharesNativePublicationStorage(context, internal_catalog_name, internal_schema_name, view_name);
+	bool shared_storage = duckdb_target && native_shared_storage;
 	RefreshType view_query_type = metadata.GetViewType(view_name);
 	auto view_query_sql = metadata.GetViewQuery(view_name);
 	if (view_query_sql.empty()) {
@@ -875,11 +895,20 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			*disable_row_group_pruner = SqlUtils::HasRowLimit(*publication_parser.statements[0]);
 		}
 		if (target_dialect == SqlDialect::SPARK) {
-			publication_source_query = RenderStoredViewQueryForDialect(con, publication_query, publication_columns,
-			                                                           target_dialect, openivm::TimeTravelPins());
 			if (!internal_catalog_prefix.empty()) {
 				publication_prefix = DialectQuoteIdent(internal_catalog_name, SqlDialect::SPARK) + "." +
 				                     DialectQuoteIdent(internal_schema_name, SqlDialect::SPARK) + ".";
+			}
+			if (native_shared_storage) {
+				// The local data view expands to the publication table. Spark publishes from
+				// its own backing table, which holds the same columns apart from the ordinal.
+				publication_source_query = "SELECT *, CAST(0 AS BIGINT) AS " +
+				                           DialectQuoteIdent(openivm::PUBLISHED_ORDINAL_COL, target_dialect) +
+				                           " FROM " + publication_prefix +
+				                           DialectQuoteIdent(data_table_bare, target_dialect);
+			} else {
+				publication_source_query = RenderStoredViewQueryForDialect(con, publication_query, publication_columns,
+				                                                           target_dialect, openivm::TimeTravelPins());
 			}
 		}
 		if (!shared_storage) {
@@ -910,8 +939,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
 		if (publish) {
 			refresh_sql = publish_shared_full_refresh(std::move(refresh_sql));
-			refresh_sql +=
-			    target_dialect == SqlDialect::SPARK ? SparkPortableRefreshSQL(publication_sql) : publication_sql;
+			refresh_sql += publication_sql;
+			if (target_dialect == SqlDialect::SPARK) {
+				refresh_sql = SparkPortableRefreshSQL(std::move(refresh_sql));
+			}
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
@@ -1088,7 +1119,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
-		if (!view_time_travel_pins.Empty() && !duckdb_target) {
+		if ((!view_time_travel_pins.Empty() && !duckdb_target) ||
+		    (native_shared_storage && target_dialect == SqlDialect::SPARK)) {
 			source_sql = RenderStoredViewQueryForDialect(con, view_query_sql, vector<string>(), target_dialect,
 			                                             view_time_travel_pins);
 		}

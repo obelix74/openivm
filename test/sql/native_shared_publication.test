@@ -339,8 +339,9 @@ SELECT (SELECT count(*) FROM (FROM running_child EXCEPT ALL FROM running_expecte
 ----
 0	0
 
-# A newly created full-refresh parent shares its publication with downstream projections.
+# A newly created full-refresh parent shares storage independently of the projection setting.
 statement ok
+SET openivm_shared_native_publication = false;
 SET default_collation = 'nocase';
 
 statement ok
