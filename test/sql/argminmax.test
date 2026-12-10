@@ -581,3 +581,89 @@ SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
 0
 
 endloop
+
+# A floating group key keeps the hidden group count even when every aggregate is recompute-only: the refresh anchors
+# a stored zero key's sign (-0.0 vs 0.0) against it. Keys are compared as text so the sign counts.
+statement ok
+CREATE TABLE fk (g DOUBLE, v INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO fk VALUES (1.5, 1, 1), (2.5, 2, 2), (-0.0, 4, 4), (0.0, 5, 5);
+
+statement ok
+CREATE MATERIALIZED VIEW fk_any AS SELECT g, any_value(v) AS a FROM fk GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW fk_amin AS SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW fk_amax AS SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g;
+
+query T
+SELECT list(type ORDER BY view_sql_name) FROM openivm_views WHERE view_sql_name LIKE 'fk\_%' ESCAPE '\';
+----
+[0, 0, 0]
+
+statement ok
+INSERT INTO fk VALUES (3.5, 3, 3);
+
+statement ok
+PRAGMA refresh('fk_any');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_any EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_any));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amin');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amin EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amin));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amax');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amax EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amax));
+----
+0	0
+
+statement ok
+INSERT INTO fk VALUES (1.5, 7, 0), (-0.0, 9, 9), (4.5, 6, 6);
+DELETE FROM fk WHERE v IN (2, 5);
+UPDATE fk SET v = 8 WHERE v = 1;
+UPDATE fk SET g = 0.0 WHERE v = 4;
+DELETE FROM fk WHERE v = 6;
+
+statement ok
+PRAGMA refresh('fk_any');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_any EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, any_value(v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_any));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amin');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amin EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_min(v, v) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amin));
+----
+0	0
+
+statement ok
+PRAGMA refresh('fk_amax');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amax EXCEPT ALL SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g))),
+       (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM (SELECT g, arg_max(v, w) AS a FROM fk GROUP BY g) EXCEPT ALL SELECT g::VARCHAR, a FROM fk_amax));
+----
+0	0

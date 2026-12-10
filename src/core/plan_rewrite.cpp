@@ -1096,11 +1096,10 @@ static void InjectGroupCountStar(unique_ptr<LogicalOperator> &plan) {
 			has_argminmax = true;
 		}
 	}
-	// ARG_MIN/ARG_MAX/ANY_VALUE always use group-recompute. Skip hidden count injection so the
-	// data table schema remains the user-visible aggregate output. Checked after the
-	// loop so count_star / distinct_count in the same view still short-circuit
-	// correctly regardless of expression order.
-	if (has_argminmax) {
+	// Recompute-only aggregates need a total count only to anchor signed-zero group keys.
+	if (has_argminmax && std::none_of(agg.groups.begin(), agg.groups.end(), [](const unique_ptr<Expression> &group) {
+		    return group->GetReturnType().IsFloating();
+	    })) {
 		return;
 	}
 	auto count_expr = MakeCountStar(openivm::COUNT_STAR_COL);
