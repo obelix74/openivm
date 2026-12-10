@@ -542,6 +542,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    return columns;
 		    });
 	}
+	if (time_travel_pins.Empty() && RewriteUnionAntiExistsLookups(select_statement)) {
+		// Like the projected lookups, the original SQL still holds the anti join this rewrite removed.
+		rewritten_exists = true;
+	}
 	// Plan the full CREATE TABLE AS SELECT statement (for plan walking)
 	auto full_plan_start = create_profile_now();
 	Planner planner(context);
