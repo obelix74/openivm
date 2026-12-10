@@ -27,6 +27,7 @@
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/main/settings.hpp"
@@ -5634,34 +5635,128 @@ vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<str
 	return output_names;
 }
 
-// DuckDB names a select-list expression written without an alias after its text (`SUM(v)` -> `sum(v)`).
-static void CollectDerivedOutputNames(const QueryNode &node, unordered_set<string> &names) {
-	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		auto &children = node.Cast<SetOperationNode>().children;
-		if (!children.empty()) {
-			CollectDerivedOutputNames(*children[0], names);
+// One output of a query node, as the binder names it. DuckDB names a select-list expression written without an
+// alias after its text (`SUM(v)` -> `sum(v)`); such an output is `derived`. A star stands for an unknown number of
+// pass-through outputs.
+struct OutputNameSource {
+	string name;
+	bool derived;
+	bool star;
+};
+
+// Lists a query node's outputs in binder order. Positional set operations take their names from the first branch;
+// UNION BY NAME appends each branch's unseen names in branch order, and an output is derived only when every branch
+// that produces it leaves it unaliased. Returns false when the outputs cannot be listed (a star under UNION BY NAME).
+static bool CollectOutputNameSources(const QueryNode &node, vector<OutputNameSource> &outputs) {
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE:
+		for (auto &expression : node.Cast<SelectNode>().select_list) {
+			auto expression_class = expression->GetExpressionClass();
+			outputs.push_back({expression->GetName().GetIdentifierName(),
+			                   !expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF,
+			                   expression_class == ExpressionClass::STAR});
 		}
-		return;
+		return true;
+	case QueryNodeType::CTE_NODE: {
+		auto &child = node.Cast<CTENode>().child;
+		return child && CollectOutputNameSources(*child, outputs);
 	}
-	if (node.type != QueryNodeType::SELECT_NODE) {
-		return;
-	}
-	for (auto &expression : node.Cast<SelectNode>().select_list) {
-		auto expression_class = expression->GetExpressionClass();
-		if (!expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF &&
-		    expression_class != ExpressionClass::STAR) {
-			names.insert(expression->GetName().GetIdentifierName());
+	case QueryNodeType::SET_OPERATION_NODE: {
+		auto &set_operation = node.Cast<SetOperationNode>();
+		if (set_operation.children.empty()) {
+			return false;
 		}
+		if (set_operation.setop_type != SetOperationType::UNION_BY_NAME) {
+			return CollectOutputNameSources(*set_operation.children[0], outputs);
+		}
+		case_insensitive_map_t<idx_t> positions;
+		for (auto &child : set_operation.children) {
+			vector<OutputNameSource> branch;
+			if (!CollectOutputNameSources(*child, branch)) {
+				return false;
+			}
+			for (auto &output : branch) {
+				if (output.star) {
+					return false;
+				}
+				auto entry = positions.find(output.name);
+				if (entry != positions.end()) {
+					outputs[entry->second].derived &= output.derived;
+				} else {
+					positions.emplace(output.name, outputs.size());
+					outputs.push_back(output);
+				}
+			}
+		}
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+// Marks which of the `count` outputs are derived, by position. A single star expands to the outputs the other
+// select-list entries leave over. Returns false when positions cannot be matched to the select list.
+static bool DerivedOutputPositions(const QueryNode &query, const vector<string> &planner_names, idx_t count,
+                                   vector<bool> &derived) {
+	vector<OutputNameSource> sources;
+	if (!CollectOutputNameSources(query, sources)) {
+		return false;
+	}
+	auto stars = std::count_if(sources.begin(), sources.end(), [](const OutputNameSource &s) { return s.star; });
+	if (stars > 1 || (stars == 0 && sources.size() != count) || (stars == 1 && sources.size() - 1 > count)) {
+		return false;
+	}
+	for (auto &source : sources) {
+		if (!source.star) {
+			if (!StringUtil::CIEquals(source.name, planner_names[derived.size()])) {
+				return false;
+			}
+			derived.push_back(source.derived);
+			continue;
+		}
+		derived.resize(derived.size() + count - (sources.size() - 1), false);
+	}
+	return true;
+}
+
+// Without positions, an output is derived when some select list leaves its name unaliased and none spells it.
+static void CollectOutputNameSpellings(const QueryNode &node, unordered_set<string> &derived,
+                                       unordered_set<string> &spelled) {
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		for (auto &expression : node.Cast<SelectNode>().select_list) {
+			auto expression_class = expression->GetExpressionClass();
+			if (expression_class == ExpressionClass::STAR) {
+				continue;
+			}
+			bool unaliased = !expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF;
+			(unaliased ? derived : spelled).insert(expression->GetName().GetIdentifierName());
+		}
+	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			CollectOutputNameSpellings(*child, derived, spelled);
+		}
+	} else if (node.type == QueryNodeType::CTE_NODE && node.Cast<CTENode>().child) {
+		CollectOutputNameSpellings(*node.Cast<CTENode>().child, derived, spelled);
 	}
 }
 
 vector<string> PreparePublicOutputNames(const QueryNode &query, const vector<string> &planner_names,
-                                        const vector<string> &output_names, idx_t visible_count) {
-	unordered_set<string> derived;
-	CollectDerivedOutputNames(query, derived);
+                                        idx_t visible_count) {
+	idx_t count = MinValue<idx_t>(visible_count, planner_names.size());
+	vector<bool> derived;
+	if (!DerivedOutputPositions(query, planner_names, count, derived)) {
+		OPENIVM_DEBUG_PRINT("[CREATE MV] Public output names fall back to name matching\n");
+		unordered_set<string> derived_names, spelled_names;
+		CollectOutputNameSpellings(query, derived_names, spelled_names);
+		derived.clear();
+		for (idx_t i = 0; i < count; i++) {
+			derived.push_back(derived_names.count(planner_names[i]) && !spelled_names.count(planner_names[i]));
+		}
+	}
 	vector<string> names;
-	for (idx_t i = 0; i < visible_count && i < planner_names.size() && i < output_names.size(); i++) {
-		names.push_back(derived.count(planner_names[i]) ? output_names[i] : planner_names[i]);
+	for (idx_t i = 0; i < count; i++) {
+		names.push_back(derived[i] ? SanitizeOutputName(planner_names[i]) : planner_names[i]);
 	}
 	DeduplicateOutputNames(names);
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Public output names: %s\n", StringUtil::Join(names, ", ").c_str());

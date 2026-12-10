@@ -220,7 +220,7 @@ vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<str
 /// The user-facing view's column names: the query's own names, except that an expression written without an
 /// alias keeps its derived output name (`SUM(v)` -> `sum_v`). Internal tables keep the derived names throughout.
 vector<string> PreparePublicOutputNames(const QueryNode &query, const vector<string> &planner_names,
-                                        const vector<string> &output_names, idx_t visible_count);
+                                        idx_t visible_count);
 bool IsPacLoaded(ClientContext &context);
 void ForwardPacSettingsIfLoaded(ClientContext &context, Connection &con);
 

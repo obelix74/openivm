@@ -671,7 +671,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
 		public_output_names =
-		    PreparePublicOutputNames(*select_statement.node, select_output_names, output_names, visible_output_count);
+		    PreparePublicOutputNames(*select_statement.node, select_output_names, visible_output_count);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
