@@ -24,6 +24,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/published_view.hpp"
 #include "core/ivm_delta_model.hpp"
+#include "delta/operators/join.hpp"
 #include "core/ivm_view_classifier.hpp"
 #include "core/incremental_checker.hpp"
 #include "lpts_pipeline.hpp"
@@ -129,23 +130,11 @@ static bool IsJoinTreeNode(const LogicalOperator &op) {
 	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
 }
 
-// Counts the inputs of the join tree rooted at op, as the delta join rule flattens it into terms.
-static idx_t CountJoinTreeLeaves(const LogicalOperator &op) {
-	if (!IsJoinTreeNode(op)) {
-		return 1;
-	}
-	idx_t leaves = 0;
+// The largest join tree anywhere in the plan, counted in the inputs the delta join rule rewrites it into.
+static idx_t MaxJoinTreeLeaves(const LogicalOperator &op, bool flatten_ducklake) {
+	idx_t result = IsJoinTreeNode(op) ? CountJoinDeltaInputs(op, flatten_ducklake) : 0;
 	for (auto &child : op.children) {
-		leaves += CountJoinTreeLeaves(*child);
-	}
-	return leaves;
-}
-
-// The largest join tree anywhere in the plan, counted in inputs.
-static idx_t MaxJoinTreeLeaves(const LogicalOperator &op) {
-	idx_t result = IsJoinTreeNode(op) ? CountJoinTreeLeaves(op) : 0;
-	for (auto &child : op.children) {
-		result = MaxValue(result, MaxJoinTreeLeaves(*child));
+		result = MaxValue(result, MaxJoinTreeLeaves(*child, flatten_ducklake));
 	}
 	return result;
 }
@@ -1341,7 +1330,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    refresh_type == RefreshType::SIMPLE_PROJECTION || refresh_type == RefreshType::SIMPLE_AGGREGATE ||
 	    refresh_type == RefreshType::AGGREGATE_GROUP || refresh_type == RefreshType::AGGREGATE_HAVING;
 	if (delta_join_refresh && facts.root) {
-		auto join_inputs = MaxJoinTreeLeaves(*facts.root);
+		// CompileJoinDelta flattens DuckLake inputs through projection and filter wrappers for SIMPLE_PROJECTION.
+		const bool flatten_ducklake = refresh_type == RefreshType::SIMPLE_PROJECTION &&
+		                              SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
+		auto join_inputs = MaxJoinTreeLeaves(*facts.root, flatten_ducklake);
 		if (join_inputs > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
 			throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and incremental "
 			                              "maintenance supports at most %llu tables per join",
@@ -3288,17 +3280,14 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 // Whether catalog.schema.name is the user-facing view of a registered materialized view.
 static bool IsRegisteredMaterializedView(ClientContext &context, const string &catalog, const string &schema,
                                          const string &name) {
-	try {
-		Connection con(*context.db);
-		RefreshMetadata::UseCatalog(context, con, catalog);
-		if (auto metadata_state = TransactionalMVMetadataState::TryGet(context)) {
-			metadata_state->Apply(con);
-		}
-		return !RefreshMetadata(con).FindViewKey(catalog, schema, name).empty();
-	} catch (std::exception &) {
-		// No OpenIVM metadata for this catalog: no materialized view can own the name.
-		return false;
+	// A lookup failure, such as a detached metadata catalog, must not read as "not a materialized view": it would let
+	// plain view DDL change the view behind its registry. Only a missing views table confirms absence.
+	Connection con(*context.db);
+	RefreshMetadata::UseCatalog(context, con, catalog);
+	if (auto metadata_state = TransactionalMVMetadataState::TryGet(context)) {
+		metadata_state->Apply(con);
 	}
+	return !RefreshMetadata(con).FindViewKey(catalog, schema, name, true).empty();
 }
 
 // Plain view DDL would change the user-facing view of a materialized view behind OpenIVM's metadata, which keys

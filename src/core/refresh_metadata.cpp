@@ -559,14 +559,26 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 	return names;
 }
 
-string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name) {
+string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
 	auto result = con.Query(
 	    "SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
 	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_sql_name, view_name)", Value(name).ToSQLString()) + " AND " +
 	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(catalog).ToSQLString() + ")",
 	                                  Value(catalog).ToSQLString()) +
 	    " AND " + SqlUtils::IdentifierEqualsSQL("COALESCE(view_schema, 'main')", Value(schema).ToSQLString()));
-	if (result->HasError() || !result->RowCount()) {
+	if (result->HasError()) {
+		if (!strict) {
+			return "";
+		}
+		// Only a metadata location without a views table confirms that no materialized view has this name.
+		auto location = CurrentLocation(con);
+		if (!con.TableInfo(Identifier(location.catalog), Identifier(location.schema),
+		                   Identifier(openivm::VIEWS_TABLE))) {
+			return "";
+		}
+		result->ThrowError();
+	}
+	if (!result->RowCount()) {
 		return "";
 	}
 	if (result->RowCount() != 1) {

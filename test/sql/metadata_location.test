@@ -207,6 +207,13 @@ PRAGMA refresh('data.observation.totals');
 ----
 is not attached
 
+# Without its metadata, a materialized view cannot be told apart from a plain view: plain view DDL must fail rather
+# than change the view behind its registry.
+statement error
+ALTER VIEW data.observation.totals RENAME TO totals_renamed;
+----
+is not attached
+
 statement ok
 ALTER TABLE data.observation.orders ADD COLUMN note VARCHAR;
 INSERT INTO data.observation.orders(id,k,v) VALUES (903,10,4),(904,10,5);

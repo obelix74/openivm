@@ -739,3 +739,113 @@ query I
 SELECT count(*) FROM (SELECT * FROM (SELECT SUM(a.v) AS s, COUNT(b.w) AS c FROM a LEFT JOIN b ON a.k = b.k) EXCEPT ALL SELECT * FROM u_left);
 ----
 0
+
+# ==========================================
+# A filter on the scalar aggregate's result can drop its only row, and the scalar UPDATE path never inserts a
+# missing row. The view must not take that path: the row has to appear once the count passes the filter.
+# ==========================================
+
+statement ok
+CREATE TABLE fa(id INT, v INT);
+
+statement ok
+CREATE TABLE fb(id INT);
+
+statement ok
+INSERT INTO fa VALUES (1, 10);
+
+statement ok
+INSERT INTO fb VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW fq AS SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'fq';
+----
+6
+
+query I
+SELECT count(*) FROM fq;
+----
+0
+
+# The join count goes from 1 to 2: the row must appear.
+statement ok
+INSERT INTO fa VALUES (1, 20);
+
+statement ok
+PRAGMA refresh('fq');
+
+query I
+SELECT * FROM fq;
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT * FROM fq EXCEPT ALL SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1) EXCEPT ALL SELECT * FROM fq);
+----
+0
+
+# Batched conflicting changes on both sides: the count rises, falls below the filter and rises again.
+statement ok
+INSERT INTO fb VALUES (1), (2);
+
+statement ok
+INSERT INTO fa VALUES (2, 30), (2, 40);
+
+statement ok
+UPDATE fa SET id = 2 WHERE v = 10;
+
+statement ok
+DELETE FROM fb WHERE id = 1;
+
+statement ok
+UPDATE fa SET v = v + 1 WHERE id = 2;
+
+statement ok
+DELETE FROM fa WHERE v = 41;
+
+statement ok
+PRAGMA refresh('fq');
+
+query I
+SELECT count(*) FROM (SELECT * FROM fq EXCEPT ALL SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1) EXCEPT ALL SELECT * FROM fq);
+----
+0
+
+# Every joined row goes away: the row must disappear again.
+statement ok
+DELETE FROM fb;
+
+statement ok
+INSERT INTO fb VALUES (3);
+
+statement ok
+PRAGMA refresh('fq');
+
+query I
+SELECT count(*) FROM fq;
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM fq EXCEPT ALL SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT n FROM (SELECT COUNT(*) AS n FROM fa JOIN fb USING (id)) q WHERE n > 1) EXCEPT ALL SELECT * FROM fq);
+----
+0
+

@@ -264,12 +264,14 @@ static bool IsUngroupedAggregateOverInnerJoins(const CreateMVPlanFacts &facts) {
 	    analysis.found_window || analysis.found_distinct || analysis.found_grouping_sets) {
 		return false;
 	}
-	// The aggregate must sit above every join: only single-input operators lead to it from the root.
+	// The aggregate must sit above every join: only single-input operators lead to it from the root. A filter on
+	// that path filters the aggregate's result, which can drop the scalar row, and the scalar UPDATE path never
+	// inserts a missing row.
 	for (auto *op = facts.root; op;) {
 		if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 			return op == facts.aggregates[0];
 		}
-		if (op->children.size() != 1) {
+		if (op->type == LogicalOperatorType::LOGICAL_FILTER || op->children.size() != 1) {
 			return false;
 		}
 		op = op->children[0].get();
