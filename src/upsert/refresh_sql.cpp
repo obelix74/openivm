@@ -1577,6 +1577,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.dialect = target_dialect;
 		options.nonfinite_repair_guard = repair_guard;
 		options.render_repair_query = render_repair_query;
+		if (target_dialect == SqlDialect::SPARK) {
+			options.render_cascade_query = render_spark_group_query;
+		}
 		return options;
 	};
 	// Plan ComputeDelta(<view>[, mode]); the rewrite rule compiles the delta plan while it is optimized.

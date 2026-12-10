@@ -35,6 +35,8 @@ struct GroupRecomputeDeltaSpec {
 	string source_key;
 };
 
+using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;
+
 struct GroupRecomputeOutputOptions {
 	// Read value-identity types from the existing storage when the data table is created in this refresh.
 	string identity_source;
@@ -42,7 +44,7 @@ struct GroupRecomputeOutputOptions {
 	vector<LogicalType> data_column_types;
 	bool indexed = false;
 	RefreshPublicationScope *publication_scope = nullptr;
-	std::function<string(const string &, const vector<string> &)> render_query;
+	GroupRecomputeQueryRenderer render_query;
 };
 
 struct WindowPartitionDeltaSpec {
@@ -75,6 +77,7 @@ struct AggregateGroupsOptions {
 	//! Non-null requests a cascade delta from the group-recompute fallback.
 	const vector<GroupRecomputeDeltaSpec> *cascade_delta_specs = nullptr;
 	ClientContext *cascade_context = nullptr;
+	GroupRecomputeQueryRenderer render_cascade_query;
 	//! Replace the compact inline companion with an exact affected-group multiset.
 	bool inline_cascade_delta = false;
 	unordered_map<string, string> derived_output_expressions;

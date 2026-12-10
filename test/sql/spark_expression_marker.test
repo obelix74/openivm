@@ -205,6 +205,29 @@ WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
 ----
 0
 
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+  AND contains(sql, '`k$id`');
+----
+true
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'openivm_aff.`k$id`')
+  AND contains(sql, 'openivm_target.`k$id`');
+----
+true
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
+----
+0
+
 statement ok
 CREATE MATERIALIZED VIEW spark_window_key AS
 SELECT k AS `k$id`, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
