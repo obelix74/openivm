@@ -5,6 +5,7 @@
 
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
@@ -1472,8 +1473,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	bool has_unstripped_having =
 	    view_query_type == RefreshType::AGGREGATE_HAVING && metadata.GetHavingPredicate(view_name).empty();
-	bool has_argminmax = std::any_of(agg_types.begin(), agg_types.end(),
-	                                 [](const string &t) { return t == "arg_min" || t == "arg_max"; });
+	bool has_argminmax = std::any_of(agg_types.begin(), agg_types.end(), IsRecomputeOnlyAggregate);
 	bool aggregate_insert_only = !has_argminmax && (has_minmax ? insert_only && minmax_incremental : skip_agg_delete);
 
 	// AGGREGATE_GROUP cascade-delta dispatch.
@@ -1619,6 +1619,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.dialect = target_dialect;
 		options.nonfinite_repair_guard = repair_guard;
 		options.render_repair_query = render_repair_query;
+		if (target_dialect == SqlDialect::SPARK) {
+			options.render_recompute_query = render_spark_group_query;
+		}
 		return options;
 	};
 	// Plan ComputeDelta(<view>[, mode]); the rewrite rule compiles the delta plan while it is optimized.
@@ -1677,7 +1680,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		bool having_insert_only = having_merge && aggregate_insert_only;
 		auto options = aggregate_options(!having_merge || has_minmax, having_insert_only);
 		options.use_current_diff_affected_keys = has_unstripped_having;
-		upsert_query = CompileAggregateGroups(view_name, column_names, options);
+		upsert_query = CompileAggregateGroups(view_name, column_names, options, &aggregate_outcome);
 		break;
 	}
 	case RefreshType::AGGREGATE_GROUP: {
@@ -1907,8 +1910,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.group_col.c_str(), aux_meta.sum_col.c_str(), aux_meta.comparison_op.c_str(),
 			                    aux_meta.threshold_sql.c_str());
 		} else {
+			string rendered_recompute;
+			if (has_minmax && target_dialect == SqlDialect::SPARK) {
+				rendered_recompute =
+				    render_spark_group_query(view_query_sql, SqlUtils::WithoutMultiplicity(column_names));
+			}
+			const auto &scalar_query = rendered_recompute.empty() ? view_query_sql : rendered_recompute;
 			upsert_query =
-			    CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
+			    CompileSimpleAggregates(view_name, column_names, scalar_query, has_minmax, delta_ts_filter,
 			                            internal_catalog_prefix, column_types, derived_output_info,
 			                            render_derived_output, target_dialect, repair_guard, render_repair_query);
 		}
@@ -2198,8 +2207,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::GROUP_RECOMPUTE: {
 		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
 		GroupRecomputeOutputOptions output;
-		if (target_dialect == SqlDialect::SPARK && !emit_cascade_delta_for_recompute &&
-		    affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER) {
+		if (target_dialect == SqlDialect::SPARK &&
+		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
+		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}
@@ -2260,23 +2270,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string post_companion;
 	string compact_delta_view_query;
 	string delete_from_view_query;
-	// force_view_delta_cascade biases has_downstream=true for recompute paths
-	// that can emit their own view-delta rows even when no downstream MV is
-	// currently registered in openivm_delta_tables.
-	//
-	// Scope: AGGREGATE_GROUP, AGGREGATE_HAVING, and FULL_REFRESH. The SIMPLE_AGGREGATE
-	// snapshot companion relies on CREATE TEMP TABLE / DROP TABLE pre/post
-	// pairs that not all dialects can carry across statement boundaries.
-	// Spark FULL_REFRESH uses a split-safe signed old/new companion below.
-	// WINDOW_PARTITION and GROUP_RECOMPUTE go through the
-	// emit_cascade_delta_for_recompute path below.
-	//
-	// emit_cascade_delta_for_recompute: WINDOW_PARTITION / GROUP_RECOMPUTE
-	// compile their own signed-multiset view-delta into openivm_delta_<view>.
-	// Treat the MV as cascade-capable so cleanup retains the emitted rows even
-	// in compile-for-cascade sessions with no registered downstream metadata.
+	// Forced cascade compilation supplies signed rows even when downstream views
+	// are not registered locally. Window and group recompute supply their own rows.
 	if ((active_facts.force_view_delta_cascade && (dispatch_refresh_type == RefreshType::AGGREGATE_GROUP ||
 	                                               dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
+	                                               dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE ||
 	                                               dispatch_refresh_type == RefreshType::FULL_REFRESH)) ||
 	    emit_cascade_delta_for_recompute) {
 		has_downstream = true;
@@ -2368,10 +2366,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		OPENIVM_DEBUG_PRINT("[UPSERT] Split-safe full-refresh post-companion: %s\n", post_companion.c_str());
 	};
 	auto build_affected_snapshot_companion = [&](const vector<string> &keys) {
-		auto signed_delta = BuildAffectedGroupSignedDelta(
-		    data_table, delta_view_name, keys, column_names, delta_ts_filter, view_name,
-		    active_facts.force_view_delta_cascade && !derived_output_expressions.empty() &&
-		        target_dialect == SqlDialect::SPARK);
+		const bool persistent_scratch = target_dialect == SqlDialect::SPARK && active_facts.force_view_delta_cascade;
+		auto signed_delta = BuildAffectedGroupSignedDelta(data_table, delta_view_name, keys, column_names,
+		                                                  delta_ts_filter, view_name, persistent_scratch);
 		companion_query = std::move(signed_delta.snapshot);
 		post_companion = std::move(signed_delta.publish);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Affected companion query:\n%s\n", companion_query.c_str());
@@ -2463,7 +2460,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			//     table fresh per refresh, so the TEMP TABLE scratch does
 			//     not survive across the split. NULLs in non-key columns
 			//     rely on SUM(NULL)=NULL preservation downstream.
-			if (!active_facts.force_view_delta_cascade || !derived_output_expressions.empty()) {
+			const bool spark_group_recompute =
+			    target_dialect == SqlDialect::SPARK && aggregate_outcome.used_group_recompute;
+			if (spark_group_recompute && has_unstripped_having) {
+				build_snapshot_companion();
+			} else if (spark_group_recompute || !active_facts.force_view_delta_cascade ||
+			           !derived_output_expressions.empty()) {
 				build_affected_snapshot_companion(group_cols);
 			} else {
 				unordered_set<string> keys_set(group_cols.begin(), group_cols.end());
@@ -2535,9 +2537,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 	if (has_downstream) {
-		// The snapshot difference already nets rows by their value identity.
-		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade &&
-		    !snapshot_cascade_is_netted) {
+		// The snapshot difference already nets rows by value identity. Spark grouping can
+		// normalize signed zeros, so preserve the unnetted row images there.
+		if (skip_empty_enabled && target_dialect != SqlDialect::SPARK && !recompute_handles_own_cascade_delta &&
+		    !split_safe_full_refresh_cascade && !snapshot_cascade_is_netted) {
 			compact_delta_view_query =
 			    BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names, delta_ts_filter, row_identity);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compact delta-view query:\n%s\n", compact_delta_view_query.c_str());

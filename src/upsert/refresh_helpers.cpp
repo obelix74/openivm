@@ -441,7 +441,7 @@ AffectedGroupSignedDelta BuildAffectedGroupSignedDelta(const string &data_table,
 // and deletion target. Use one alias so callers cannot accidentally scope them differently.
 string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &query, const string &delta_table,
                                     const string &old_table, const string &new_table, const string &filter,
-                                    bool use_data_modifying_ctes) {
+                                    bool use_data_modifying_ctes, SqlDialect dialect) {
 	string predicate = " openivm_target\nWHERE " + filter;
 	if (use_data_modifying_ctes) {
 		auto deleted = SqlUtils::QuoteIdentifier("openivm_deleted_" + SqlUtils::LastIdentifierPart(old_table));
@@ -461,11 +461,12 @@ string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &quer
 		OPENIVM_DEBUG_PRINT("[SNAPSHOT REFRESH] Using data-modifying CTEs for %s\n", data_table.c_str());
 		return BuildSignedMultisetDeltaInsertSQL(delta_table, after_insert(old_table), after_insert(new_table), prefix);
 	}
-	return "CREATE OR REPLACE TEMP TABLE " + old_table + " AS\nSELECT * FROM " + data_table + predicate + ";\n" +
-	       "CREATE OR REPLACE TEMP TABLE " + new_table + " AS\nSELECT * FROM (" + query + ")" + predicate + ";\n" +
-	       "DELETE FROM " + data_table + " AS" + predicate + ";\n" + "INSERT INTO " + data_table + "\nSELECT * FROM " +
-	       new_table + ";\n" + BuildSignedMultisetDeltaInsertSQL(delta_table, old_table, new_table) +
-	       "DROP TABLE IF EXISTS " + old_table + ";\nDROP TABLE IF EXISTS " + new_table + ";\n";
+	const string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE OR REPLACE TEMP TABLE ";
+	return create + old_table + " AS\nSELECT * FROM " + data_table + predicate + ";\n" + create + new_table +
+	       " AS\nSELECT * FROM (" + query + ")" + predicate + ";\n" + "DELETE FROM " + data_table + " AS" + predicate +
+	       ";\n" + "INSERT INTO " + data_table + "\nSELECT * FROM " + new_table + ";\n" +
+	       BuildSignedMultisetDeltaInsertSQL(delta_table, old_table, new_table) + "DROP TABLE IF EXISTS " + old_table +
+	       ";\nDROP TABLE IF EXISTS " + new_table + ";\n";
 }
 
 string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect) {

@@ -360,13 +360,13 @@ INSERT INTO shared_full_src VALUES (1, 0, 'alpha', '-0.0'::DOUBLE), (NULL, 0, NU
 statement ok
 CREATE VIEW shared_full_ref AS
 SELECT any_value(label ORDER BY seq) AS label, any_value(v ORDER BY seq) AS val,
-       len(array_agg(seq)) AS n, count(*) AS n
+       median(seq)::BIGINT AS n, count(*) AS n
 FROM shared_full_src GROUP BY g;
 
 statement ok
 CREATE MATERIALIZED VIEW shared_full_parent AS
 SELECT any_value(label ORDER BY seq) AS label, any_value(v ORDER BY seq) AS val,
-       len(array_agg(seq)) AS n, count(*) AS n
+       median(seq)::BIGINT AS n, count(*) AS n
 FROM shared_full_src GROUP BY g;
 
 statement ok

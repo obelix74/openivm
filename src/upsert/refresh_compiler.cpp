@@ -1,6 +1,7 @@
 #include "upsert/refresh_compiler.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
@@ -1325,13 +1326,15 @@ static string AffectedGroupFilter(const string &affected_temp, const vector<stri
 static string BuildAffectedGroupCascadeSQL(const string &view_name, const string &data_table,
                                            const string &recompute_query, const string &affected_temp,
                                            const string &affected_subquery, const vector<string> &group_columns,
-                                           const string &catalog_prefix) {
+                                           const string &catalog_prefix, SqlDialect dialect = SqlDialect::DUCKDB) {
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp = SqlUtils::QuoteIdentifier("openivm_new_" + view_name);
-	return "CREATE OR REPLACE TEMP TABLE " + affected_temp + " AS\n" + affected_subquery + ";\n\n" +
+	old_temp = QualifySparkRefreshStage(old_temp, data_table, dialect);
+	new_temp = QualifySparkRefreshStage(new_temp, data_table, dialect);
+	return BuildRefreshStageSQL(affected_temp, affected_subquery, dialect) +
 	       BuildSnapshotDeltaRefreshSQL(data_table, recompute_query, delta_table, old_temp, new_temp,
-	                                    AffectedGroupFilter(affected_temp, group_columns)) +
+	                                    AffectedGroupFilter(affected_temp, group_columns), false, dialect) +
 	       "DROP TABLE IF EXISTS " + affected_temp + ";\n";
 }
 
@@ -1399,6 +1402,7 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
 	current_temp = QualifySparkRefreshStage(current_temp, data_table, dialect);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
+	affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 	// A group whose stored row differs only by case under the view's collation has still changed.
 	string rows = identity.DiffSelect(group_columns) + witnesses + " FROM ";
 	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + "\nFROM (\n  (" + rows +
@@ -1408,9 +1412,8 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	string sql = BuildRefreshStageSQL(current_temp, view_query_sql, dialect);
 	if (emit_cascade_delta) {
 		sql += BuildAffectedGroupCascadeSQL(view_name, data_table, current_rows, affected_temp, changed_groups,
-		                                    group_columns, catalog_prefix);
+		                                    group_columns, catalog_prefix, dialect);
 	} else {
-		affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 		sql += BuildAffectedGroupRecomputeSQL(view_name, data_table, current_rows, changed_groups, affected_temp,
 		                                      group_columns, output, dialect);
 	}
@@ -1952,7 +1955,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	// has_minmax=true is set by TWO unrelated conditions in the classifier:
 	//   (a) the view has an actual MIN/MAX/ARG_MIN/ARG_MAX aggregate — insert-only can use
 	//       GREATEST/LEAST in MERGE (fast path for MIN/MAX), mixed needs group-recompute.
-	//       For ARG_MIN/ARG_MAX the caller always passes insert_only=false via has_argminmax,
+	//       For ARG_MIN/ARG_MAX/ANY_VALUE the caller always passes insert_only=false via has_argminmax,
 	//       so (has_minmax && !insert_only) below handles group-recompute — this block
 	//       correctly stays quiet (has_real_minmax=true) to avoid double-triggering.
 	//   (b) the view has a LEFT/RIGHT/OUTER JOIN + a "computed" aggregate
@@ -1960,12 +1963,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	//       Larson & Zhou MERGE template — group-recompute is REQUIRED for
 	//       every delta shape, including insert-only. See the classifier
 	//       comment in parser.cpp (`query_1502/1696/1746/1749`).
-	// Distinguish: case (a) has "min"/"max"/"arg_min"/"arg_max" in aggregate_types;
+	// Distinguish: case (a) has "min"/"max" or a recompute-only aggregate in aggregate_types;
 	// case (b) does not. Force group-recompute for (b) since the MERGE path produces
 	// incorrect MV state when a new right-side row converts an existing
 	// NULL-padded LEFT JOIN row into a match.
 	if (has_minmax && std::none_of(aggregate_types.begin(), aggregate_types.end(), [](const string &t) {
-		    return t == "min" || t == "max" || t == "arg_min" || t == "arg_max";
+		    return t == "min" || t == "max" || IsRecomputeOnlyAggregate(t);
 	    })) {
 		needs_group_recompute = true;
 		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] has_minmax=true with no MIN/MAX in agg_types — LEFT JOIN + "
@@ -2065,10 +2068,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				outcome->handled_cascade_delta = true;
 			}
 			D_ASSERT(options.cascade_context);
-			return CompileGroupRecompute(
-			    *options.cascade_context, view_name, options.view_query_sql, options.group_column_names,
-			    *options.cascade_delta_specs, options.catalog_prefix,
-			    /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", true, options.row_identity);
+			GroupRecomputeOutputOptions output;
+			if (options.render_recompute_query) {
+				output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
+				output.render_query = options.render_recompute_query;
+			}
+			return CompileGroupRecompute(*options.cascade_context, view_name, options.view_query_sql,
+			                             options.group_column_names, *options.cascade_delta_specs,
+			                             options.catalog_prefix,
+			                             /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "",
+			                             true, options.row_identity, output);
 		}
 		// Group-recompute strategy: delete affected groups, re-insert from original query.
 		// Always triggered by non-summable columns (LIST aggregates, VARCHAR literals,
@@ -2077,10 +2086,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// for VARCHAR etc. regardless of whether the negative branch is reached.
 		// For MIN/MAX without non-summable cols, insert_only uses GREATEST/LEAST in
 		// the MERGE path below.
+		string rendered_recompute;
+		if (options.render_recompute_query) {
+			rendered_recompute =
+			    options.render_recompute_query(options.view_query_sql, SqlUtils::WithoutMultiplicity(column_names));
+		}
+		const auto &recompute_query = rendered_recompute.empty() ? options.view_query_sql : rendered_recompute;
 		if (options.use_current_diff_affected_keys && !options.view_query_sql.empty()) {
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] using current-diff affected keys for '%s'\n",
 			                    view_name.c_str());
-			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys,
+			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, recompute_query, keys,
 			                                         options.row_identity) +
 			       sign_fixup;
 		}
@@ -2111,7 +2126,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// The keyed upsert never rewrites a matched key, so it adopts the recomputed key sign; the
 		// delta-driven sign fix-up would keep the stored sign while the derived outputs change. Other
 		// dialects keep the delta-driven fix-up.
-		return BuildAffectedKeyRefreshSQL(data_table, options.view_query_sql, "  " + affected, "openivm_tgt",
+		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
 		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
@@ -2899,8 +2914,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const GroupRecomputeOutputOptions &output) {
 	auto dialect = identity.dialect;
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
-	D_ASSERT(!output.render_query ||
-	         (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS && !emit_cascade_delta));
+	D_ASSERT(!output.render_query || (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
+	                                  (!emit_cascade_delta || dialect == SqlDialect::SPARK)));
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than
@@ -2929,8 +2944,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			auto affected_keys = BuildUnionDeltaAffectedKeys(view_query_sql, group_csv, delta_table_specs);
 			if (!affected_keys.empty()) {
 				if (emit_cascade_delta) {
-					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table,
-					                                    affected_keys, group_columns, catalog_prefix);
+					auto affected = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
+					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected, affected_keys,
+					                                    group_columns, catalog_prefix, dialect);
 				}
 				// Spark lowers the UNION affected-key table to a session-local view.
 				auto match = SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_tgt");
@@ -2941,9 +2957,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
 	}
 	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
-	if (!emit_cascade_delta) {
-		affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
-	}
+	affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys for large affected query\n");
@@ -3146,17 +3160,17 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// scoped view query twice.
 	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source deltas, cascade delta: %s\n",
 	                    group_columns.size(), delta_table_specs.size(), emit_cascade_delta ? "enabled" : "disabled");
+	if (output.render_query) {
+		recompute_query = output.render_query(recompute_query, output.data_columns);
+		affected_subquery = output.render_query(affected_subquery, group_columns);
+	}
 	if (!emit_cascade_delta) {
-		if (output.render_query) {
-			recompute_query = output.render_query(recompute_query, output.data_columns);
-			affected_subquery = output.render_query(affected_subquery, group_columns);
-		}
 		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
 		                                      affected_temp_table, group_columns, output, dialect);
 	}
 
 	return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table, affected_subquery,
-	                                    group_columns, catalog_prefix);
+	                                    group_columns, catalog_prefix, dialect);
 }
 
 } // namespace duckdb

@@ -22,6 +22,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/function_entry.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -1132,8 +1133,47 @@ static bool NormalizeCorrelatedTableFunctionCTE(unique_ptr<LogicalOperator> &can
 	return true;
 }
 
+// DuckDB binds an alias (array_agg, mean, min_by, ...) as a copy of its target function carrying the
+// alias name. Rename bound aggregates to the catalog's alias_of target so name-based classification,
+// rewrites and compiled SQL treat an alias exactly like the function it names.
+static void CanonicalizeAggregateAliases(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CanonicalizeAggregateAliases(context, *child);
+	}
+	// Subqueries not yet planned into joins keep their plans inside expressions.
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		ExpressionIterator::VisitExpression<BoundSubqueryExpression>(**root, [&](const BoundSubqueryExpression &sub) {
+			if (sub.Subquery().plan) {
+				CanonicalizeAggregateAliases(context, *sub.Subquery().plan);
+			}
+		});
+	});
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	for (auto &expression : op.expressions) {
+		if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &function = expression->Cast<BoundAggregateExpression>().FunctionMutable();
+		auto entry = SqlUtils::TryGetEntry(
+		    context, CatalogType::AGGREGATE_FUNCTION_ENTRY, function.GetCatalogName().GetIdentifierName(),
+		    function.GetSchemaName().GetIdentifierName(), function.GetName().GetIdentifierName());
+		if (!entry) {
+			continue;
+		}
+		auto &alias_of = entry->Cast<FunctionEntry>().alias_of;
+		if (!alias_of.empty() && alias_of != function.GetName()) {
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Canonicalized aggregate alias %s -> %s\n",
+			                    function.GetName().GetIdentifierName().c_str(), alias_of.GetIdentifierName().c_str());
+			function.SetName(alias_of);
+		}
+	}
+}
+
 PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
 	PlanRewriteNeeds needs;
+	CanonicalizeAggregateAliases(context, *plan);
 	if (PrepareCtesForInlining(plan.get(), needs)) {
 		PackUnnestCorrelationKeys(context, *plan);
 		NormalizeComputedUnnestGet(context, *plan, plan);
