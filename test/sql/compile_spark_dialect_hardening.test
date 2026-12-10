@@ -1057,11 +1057,13 @@ true
 
 # Issue #317: nested group keys holding floating zeros count their -0.0 and +0.0 rows. Spark programs, including the
 # aux-state DISTINCT path, render those counts with Spark functions, and the DuckDB-only sign fix-up is not emitted.
+# Struct fields inside the counts render as Spark field access, for every nesting of LISTs, ARRAYs and STRUCTs.
 statement ok
-CREATE TABLE sph_nested_zero(g DOUBLE, v INT);
+CREATE TABLE sph_nested_zero(g DOUBLE, v INT, a STRUCT(x DOUBLE, "y z" DOUBLE[])[2]);
 
 statement ok
-INSERT INTO sph_nested_zero VALUES ('-0.0', 1), (1.0, 2);
+INSERT INTO sph_nested_zero VALUES ('-0.0', 1, [{'x': '-0.0'::DOUBLE, 'y z': ['-0.0'::DOUBLE]}, {'x': 1, 'y z': []}]),
+    (1.0, 2, [{'x': 1, 'y z': [1]}, {'x': 2, 'y z': NULL}]);
 
 statement ok
 CREATE MATERIALIZED VIEW sph_nested_zero_list AS SELECT [g] AS k, COUNT(*) c FROM sph_nested_zero GROUP BY k;
@@ -1077,17 +1079,40 @@ CREATE MATERIALIZED VIEW sph_nested_zero_aux AS
     SELECT [g] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
 
 statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_auxls AS
+    SELECT [{'x': g}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_auxsl AS
+    SELECT {'x': [g]} AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_auxdeep AS
+    SELECT [{'x': [{'y': g}]}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
 SET openivm_distinct_aux_state=false;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_deep AS SELECT DISTINCT {'x': [{'y': [g]}]} AS k FROM sph_nested_zero;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_nested_zero_arr AS SELECT DISTINCT a FROM sph_nested_zero;
 
 query II
 SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph_nested_zero_%' ORDER BY view_sql_name;
 ----
+sph_nested_zero_arr	0
 sph_nested_zero_aux	8
+sph_nested_zero_auxdeep	8
+sph_nested_zero_auxls	8
+sph_nested_zero_auxsl	8
+sph_nested_zero_deep	0
 sph_nested_zero_list	0
 sph_nested_zero_struct	0
 
 statement ok
-INSERT INTO sph_nested_zero VALUES (0.0, 3);
+INSERT INTO sph_nested_zero VALUES (0.0, 3, [{'x': 0.0, 'y z': [0.0]}, {'x': 1, 'y z': []}]);
 
 statement ok
 DELETE FROM sph_nested_zero WHERE v = 1;
@@ -1095,7 +1120,7 @@ DELETE FROM sph_nested_zero WHERE v = 1;
 statement ok
 UPDATE sph_nested_zero SET v = v + 10 WHERE g = 1.0 OR v = 3;
 
-foreach view list struct aux
+foreach view list struct aux auxls auxsl auxdeep deep arr
 
 query I
 SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
@@ -1120,13 +1145,37 @@ statement ok
 CREATE VIEW sph_nested_zero_aux_expected AS
     SELECT [g] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
 
-foreach view list struct aux
+statement ok
+CREATE VIEW sph_nested_zero_auxls_expected AS
+    SELECT [{'x': g}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_auxsl_expected AS
+    SELECT {'x': [g]} AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_auxdeep_expected AS
+    SELECT [{'x': [{'y': g}]}] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_nested_zero) d GROUP BY k;
+
+statement ok
+CREATE VIEW sph_nested_zero_deep_expected AS SELECT DISTINCT {'x': [{'y': [g]}]} AS k FROM sph_nested_zero;
+
+statement ok
+CREATE VIEW sph_nested_zero_arr_expected AS SELECT DISTINCT a FROM sph_nested_zero;
+
+foreach view list struct aux auxls auxsl auxdeep deep arr
 
 statement ok
 PRAGMA refresh('sph_nested_zero_{view}');
 
 query I
 SELECT count(*) FROM ((SELECT * FROM sph_nested_zero_{view} EXCEPT ALL SELECT * FROM sph_nested_zero_{view}_expected) UNION ALL (SELECT * FROM sph_nested_zero_{view}_expected EXCEPT ALL SELECT * FROM sph_nested_zero_{view}));
+----
+0
+
+# Every row of a key agrees on its zero signs here, so the stored keys match the defining query's text exactly.
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_nested_zero_{view}));
 ----
 0
 
