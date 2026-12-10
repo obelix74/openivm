@@ -754,3 +754,59 @@ full
 
 statement ok
 SET openivm_adaptive_refresh = false;
+
+# ============================================================
+# Macros and views can be redefined without a source delta: these stay FULL_REFRESH
+# ============================================================
+
+statement ok
+CREATE TABLE ms (n INT);
+
+statement ok
+INSERT INTO ms VALUES (1);
+
+statement ok
+CREATE MACRO shift(x) AS x;
+
+statement ok
+CREATE MATERIALIZED VIEW shifted AS
+WITH RECURSIVE c(n) AS (
+    SELECT shift(n) FROM ms
+    UNION
+    SELECT n + 1 FROM c WHERE n < 3
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'shifted';
+----
+3
+
+# Redefining the macro changes the closure on the next refresh, with no source delta.
+statement ok
+CREATE OR REPLACE MACRO shift(x) AS x + 10;
+
+statement ok
+PRAGMA refresh('shifted');
+
+query I
+SELECT n FROM shifted ORDER BY n;
+----
+11
+
+statement ok
+CREATE VIEW ms_view AS SELECT n FROM ms;
+
+statement ok
+CREATE MATERIALIZED VIEW through_view AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM ms_view
+    UNION
+    SELECT n + 1 FROM c WHERE n < 3
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'through_view';
+----
+3

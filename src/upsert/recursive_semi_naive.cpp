@@ -5,6 +5,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
 #include "upsert/refresh_internal.hpp"
+#include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -238,7 +239,32 @@ bool IsSemiNaiveRecursiveView(ClientContext &context, const string &sql) {
 	}
 	try {
 		Planner planner(context);
+		// The stored closure is reused across refreshes, so its binding must not change without a source delta.
+		// Macros, views and functions outside the built-in catalog can be redefined in place, so a query that
+		// binds one stays on full refresh, which rebinds and keeps a binding proof.
+		bool replaceable_binding = false;
+		planner.binder->SetCatalogLookupCallback([&](CatalogEntry &entry) {
+			switch (entry.type) {
+			case CatalogType::VIEW_ENTRY:
+			case CatalogType::MACRO_ENTRY:
+			case CatalogType::TABLE_MACRO_ENTRY:
+				replaceable_binding = true;
+				break;
+			case CatalogType::SCALAR_FUNCTION_ENTRY:
+			case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+			case CatalogType::TABLE_FUNCTION_ENTRY:
+				replaceable_binding = replaceable_binding || !entry.internal;
+				break;
+			default:
+				break;
+			}
+		});
 		planner.CreatePlan(statement->Copy());
+		if (replaceable_binding || planner.properties.always_require_rebind) {
+			OPENIVM_DEBUG_PRINT(
+			    "[RECURSIVE] Recursive CTE binds a macro, view or user function; keeping FULL_REFRESH\n");
+			return false;
+		}
 		if (!planner.plan || !PlanIsMonotone(*planner.plan)) {
 			OPENIVM_DEBUG_PRINT(
 			    "[RECURSIVE] Recursive CTE has a non-monotone operator or a volatile function; keeping FULL_REFRESH\n");

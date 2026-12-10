@@ -1279,8 +1279,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                 "recursive_semi_naive=true; sql_bytes=" + to_string(query.size()));
 			return finalize_refresh_sql(split_storage_sql + query);
 		}
-	} else if (recursive_semi_naive) {
+	}
+	if (recursive_semi_naive) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Recursive view '%s' falls back to full refresh\n", view_name.c_str());
+		// Whatever kept the semi-naive path from running (deletes, a cascade consumer, a cross-system target or
+		// a source without a delta table), this refresh recomputes, so its history is recorded as full.
+		if (out_adaptive_estimate && out_adaptive_estimate->strategy_label == "recursive_semi_naive") {
+			out_adaptive_estimate->strategy_label = "full";
+		}
 	}
 
 	if (use_full_recompute && !full_recompute_needs_cascade_delta) {
