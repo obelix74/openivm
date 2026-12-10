@@ -148,6 +148,13 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
+	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
+	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {
+		Settings::Set<MaxExpressionDepthSetting>(to, SetScope::SESSION, Value::UBIGINT(depth));
+	}
+}
+
 void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
 	auto &db_config = DBConfig::GetConfig(to);
 	ExtensionOption option;
@@ -849,6 +856,12 @@ TableCatalogEntry &SqlUtils::GetTable(ClientContext &context, const string &cata
                                       const string &name) {
 	return Catalog::GetEntry<TableCatalogEntry>(
 	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)));
+}
+
+ParserOptions SqlUtils::BuiltinParserOptions(ClientContext &context) {
+	auto options = ParserOptions::Builtin();
+	options.max_expression_depth = Settings::Get<MaxExpressionDepthSetting>(context);
+	return options;
 }
 
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {

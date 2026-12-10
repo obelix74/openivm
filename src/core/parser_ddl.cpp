@@ -1197,7 +1197,7 @@ public:
 				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_create");
 			}
 			ScopedDefaultCollation program_collation(client, creation_collation);
-			ParserOptions options = ParserOptions::Builtin();
+			ParserOptions options = SqlUtils::BuiltinParserOptions(client);
 			options.extensions = nullptr;
 			Parser parser(options);
 			parser.ParseQuery(program);

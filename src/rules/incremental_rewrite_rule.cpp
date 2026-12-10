@@ -55,7 +55,7 @@ static void AddInsertNode(ClientContext &context, Binder &binder, unique_ptr<Log
 // When the source bag cannot recover the old selection, use the actual previous result.
 static unique_ptr<LogicalOperator> DiffStoredResult(ClientContext &context, Binder &binder, const string &query,
                                                     const string &data_table) {
-	auto parser = Parser::GetBuiltinParser();
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery("SELECT *, 1::INTEGER FROM (" + SqlUtils::StripTrailingSemicolon(query) +
 	                  ") openivm_topk_current UNION ALL SELECT *, -1::INTEGER FROM " + data_table);
 	openivm::TimeTravelPins::Peel(context, *parser.statements[0]);
@@ -110,7 +110,7 @@ unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientC
 		throw Exception(ExceptionType::CATALOG, missing_error);
 	}
 	OPENIVM_DEBUG_PRINT("[IVM] View: %s, Query: %s\n", view.c_str(), view_query.c_str());
-	auto parser = Parser::GetBuiltinParser();
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery(view_query);
 	if (parser.statements.empty()) {
 		throw Exception(ExceptionType::PARSER, "IVM: empty view definition for '" + view + "'");

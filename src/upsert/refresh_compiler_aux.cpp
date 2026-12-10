@@ -1334,7 +1334,7 @@ RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, c
 		if (columns.empty()) {
 			select = "*";
 		}
-		auto parser = Parser::GetBuiltinParser();
+		Parser parser(SqlUtils::BuiltinParserOptions(context));
 		parser.ParseQuery("SELECT " + select + " FROM " + relation + " " + alias);
 		Planner planner(context);
 		planner.CreatePlan(std::move(parser.statements[0]));

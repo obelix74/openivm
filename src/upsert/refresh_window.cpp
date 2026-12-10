@@ -724,7 +724,7 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 	ReboundWindowPartition rebound;
 	try {
 		con.context->RunFunctionInTransaction([&] {
-			auto parser = Parser::GetBuiltinParser();
+			Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
 			parser.ParseQuery(view_query_sql);
 			if (parser.statements.size() != 1) {
 				OPENIVM_DEBUG_PRINT("[UPSERT] Legacy window query is not one statement; using the result diff\n");
