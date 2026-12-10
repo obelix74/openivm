@@ -877,3 +877,314 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# Star-expanding entries (several stars, * EXCLUDE/REPLACE, qualified t.*, COLUMNS(...)) are bound for their
+# exact outputs, so provenance stays positional next to them, including in UNION BY NAME branches.
+statement ok
+CREATE TABLE on_star(id INT, k INT, v INT);
+
+statement ok
+INSERT INTO on_star VALUES (1, 1, 1), (2, 1, 2), (3, 2, 5), (4, NULL, 7);
+
+statement ok
+CREATE TABLE on_star_dim(dk INT, w INT);
+
+statement ok
+INSERT INTO on_star_dim VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_stars AS SELECT *, SUM(v) OVER () AS "sum(v)", * FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_stars AS SELECT *, SUM(v) OVER () AS "sum(v)", * FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_starsagg AS SELECT k, SUM(v), SUM(v) AS "sum(v)", COLUMNS(* EXCLUDE (id, v)) FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_star_pv_starsagg AS SELECT k, SUM(v) AS sum_v, SUM(v) AS "sum(v)", COLUMNS(* EXCLUDE (id, v)) FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_twostars AS SELECT * EXCLUDE (v), SUM(v), * REPLACE (v + 1 AS v), SUM(v) AS "sum(v)" FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_star_pv_twostars AS SELECT * EXCLUDE (v), SUM(v) AS sum_v, * REPLACE (v + 1 AS v), SUM(v) AS "sum(v)" FROM on_star GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_qualified AS SELECT s.*, d.*, s.v + d.w, s.v + d.w AS "(s.v + d.w)" FROM on_star s JOIN on_star_dim d ON s.k = d.dk;
+
+statement ok
+CREATE VIEW on_star_pv_qualified AS SELECT s.*, d.*, s.v + d.w AS s_v_d_w, s.v + d.w AS "(s.v + d.w)" FROM on_star s JOIN on_star_dim d ON s.k = d.dk;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_columnsexpr AS SELECT id, COLUMNS('^[kv]$') + 1, id + 1, id + 1 AS "(id + 1)" FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_columnsexpr AS SELECT id, COLUMNS('^[kv]$') + 1, id + 1 AS id_1, id + 1 AS "(id + 1)" FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar AS SELECT *, v + 1 AS "(v + 1)" FROM on_star UNION ALL BY NAME SELECT v + 1, k, id, v FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar AS SELECT *, v + 1 AS "(v + 1)" FROM on_star UNION ALL BY NAME SELECT v + 1, k, id, v FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar2 AS SELECT * FROM on_star UNION ALL BY NAME SELECT v + 1, k, id, v FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar2 AS SELECT * FROM on_star UNION ALL BY NAME SELECT v + 1 AS v_1, k, id, v FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar3 AS SELECT * EXCLUDE (k), k + 1 FROM on_star UNION ALL BY NAME SELECT *, k + 1 AS "(k + 1)" FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar3 AS SELECT * EXCLUDE (k), k + 1 FROM on_star UNION ALL BY NAME SELECT *, k + 1 AS "(k + 1)" FROM on_star;
+
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamestar4 AS SELECT * EXCLUDE (k), k + 1 FROM on_star UNION ALL BY NAME SELECT * REPLACE (v * 2 AS v), k + 1 FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamestar4 AS SELECT * EXCLUDE (k), k + 1 AS k_1 FROM on_star UNION ALL BY NAME SELECT * REPLACE (v * 2 AS v), k + 1 AS k_1 FROM on_star;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_star_mv_%' ORDER BY view_sql_name;
+----
+on_star_mv_bynamestar	2
+on_star_mv_bynamestar2	2
+on_star_mv_bynamestar3	2
+on_star_mv_bynamestar4	2
+on_star_mv_columnsexpr	2
+on_star_mv_qualified	2
+on_star_mv_stars	5
+on_star_mv_starsagg	0
+on_star_mv_twostars	0
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_stars';
+----
+id | k | v | sum(v) | id_1 | k_1 | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_starsagg';
+----
+k | sum_v | sum(v) | k_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_twostars';
+----
+id | k | sum_v | id_1 | k_1 | v | sum(v)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_qualified';
+----
+id | k | v | dk | w | s_v_d_w | (s.v + d.w)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_columnsexpr';
+----
+id | k | v | id_1 | (id + 1)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar';
+----
+id | k | v | (v + 1)
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar2';
+----
+id | k | v | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar3';
+----
+id | v | (k + 1) | k
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamestar4';
+----
+id | v | k_1 | k
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_star_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_star_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_star_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_star_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_star VALUES (5, 2, 4), (6, 3, 9), (7, NULL, 1);
+
+statement ok
+UPDATE on_star SET v = v + 10, k = 2 WHERE id IN (1, 6);
+
+statement ok
+UPDATE on_star SET k = NULL WHERE id IN (2, 5);
+
+statement ok
+DELETE FROM on_star WHERE id IN (3, 7);
+
+statement ok
+INSERT INTO on_star VALUES (3, 1, -5);
+
+statement ok
+UPDATE on_star_dim SET w = 11 WHERE dk = 1;
+
+statement ok
+INSERT INTO on_star_dim VALUES (3, 30);
+
+statement ok
+PRAGMA refresh('on_star_mv_stars');
+
+statement ok
+PRAGMA refresh('on_star_mv_starsagg');
+
+statement ok
+PRAGMA refresh('on_star_mv_twostars');
+
+statement ok
+PRAGMA refresh('on_star_mv_qualified');
+
+statement ok
+PRAGMA refresh('on_star_mv_columnsexpr');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar2');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar3');
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamestar4');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_stars EXCEPT ALL SELECT * FROM on_star_pv_stars)
+    UNION ALL
+    (SELECT * FROM on_star_pv_stars EXCEPT ALL SELECT * FROM on_star_mv_stars)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_starsagg EXCEPT ALL SELECT * FROM on_star_pv_starsagg)
+    UNION ALL
+    (SELECT * FROM on_star_pv_starsagg EXCEPT ALL SELECT * FROM on_star_mv_starsagg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_twostars EXCEPT ALL SELECT * FROM on_star_pv_twostars)
+    UNION ALL
+    (SELECT * FROM on_star_pv_twostars EXCEPT ALL SELECT * FROM on_star_mv_twostars)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_qualified EXCEPT ALL SELECT * FROM on_star_pv_qualified)
+    UNION ALL
+    (SELECT * FROM on_star_pv_qualified EXCEPT ALL SELECT * FROM on_star_mv_qualified)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_columnsexpr EXCEPT ALL SELECT * FROM on_star_pv_columnsexpr)
+    UNION ALL
+    (SELECT * FROM on_star_pv_columnsexpr EXCEPT ALL SELECT * FROM on_star_mv_columnsexpr)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar EXCEPT ALL SELECT * FROM on_star_pv_bynamestar)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar EXCEPT ALL SELECT * FROM on_star_mv_bynamestar)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar2 EXCEPT ALL SELECT * FROM on_star_pv_bynamestar2)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar2 EXCEPT ALL SELECT * FROM on_star_mv_bynamestar2)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar3 EXCEPT ALL SELECT * FROM on_star_pv_bynamestar3)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar3 EXCEPT ALL SELECT * FROM on_star_mv_bynamestar3)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamestar4 EXCEPT ALL SELECT * FROM on_star_pv_bynamestar4)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamestar4 EXCEPT ALL SELECT * FROM on_star_mv_bynamestar4)
+);
+----
+0
+
+# UNION BY NAME matches names case-insensitively, so an alias spelled with other case in a starred branch
+# still marks the output as explicit.
+statement ok
+CREATE MATERIALIZED VIEW on_star_mv_bynamecase AS SELECT *, v + 1 FROM on_star UNION ALL BY NAME SELECT v + 1 AS "(V + 1)", * FROM on_star;
+
+statement ok
+CREATE VIEW on_star_pv_bynamecase AS SELECT *, v + 1 FROM on_star UNION ALL BY NAME SELECT v + 1 AS "(V + 1)", * FROM on_star;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'on_star_mv_bynamecase';
+----
+2
+
+query I
+SELECT (SELECT list(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamecase')
+    = (SELECT list(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_pv_bynamecase');
+----
+true
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_star_mv_bynamecase';
+----
+id | k | v | (v + 1)
+
+statement ok
+INSERT INTO on_star VALUES (8, 4, 3), (9, 4, 6);
+
+statement ok
+UPDATE on_star SET v = -v WHERE id IN (8, 1);
+
+statement ok
+DELETE FROM on_star WHERE id IN (9, 4);
+
+statement ok
+PRAGMA refresh('on_star_mv_bynamecase');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_star_mv_bynamecase EXCEPT ALL SELECT * FROM on_star_pv_bynamecase)
+    UNION ALL
+    (SELECT * FROM on_star_pv_bynamecase EXCEPT ALL SELECT * FROM on_star_mv_bynamecase)
+);
+----
+0
