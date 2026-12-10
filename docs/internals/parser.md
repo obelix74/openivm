@@ -21,7 +21,13 @@ Output columns without an explicit alias get a stable name derived from DuckDB's
 | `MAX(price)` | `MAX(price) AS max_price` |
 | `AVG(score)` | `AVG(score) AS avg_score` |
 
-Expressions that already have an explicit `AS` alias are left unchanged. Each run of non-alphanumeric characters in the default name becomes one underscore, and a trailing underscore is dropped (e.g., `SUM(a + b)` becomes `sum_a_b`).
+Each run of non-alphanumeric characters in the default name becomes one underscore, and a trailing underscore is dropped (e.g., `SUM(a + b)` becomes `sum_a_b`).
+
+### Internal and public names
+
+The maintenance tables (`openivm_data_<view>` and the delta tables) sanitize every output name this way, including explicit aliases and pass-through source columns, and suffix collisions with `_1`, `_2`, ... (case-insensitively). Refresh SQL references only these internal names.
+
+The user-facing view restores the query's own names with a column alias list (`PreparePublicOutputNames`): an explicit alias or a pass-through column keeps its exact spelling, so `SELECT "a,b", SUM(v) AS "Tot-al"` exposes `a,b` and `Tot-al`, as a plain `CREATE VIEW` would. Only an expression written without an alias keeps the derived name from the table above. Duplicate public names get DuckDB's `_1`, `_2` suffixes. Views stored from the original SQL (LPTS fallback, DuckLake window layouts) already hold DuckDB's own names and need no alias list.
 
 ## DISTINCT rewriting
 

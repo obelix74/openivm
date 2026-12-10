@@ -607,6 +607,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<LogicalType> output_types;
 	vector<string> original_output_names;
 	vector<LogicalType> original_output_types;
+	vector<string> public_output_names; // the user-facing view's names for the visible outputs (#313)
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
 	string group_recompute_affected_query;
@@ -669,6 +670,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		InjectHiddenWindowPartitionKeys(*select_plan);
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
+		public_output_names =
+		    PreparePublicOutputNames(*select_statement.node, select_output_names, output_names, visible_output_count);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
@@ -1449,6 +1452,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
 	const auto &physical_output_types = use_original_output_layout ? original_output_types : output_types;
 	const bool restore_public_window_names = ducklake_backed_window && window_reads_top_k && !lpts_fallback;
+	// The data table stores the sanitized output names; the user-facing view restores the query's own (#313).
+	// Original-SQL layouts already store DuckDB's names, so they need no renaming.
+	const bool restore_public_output_names = !use_original_output_layout && !lpts_fallback;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());
@@ -1641,9 +1647,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			old_public.BindView(context);
 			auto columns = old_public.GetColumnInfo();
 			old_public_names = IdentifiersToStrings(columns->names);
+			// The view's column alias list renames its leading columns (#313).
+			for (idx_t i = 0; i < old_public.aliases.size() && i < old_public_names.size(); i++) {
+				old_public_names[i] = old_public.aliases[i].GetIdentifierName();
+			}
 			old_public_types = columns->types;
 		}
-		const auto &public_names = restore_public_window_names ? original_output_names : new_visible;
+		if (parse_data_ref.reclassify && restore_public_output_names && old_public_names == new_visible) {
+			// Reclassification keeps the names of a view published before #313 with its stored names.
+			public_output_names = old_public_names;
+		}
+		const auto &public_names = restore_public_window_names   ? original_output_names
+		                           : restore_public_output_names ? public_output_names
+		                                                         : new_visible;
 		const auto &public_types = restore_public_window_names ? original_output_types : new_visible_types;
 		if (old_public_names != public_names || old_public_types != public_types) {
 			if (parse_data_ref.reclassify) {
@@ -2305,8 +2321,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// while refresh keeps reading the stored bytes directly.
 		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
 		string public_aliases;
-		const auto &public_names = restore_public_window_names ? original_output_names : replacement_public_names;
-		if (!public_names.empty() &&
+		const auto &public_names = restore_public_window_names         ? original_output_names
+		                           : !replacement_public_names.empty() ? replacement_public_names
+		                           : restore_public_output_names       ? public_output_names
+		                                                               : replacement_public_names;
+		if (!public_names.empty() && public_names.size() + 1 == visible_columns.size() &&
 		    !std::equal(public_names.begin(), public_names.end(), visible_columns.begin(), visible_columns.end() - 1)) {
 			// Publication can retain normalized names when the replacement uses the original ones.
 			public_aliases = " (" + SqlUtils::JoinQuotedColumns(public_names) + ")";

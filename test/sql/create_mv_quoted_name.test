@@ -192,3 +192,427 @@ query I
 SELECT count(*) FROM duckdb_views() WHERE view_name='str_alter_mv';
 ----
 0
+
+# Issue #313: the user-facing view keeps the query's own output names, for explicit aliases and
+# pass-through source columns (including names that sanitize alike, differ only by case, or contain
+# a double quote). The maintenance tables keep their sanitized names. Each MV is paired with a plain
+# view over the same query, which defines the expected names and rows.
+statement ok
+CREATE TABLE on_src(id INTEGER, "a,b" INTEGER, "My Col" INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO on_src VALUES (1, 1, 10, 5), (2, 1, 20, 7), (3, 2, 10, 9), (4, NULL, 30, 11);
+
+statement ok
+CREATE TABLE on_dim("a,b" INTEGER, "Dim Val" VARCHAR);
+
+statement ok
+INSERT INTO on_dim VALUES (1, 'one'), (3, 'three');
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_agg AS SELECT "a,b", "My Col", SUM(v) AS "Tot-al", COUNT(*) AS "n ""q""" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_pv_agg AS SELECT "a,b", "My Col", SUM(v) AS "Tot-al", COUNT(*) AS "n ""q""" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_simple AS SELECT SUM(v) AS "Tot-al", COUNT(*) AS "Row Count" FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_simple AS SELECT SUM(v) AS "Tot-al", COUNT(*) AS "Row Count" FROM on_src;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 0;
+
+statement ok
+CREATE VIEW on_pv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_dist AS SELECT DISTINCT "a,b", "My Col" FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_dist AS SELECT DISTINCT "a,b", "My Col" FROM on_src;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_win AS SELECT id, "a,b", SUM(v) OVER (PARTITION BY "a,b") AS "Run Sum" FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_win AS SELECT id, "a,b", SUM(v) OVER (PARTITION BY "a,b") AS "Run Sum" FROM on_src;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_ljoin AS SELECT s.id, s."a,b", d."Dim Val" FROM on_src s LEFT JOIN on_dim d ON s."a,b" = d."a,b";
+
+statement ok
+CREATE VIEW on_pv_ljoin AS SELECT s.id, s."a,b", d."Dim Val" FROM on_src s LEFT JOIN on_dim d ON s."a,b" = d."a,b";
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_caseq AS SELECT "a,b" AS "Key", "My Col" AS "key", SUM(v) AS "KEY" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_pv_caseq AS SELECT "a,b" AS "Key", "My Col" AS "key", SUM(v) AS "KEY" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_collide AS SELECT "a,b", "My Col" AS a_b, v AS "a b", id FROM on_src;
+
+statement ok
+CREATE VIEW on_pv_collide AS SELECT "a,b", "My Col" AS a_b, v AS "a b", id FROM on_src;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_mv_%' ORDER BY view_sql_name;
+----
+on_mv_agg	0
+on_mv_caseq	0
+on_mv_collide	2
+on_mv_dist	0
+on_mv_ljoin	2
+on_mv_proj	2
+on_mv_simple	1
+on_mv_win	5
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_agg';
+----
+a,b | My Col | Tot-al | n "q"
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_collide';
+----
+a,b | a_b | a b | id
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_caseq';
+----
+Key | key_1 | KEY_2
+
+# Every MV exposes exactly the plain view's column names, in order.
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+# The quoted names bind on the MV.
+query III
+SELECT "a,b", "My Col", "Tot-al" FROM on_mv_agg WHERE "a,b" = 2;
+----
+2	10	9
+
+# A downstream MV reads the upstream MV's public names.
+statement ok
+CREATE MATERIALIZED VIEW on_mv_cascade AS SELECT "a,b", SUM("Tot-al") AS "Grand Total" FROM on_mv_agg GROUP BY "a,b";
+
+statement ok
+CREATE VIEW on_pv_cascade AS SELECT "a,b", SUM("Tot-al") AS "Grand Total" FROM on_pv_agg GROUP BY "a,b";
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_cascade';
+----
+a,b | Grand Total
+
+# Conflicting changes on the same rows, consolidated by one refresh.
+statement ok
+INSERT INTO on_src VALUES (5, 2, 20, 13), (6, 3, 10, 2), (7, NULL, 30, 4);
+
+statement ok
+UPDATE on_src SET v = v + 100, "My Col" = 20 WHERE id IN (1, 5);
+
+statement ok
+UPDATE on_src SET "a,b" = 3 WHERE id IN (2, 7);
+
+statement ok
+DELETE FROM on_src WHERE id IN (3, 6);
+
+statement ok
+INSERT INTO on_src VALUES (3, 2, 10, -9);
+
+statement ok
+UPDATE on_dim SET "Dim Val" = 'uno' WHERE "a,b" = 1;
+
+statement ok
+INSERT INTO on_dim VALUES (2, 'two');
+
+statement ok
+DELETE FROM on_dim WHERE "a,b" = 3;
+
+statement ok
+PRAGMA refresh('on_mv_agg');
+
+statement ok
+PRAGMA refresh('on_mv_simple');
+
+statement ok
+PRAGMA refresh('on_mv_proj');
+
+statement ok
+PRAGMA refresh('on_mv_dist');
+
+statement ok
+PRAGMA refresh('on_mv_win');
+
+statement ok
+PRAGMA refresh('on_mv_ljoin');
+
+statement ok
+PRAGMA refresh('on_mv_caseq');
+
+statement ok
+PRAGMA refresh('on_mv_collide');
+
+statement ok
+PRAGMA refresh('on_mv_cascade');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_agg EXCEPT ALL SELECT * FROM on_pv_agg)
+    UNION ALL
+    (SELECT * FROM on_pv_agg EXCEPT ALL SELECT * FROM on_mv_agg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_simple EXCEPT ALL SELECT * FROM on_pv_simple)
+    UNION ALL
+    (SELECT * FROM on_pv_simple EXCEPT ALL SELECT * FROM on_mv_simple)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_proj EXCEPT ALL SELECT * FROM on_pv_proj)
+    UNION ALL
+    (SELECT * FROM on_pv_proj EXCEPT ALL SELECT * FROM on_mv_proj)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_dist EXCEPT ALL SELECT * FROM on_pv_dist)
+    UNION ALL
+    (SELECT * FROM on_pv_dist EXCEPT ALL SELECT * FROM on_mv_dist)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_win EXCEPT ALL SELECT * FROM on_pv_win)
+    UNION ALL
+    (SELECT * FROM on_pv_win EXCEPT ALL SELECT * FROM on_mv_win)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_ljoin EXCEPT ALL SELECT * FROM on_pv_ljoin)
+    UNION ALL
+    (SELECT * FROM on_pv_ljoin EXCEPT ALL SELECT * FROM on_mv_ljoin)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_caseq EXCEPT ALL SELECT * FROM on_pv_caseq)
+    UNION ALL
+    (SELECT * FROM on_pv_caseq EXCEPT ALL SELECT * FROM on_mv_caseq)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_collide EXCEPT ALL SELECT * FROM on_pv_collide)
+    UNION ALL
+    (SELECT * FROM on_pv_collide EXCEPT ALL SELECT * FROM on_mv_collide)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_cascade EXCEPT ALL SELECT * FROM on_pv_cascade)
+    UNION ALL
+    (SELECT * FROM on_pv_cascade EXCEPT ALL SELECT * FROM on_mv_cascade)
+);
+----
+0
+
+# CREATE OR REPLACE keeps the public names; with a dependent MV the visible schema is unchanged.
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_mv_agg AS SELECT "a,b", "My Col", SUM(v) AS "Tot-al", COUNT(*) AS "n ""q""" FROM on_src GROUP BY ALL HAVING COUNT(*) > 0;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_mv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 1;
+
+statement ok
+CREATE OR REPLACE VIEW on_pv_proj AS SELECT id, "a,b", "My Col" AS "x.y", v AS "q""x" FROM on_src WHERE v > 1;
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_agg';
+----
+a,b | My Col | Tot-al | n "q"
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_proj';
+----
+id | a,b | x.y | q"x
+
+statement ok
+INSERT INTO on_src VALUES (8, 1, 40, 1), (9, 4, 40, 6);
+
+statement ok
+UPDATE on_src SET v = 3 WHERE id IN (8, 2);
+
+statement ok
+DELETE FROM on_src WHERE id IN (9, 4);
+
+statement ok
+PRAGMA refresh('on_mv_agg');
+
+statement ok
+PRAGMA refresh('on_mv_cascade');
+
+statement ok
+PRAGMA refresh('on_mv_proj');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_agg EXCEPT ALL SELECT * FROM on_pv_agg)
+    UNION ALL
+    (SELECT * FROM on_pv_agg EXCEPT ALL SELECT * FROM on_mv_agg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_cascade EXCEPT ALL SELECT * FROM on_pv_cascade)
+    UNION ALL
+    (SELECT * FROM on_pv_cascade EXCEPT ALL SELECT * FROM on_mv_cascade)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_proj EXCEPT ALL SELECT * FROM on_pv_proj)
+    UNION ALL
+    (SELECT * FROM on_pv_proj EXCEPT ALL SELECT * FROM on_mv_proj)
+);
+----
+0
+
+# An expression without an alias keeps its documented derived name (sum_v); explicit aliases next to it,
+# and outputs behind ORDER BY/LIMIT, keep the query's names.
+statement ok
+CREATE MATERIALIZED VIEW on_mv_derived AS SELECT "a,b", SUM(v), SUM(v) AS "S s" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE VIEW on_pv_derived AS SELECT "a,b", SUM(v) AS sum_v, SUM(v) AS "S s" FROM on_src GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW on_mv_topk AS SELECT "a,b" AS "X y", SUM(v) AS "T t" FROM on_src GROUP BY ALL ORDER BY "T t" DESC LIMIT 2;
+
+statement ok
+CREATE VIEW on_pv_topk AS SELECT "a,b" AS "X y", SUM(v) AS "T t" FROM on_src GROUP BY ALL ORDER BY "T t" DESC LIMIT 2;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('on_mv_derived', 'on_mv_topk') ORDER BY view_sql_name;
+----
+on_mv_derived	0
+on_mv_topk	0
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_derived';
+----
+a,b | sum_v | S s
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_mv_topk';
+----
+X y | T t
+
+statement ok
+INSERT INTO on_src VALUES (10, 5, 50, 100), (11, 5, 50, 1);
+
+statement ok
+UPDATE on_src SET v = v * 2, "a,b" = 5 WHERE id IN (10, 1);
+
+statement ok
+DELETE FROM on_src WHERE id IN (11, 8);
+
+statement ok
+PRAGMA refresh('on_mv_derived');
+
+statement ok
+PRAGMA refresh('on_mv_topk');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_derived EXCEPT ALL SELECT * FROM on_pv_derived)
+    UNION ALL
+    (SELECT * FROM on_pv_derived EXCEPT ALL SELECT * FROM on_mv_derived)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_mv_topk EXCEPT ALL SELECT * FROM on_pv_topk)
+    UNION ALL
+    (SELECT * FROM on_pv_topk EXCEPT ALL SELECT * FROM on_mv_topk)
+);
+----
+0
+
+# Reclassifying a full-refresh view with a dependent keeps its quoted public names.
+statement ok
+CREATE TABLE on_rc (id INT, "k,k" INT, v INT);
+INSERT INTO on_rc VALUES (1, 10, 4), (2, 10, NULL), (3, 20, 6);
+CREATE VIEW on_rc_expected AS SELECT "k,k", SUM(v) AS "To tal" FROM on_rc GROUP BY "k,k";
+CREATE MATERIALIZED VIEW on_rc_parent AS SELECT "k,k", SUM(v) AS "To tal" FROM on_rc WHERE random() < 1 GROUP BY "k,k";
+CREATE MATERIALIZED VIEW on_rc_child AS SELECT "k,k", "To tal" FROM on_rc_parent;
+
+statement ok
+UPDATE openivm_views
+SET reclassification_query = 'SELECT "k,k", SUM(v) AS "To tal" FROM ' || current_database() || '.main.on_rc GROUP BY "k,k"',
+    classification_version = 'previous'
+WHERE view_sql_name = 'on_rc_parent';
+
+statement ok
+INSERT INTO on_rc VALUES (7, NULL, 2), (8, 20, 15);
+UPDATE on_rc SET v = 1, "k,k" = 20 WHERE id IN (1, 8);
+DELETE FROM on_rc WHERE id IN (3, 7);
+INSERT INTO on_rc VALUES (3, 30, 5);
+PRAGMA refresh('on_rc_parent');
+PRAGMA refresh('on_rc_child');
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rc_%' ORDER BY view_sql_name;
+----
+on_rc_child	2
+on_rc_parent	0
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rc_parent', 'on_rc_child');
+----
+on_rc_child: k,k | on_rc_child: To tal | on_rc_parent: k,k | on_rc_parent: To tal
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rc_parent EXCEPT ALL FROM on_rc_expected)),
+       (SELECT count(*) FROM (FROM on_rc_expected EXCEPT ALL FROM on_rc_parent)),
+       (SELECT count(*) FROM (FROM on_rc_child EXCEPT ALL FROM on_rc_expected)),
+       (SELECT count(*) FROM (FROM on_rc_expected EXCEPT ALL FROM on_rc_child));
+----
+0	0	0	0

@@ -5634,6 +5634,40 @@ vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<str
 	return output_names;
 }
 
+// DuckDB names a select-list expression written without an alias after its text (`SUM(v)` -> `sum(v)`).
+static void CollectDerivedOutputNames(const QueryNode &node, unordered_set<string> &names) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &children = node.Cast<SetOperationNode>().children;
+		if (!children.empty()) {
+			CollectDerivedOutputNames(*children[0], names);
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	for (auto &expression : node.Cast<SelectNode>().select_list) {
+		auto expression_class = expression->GetExpressionClass();
+		if (!expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF &&
+		    expression_class != ExpressionClass::STAR) {
+			names.insert(expression->GetName().GetIdentifierName());
+		}
+	}
+}
+
+vector<string> PreparePublicOutputNames(const QueryNode &query, const vector<string> &planner_names,
+                                        const vector<string> &output_names, idx_t visible_count) {
+	unordered_set<string> derived;
+	CollectDerivedOutputNames(query, derived);
+	vector<string> names;
+	for (idx_t i = 0; i < visible_count && i < planner_names.size() && i < output_names.size(); i++) {
+		names.push_back(derived.count(planner_names[i]) ? output_names[i] : planner_names[i]);
+	}
+	DeduplicateOutputNames(names);
+	OPENIVM_DEBUG_PRINT("[CREATE MV] Public output names: %s\n", StringUtil::Join(names, ", ").c_str());
+	return names;
+}
+
 static bool IsAggregateFunctionUnsupportedByLpts(const string &fn_name) {
 	return fn_name == "quantile_cont" || fn_name == "quantile_disc" || fn_name == "percentile_cont" ||
 	       fn_name == "percentile_disc" || fn_name == "approx_quantile" || fn_name == "mad" || fn_name == "median" ||
