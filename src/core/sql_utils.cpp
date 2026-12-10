@@ -657,7 +657,14 @@ string SqlUtils::IdentifierEqualsSQL(const string &left, const string &right) {
 		return "translate(" + expression + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 	};
 	// An application collation must not widen physical identifier equality either.
-	return "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	auto exact = "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	// translate() rebuilds its character map for every row, which made each metadata lookup cost
+	// linear time with a large constant in the number of views (#336). Identifiers that are equal
+	// under A-Z folding are also equal under lower(), so a cheap lower() comparison rejects almost
+	// every row first. CASE keeps that order (the optimizer may reorder AND), and its ELSE branch
+	// returns the same false-or-NULL the exact comparison would.
+	auto prefilter = "(lower(" + left + ") COLLATE \"binary\" = lower(" + right + ") COLLATE \"binary\")";
+	return "(CASE WHEN " + prefilter + " THEN " + exact + " ELSE " + prefilter + " END)";
 }
 
 string SqlUtils::BuildCastSpec(const string &target_type, bool try_cast) {
@@ -1223,10 +1230,13 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
                                        const vector<string> &unique_keys, const string &temp_table,
                                        const vector<string> &columns, const vector<LogicalType> &column_types,
-                                       bool insert_by_name) {
+                                       bool use_insert_columns) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + (insert_by_name ? " BY NAME " : " ") +
-		       view_query_sql + ";\n";
+		// Shared publication defaults its ordinal. The explicit target list preserves
+		// the stored column names even when a source rename changes a query alias.
+		auto target_columns = use_insert_columns ? " (" + JoinQuotedColumns(columns) + ")" : "";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + target_columns + " " + view_query_sql +
+		       ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports

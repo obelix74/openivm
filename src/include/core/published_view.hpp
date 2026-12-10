@@ -24,7 +24,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &timestamp_sql = "", SqlDialect dialect = SqlDialect::DUCKDB,
                            const string &appended_rows = "", const string &scope_rows = "",
                            const vector<string> &delta_metadata_tables = {}, bool consumers_absent = false,
-                           bool private_connection = false, const RowIdentity &identity = {},
+                           bool direct_native_refresh = false, const RowIdentity &identity = {},
                            const string &previous_rows = "");
 // Whether any view consumes the visible delta, read with the predicate the publication SQL embeds.
 bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &prefix,
