@@ -1375,6 +1375,19 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			column_types.erase(column_types.begin() + offset);
 		}
 	}
+	if (dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE &&
+	    std::any_of(group_cols.begin(), group_cols.end(), [&](const string &key) {
+		    return std::find(column_names.begin(), column_names.end(), key) == column_names.end();
+	    })) {
+		// Existing original-SQL views can have rewrite aliases in their group metadata.
+		auto prepared = PrepareOutputNames(nullptr, column_names);
+		for (auto &key : group_cols) {
+			auto alias = std::find(prepared.begin(), prepared.end(), key);
+			if (alias != prepared.end()) {
+				key = column_names[alias - prepared.begin()];
+			}
+		}
+	}
 	auto restore_collations = [&](const vector<string> &names, vector<LogicalType> &types) {
 		for (idx_t i = 0; i < names.size(); i++) {
 			auto match = collated_data_types.find(names[i]);
