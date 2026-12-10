@@ -1507,7 +1507,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	string creation_timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
 	if (has_downstream_views || parse_data_ref.reclassify) {
-		auto replacement_parser = Parser::GetBuiltinParser();
+		Parser replacement_parser(SqlUtils::BuiltinParserOptions(context));
 		replacement_parser.ParseQuery(view_query);
 		Planner replacement_planner(context);
 		replacement_planner.CreatePlan(std::move(replacement_parser.statements[0]));

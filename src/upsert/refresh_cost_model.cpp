@@ -722,7 +722,7 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 
 RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
                                             const string &view_name, const DeltaActivityResult &delta_activity) {
-	auto parser = Parser::GetBuiltinParser();
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery(view_query_sql);
 	if (parser.statements.empty()) {
 		throw ParserException("View '" + view_name + "' has an empty IVM metadata query");

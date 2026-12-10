@@ -202,7 +202,7 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	                                                                     : query->second.GetValue<string>();
 	ErrorData failure;
 	try {
-		auto parser = Parser::GetBuiltinParser();
+		Parser parser(SqlUtils::BuiltinParserOptions(context));
 		parser.ParseQuery("CREATE TABLE IF NOT EXISTS " + target + " AS " + original);
 		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::CREATE_STATEMENT) {
 			throw InvalidInputException("Invalid stored definition for reclassifying materialized view %s", target);
@@ -390,6 +390,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
 	Connection exec_con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
+	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
 	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
@@ -1329,6 +1330,8 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 	SqlUtils::CopyDefaultCollation(context, *con.context);
+	// The pipeline preflight binds each stored query with EXPLAIN on this connection.
+	SqlUtils::CopyExpressionDepth(context, *con.context);
 	// Hooks run through this helper connection while the caller owns the
 	// database-wide mutation gate. Give tracked DML in the hook the same logical
 	// owner so delta capture re-enters the gate instead of waiting on its caller.
@@ -1593,7 +1596,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
 	// can distinguish them from deltas retained for other consumers.
 	auto timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
-	ParserOptions options = ParserOptions::Builtin();
+	ParserOptions options = SqlUtils::BuiltinParserOptions(context);
 	options.extensions = nullptr;
 	Parser parser(options);
 	parser.ParseQuery(program);

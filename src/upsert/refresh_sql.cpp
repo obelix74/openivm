@@ -247,6 +247,8 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	for (auto setting_name : PLANNING_SETTINGS) {
 		SqlUtils::CopySessionSetting(from, to, setting_name);
 	}
+	// Stored view SQL is parsed again on this connection, so it needs the caller's depth limit.
+	SqlUtils::CopyExpressionDepth(from, to);
 }
 
 namespace {
@@ -864,7 +866,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		publication_query = published_query.ToString();
 		publication_source_query = publication_query;
-		auto publication_parser = Parser::GetBuiltinParser();
+		Parser publication_parser(SqlUtils::BuiltinParserOptions(context));
 		publication_parser.ParseQuery(publication_query);
 		auto &node = publication_parser.statements[0]->Cast<SelectStatement>().node;
 		publication_has_filter =
@@ -1623,7 +1625,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
 		                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
 		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
-		auto p = Parser::GetBuiltinParser();
+		Parser p(SqlUtils::BuiltinParserOptions(context));
 		p.ParseQuery(compute_delta);
 		con.BeginTransaction();
 		Planner planner(planning_context);
