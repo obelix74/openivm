@@ -945,3 +945,34 @@ SELECT (SELECT count(*) FROM (FROM cgr351_mv EXCEPT ALL FROM cgr351_expected)),
        (SELECT count(*) FROM (FROM cgr351_expected EXCEPT ALL FROM cgr351_mv));
 ----
 0	0
+
+# CTAS deduplicates raw aliases, but the old metadata deduplicated after sanitizing them.
+statement ok
+CREATE VIEW cgr351_duplicate_expected AS
+SELECT t.id AS "a.b", t.v AS a_b, t.a AS "a.b" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr351_duplicate_mv AS
+SELECT t.id AS "a.b", t.v AS a_b, t.a AS "a.b" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+query IT
+SELECT type, group_columns FROM openivm_views WHERE view_sql_name = 'cgr351_duplicate_mv';
+----
+6	a.b,a_b,a.b_1
+
+statement ok
+UPDATE openivm_views SET group_columns = 'a_b,a_b_1,a_b_2' WHERE view_sql_name = 'cgr351_duplicate_mv';
+INSERT INTO cgr351_t VALUES (1, 4, 'later');
+
+statement ok
+PRAGMA refresh('cgr351_duplicate_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cgr351_duplicate_mv EXCEPT ALL FROM cgr351_duplicate_expected)),
+       (SELECT count(*) FROM (FROM cgr351_duplicate_expected EXCEPT ALL FROM cgr351_duplicate_mv));
+----
+0	0
