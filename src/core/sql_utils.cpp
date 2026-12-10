@@ -657,7 +657,14 @@ string SqlUtils::IdentifierEqualsSQL(const string &left, const string &right) {
 		return "translate(" + expression + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 	};
 	// An application collation must not widen physical identifier equality either.
-	return "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	auto exact = "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	// translate() rebuilds its character map for every row, which made each metadata lookup cost
+	// linear time with a large constant in the number of views (#336). Identifiers that are equal
+	// under A-Z folding are also equal under lower(), so a cheap lower() comparison rejects almost
+	// every row first. CASE keeps that order (the optimizer may reorder AND), and its ELSE branch
+	// returns the same false-or-NULL the exact comparison would.
+	auto prefilter = "(lower(" + left + ") COLLATE \"binary\" = lower(" + right + ") COLLATE \"binary\")";
+	return "(CASE WHEN " + prefilter + " THEN " + exact + " ELSE " + prefilter + " END)";
 }
 
 string SqlUtils::BuildCastSpec(const string &target_type, bool try_cast) {
