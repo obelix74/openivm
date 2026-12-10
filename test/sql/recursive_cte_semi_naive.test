@@ -493,6 +493,44 @@ SELECT type FROM openivm_views WHERE view_sql_name = 'fanout';
 ----
 3
 
+# Volatile functions: the stored closure would keep the values they returned when it was computed
+statement ok
+CREATE MATERIALIZED VIEW noisy AS
+WITH RECURSIVE c(src, dst) AS (
+    SELECT src, dst FROM d
+    UNION
+    SELECT c.src, d.dst FROM c JOIN d ON d.src = c.dst WHERE random() < 2
+)
+SELECT * FROM c;
+
+statement ok
+CREATE VIEW noisy_ref AS
+WITH RECURSIVE c(src, dst) AS (
+    SELECT src, dst FROM d
+    UNION
+    SELECT c.src, d.dst FROM c JOIN d ON d.src = c.dst WHERE random() < 2
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'noisy';
+----
+3
+
+statement ok
+CREATE MATERIALIZED VIEW stamped AS
+WITH RECURSIVE c(src, dst, seen) AS (
+    SELECT src, dst, now() FROM d
+    UNION
+    SELECT c.src, d.dst, c.seen FROM c JOIN d ON d.src = c.dst
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'stamped';
+----
+3
+
 statement ok
 INSERT INTO d VALUES (4, 5), (0, 1);
 
@@ -504,6 +542,12 @@ PRAGMA refresh('far');
 
 statement ok
 PRAGMA refresh('fanout');
+
+statement ok
+PRAGMA refresh('noisy');
+
+statement ok
+PRAGMA refresh('stamped');
 
 query I
 SELECT count(*) FROM (SELECT * FROM paths EXCEPT ALL SELECT * FROM paths_ref);
@@ -534,3 +578,179 @@ query I
 SELECT count(*) FROM (SELECT * FROM fanout_ref EXCEPT ALL SELECT * FROM fanout);
 ----
 0
+
+query I
+SELECT count(*) FROM (SELECT * FROM noisy EXCEPT ALL SELECT * FROM noisy_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM noisy_ref EXCEPT ALL SELECT * FROM noisy);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT src, dst FROM stamped EXCEPT SELECT src, dst FROM noisy_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT src, dst FROM noisy_ref EXCEPT SELECT src, dst FROM stamped);
+----
+0
+
+# ============================================================
+# New facts take the closure's column types before the membership check
+# ============================================================
+
+statement ok
+CREATE TABLE s (n INT);
+
+statement ok
+INSERT INTO s VALUES (1);
+
+# The step computes a DECIMAL that the recursive UNION casts back to INT: 1.6 is stored as 2.
+statement ok
+CREATE MATERIALIZED VIEW counted AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM s
+    UNION
+    SELECT n + 0.6 FROM c WHERE n < 3
+)
+SELECT * FROM c;
+
+statement ok
+CREATE VIEW counted_ref AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM s
+    UNION
+    SELECT n + 0.6 FROM c WHERE n < 3
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'counted';
+----
+12
+
+statement ok
+INSERT INTO s VALUES (0);
+
+statement ok
+PRAGMA refresh('counted');
+
+query I
+SELECT n FROM counted ORDER BY n;
+----
+0
+1
+2
+3
+
+query I
+SELECT count(*) FROM (SELECT * FROM counted EXCEPT ALL SELECT * FROM counted_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM counted_ref EXCEPT ALL SELECT * FROM counted);
+----
+0
+
+# ============================================================
+# Columns qualified by schema stay FULL_REFRESH
+# ============================================================
+
+statement ok
+CREATE TABLE q (src INT, dst INT);
+
+statement ok
+INSERT INTO q VALUES (1, 2), (2, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW qualified AS
+WITH RECURSIVE c(src, dst) AS (
+    SELECT main.q.src, main.q.dst FROM main.q
+    UNION
+    SELECT c.src, q.dst FROM c JOIN q ON q.src = c.dst
+)
+SELECT * FROM c;
+
+statement ok
+CREATE VIEW qualified_ref AS
+WITH RECURSIVE c(src, dst) AS (
+    SELECT main.q.src, main.q.dst FROM main.q
+    UNION
+    SELECT c.src, q.dst FROM c JOIN q ON q.src = c.dst
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'qualified';
+----
+3
+
+statement ok
+INSERT INTO q VALUES (3, 4), (0, 1);
+
+statement ok
+PRAGMA refresh('qualified');
+
+query I
+SELECT count(*) FROM (SELECT * FROM qualified EXCEPT ALL SELECT * FROM qualified_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM qualified_ref EXCEPT ALL SELECT * FROM qualified);
+----
+0
+
+# ============================================================
+# Refresh history records semi-naive refreshes under their own label
+# ============================================================
+
+statement ok
+CREATE TABLE hops (src INT, dst INT);
+
+statement ok
+INSERT INTO hops SELECT i, i + 1 FROM range(50) t(i);
+
+statement ok
+CREATE MATERIALIZED VIEW costed AS
+WITH RECURSIVE c(src, dst) AS (
+    SELECT src, dst FROM hops
+    UNION
+    SELECT c.src, h.dst FROM c JOIN hops h ON h.src = c.dst
+)
+SELECT * FROM c;
+
+statement ok
+SET openivm_adaptive_refresh = true;
+
+statement ok
+INSERT INTO hops VALUES (60, 61);
+
+statement ok
+PRAGMA refresh('costed');
+
+# A refresh that only saw inserts ran semi-naively and is recorded that way.
+query T
+SELECT method FROM openivm_refresh_history WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_636f73746564_' ORDER BY refresh_timestamp DESC LIMIT 1;
+----
+recursive_semi_naive
+
+statement ok
+DELETE FROM hops WHERE src = 60;
+
+statement ok
+PRAGMA refresh('costed');
+
+# A delete makes the view recompute, recorded as full.
+query T
+SELECT method FROM openivm_refresh_history WHERE view_name = '__openivm_mv_6d656d6f7279_6d61696e_636f73746564_' ORDER BY refresh_timestamp DESC LIMIT 1;
+----
+full
+
+statement ok
+SET openivm_adaptive_refresh = false;

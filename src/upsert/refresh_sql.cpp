@@ -1261,12 +1261,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto specs = BuildGroupRecomputeDeltaSpecs(metadata, view_name, con, delta_table_names, view_catalog_name,
 		                                           view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 		vector<string> data_columns;
+		vector<LogicalType> data_types;
 		con.context->RunFunctionInTransaction([&]() {
 			auto &entry =
 			    SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name, data_table_bare);
 			data_columns = entry.GetColumns().GetColumnNames();
+			data_types = entry.GetColumns().GetColumnTypes();
 		});
-		auto insert_sql = BuildRecursiveSemiNaiveInsertSQL(view_query_sql, specs, data_table, data_columns);
+		auto insert_sql = BuildRecursiveSemiNaiveInsertSQL(view_query_sql, specs, data_table, data_columns, data_types);
 		if (!insert_sql.empty()) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] Semi-naive recursive refresh for '%s'\n", view_name.c_str());
 			auto query = BuildRecomputeQuery(

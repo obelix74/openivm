@@ -1,9 +1,11 @@
 #include "upsert/recursive_semi_naive.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
 #include "upsert/refresh_internal.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
@@ -12,6 +14,8 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/planner.hpp"
 
 namespace duckdb {
@@ -47,6 +51,13 @@ bool IsCteReference(const TableRef &ref, const string &cte_name) {
 bool ExpressionIsPlain(ParsedExpression &expression) {
 	auto expression_class = expression.GetExpressionClass();
 	if (expression_class == ExpressionClass::SUBQUERY || expression_class == ExpressionClass::WINDOW) {
+		return false;
+	}
+	// Refresh replaces each source with a subquery aliased by the table name, so a reference qualified by
+	// schema or catalog (main.e.src) would no longer bind. Struct field access has the same shape and is
+	// rejected with it.
+	if (expression_class == ExpressionClass::COLUMN_REF &&
+	    expression.Cast<ColumnRefExpression>().ColumnNames().size() > 2) {
 		return false;
 	}
 	bool plain = true;
@@ -149,7 +160,9 @@ bool MatchShape(SelectStatement &statement, RecursiveShape &shape) {
 	return shape.base && shape.step && base_references == 0 && step_references == 1;
 }
 
-// Aggregates without GROUP BY and other non-monotone operators only show in the bound plan.
+// Aggregates without GROUP BY and other non-monotone operators only show in the bound plan, and so do volatile
+// functions: the stored closure keeps the values random(), now() and the like returned when it was computed, so
+// those views stay on full refresh.
 bool PlanIsMonotone(LogicalOperator &op) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
@@ -163,6 +176,14 @@ bool PlanIsMonotone(LogicalOperator &op) {
 		return false;
 	default:
 		break;
+	}
+	bool consistent = true;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		ExpressionIterator::EnumerateExpression(
+		    *root, [&](const Expression &expression) { consistent = consistent && !IsVolatileExpression(expression); });
+	});
+	if (!consistent) {
+		return false;
 	}
 	for (auto &child : op.children) {
 		if (!PlanIsMonotone(*child)) {
@@ -219,7 +240,8 @@ bool IsSemiNaiveRecursiveView(ClientContext &context, const string &sql) {
 		Planner planner(context);
 		planner.CreatePlan(statement->Copy());
 		if (!planner.plan || !PlanIsMonotone(*planner.plan)) {
-			OPENIVM_DEBUG_PRINT("[RECURSIVE] Recursive CTE has a non-monotone operator; keeping FULL_REFRESH\n");
+			OPENIVM_DEBUG_PRINT(
+			    "[RECURSIVE] Recursive CTE has a non-monotone operator or a volatile function; keeping FULL_REFRESH\n");
 			return false;
 		}
 	} catch (std::exception &) {
@@ -231,10 +253,11 @@ bool IsSemiNaiveRecursiveView(ClientContext &context, const string &sql) {
 }
 
 string BuildRecursiveSemiNaiveInsertSQL(const string &view_query_sql, const vector<GroupRecomputeDeltaSpec> &specs,
-                                        const string &data_table, const vector<string> &columns) {
+                                        const string &data_table, const vector<string> &columns,
+                                        const vector<LogicalType> &types) {
 	auto statement = SqlUtils::TryParseSelect(view_query_sql);
 	RecursiveShape shape;
-	if (!statement || !MatchShape(*statement, shape) || columns.empty() ||
+	if (!statement || !MatchShape(*statement, shape) || columns.empty() || types.size() != columns.size() ||
 	    (!shape.cte->aliases.empty() && shape.cte->aliases.size() != columns.size())) {
 		return "";
 	}
@@ -311,6 +334,18 @@ string BuildRecursiveSemiNaiveInsertSQL(const string &view_query_sql, const vect
 	});
 
 	auto columns_sql = QuotedColumnList(columns);
+	// The original recursive UNION casts both arms to the CTE's column types before it deduplicates, and the
+	// data table has those types. Cast here too, before the membership check, so a step like n + 0.6 over an
+	// INT closure compares as the stored INT value.
+	auto cast_to_closure_types = [&](const string &inner_sql, const string &alias) {
+		string list;
+		for (idx_t i = 0; i < columns.size(); i++) {
+			auto quoted = SqlUtils::QuoteIdentifier(columns[i]);
+			list += (list.empty() ? "" : ", ") + string("CAST(") + alias + "." + quoted + " AS " + types[i].ToString() +
+			        ") AS " + quoted;
+		}
+		return "SELECT " + list + " FROM (" + inner_sql + ") " + alias + "(" + columns_sql + ")";
+	};
 	auto not_in_closure = [&](const string &alias) {
 		string predicate;
 		for (auto &column : columns) {
@@ -326,11 +361,12 @@ string BuildRecursiveSemiNaiveInsertSQL(const string &view_query_sql, const vect
 	for (auto &term : seed_terms) {
 		seed_sql += (seed_sql.empty() ? "" : "\n    UNION\n    ") + term;
 	}
-	auto sql = "INSERT INTO " + data_table + " (" + columns_sql + ")\nWITH RECURSIVE " + new_name + "(" + columns_sql +
-	           ") AS (\n  SELECT * FROM (\n    " + seed_sql + "\n  ) openivm_rec_seed(" + columns_sql + ")\n  WHERE " +
-	           not_in_closure("openivm_rec_seed") + "\n  UNION\n  SELECT * FROM (" + recursive_step->ToString() +
-	           ") openivm_rec_step(" + columns_sql + ")\n  WHERE " + not_in_closure("openivm_rec_step") +
-	           "\n)\nSELECT " + columns_sql + " FROM " + new_name + ";\n";
+	auto sql =
+	    "INSERT INTO " + data_table + " (" + columns_sql + ")\nWITH RECURSIVE " + new_name + "(" + columns_sql +
+	    ") AS (\n  SELECT * FROM (" + cast_to_closure_types("\n    " + seed_sql + "\n  ", "openivm_rec_seed_raw") +
+	    ") openivm_rec_seed\n  WHERE " + not_in_closure("openivm_rec_seed") + "\n  UNION\n  SELECT * FROM (" +
+	    cast_to_closure_types(recursive_step->ToString(), "openivm_rec_step_raw") + ") openivm_rec_step\n  WHERE " +
+	    not_in_closure("openivm_rec_step") + "\n)\nSELECT " + columns_sql + " FROM " + new_name + ";\n";
 	OPENIVM_DEBUG_PRINT("[RECURSIVE] Semi-naive insert for '%s':\n%s\n", shape.cte_name.c_str(), sql.c_str());
 	return sql;
 }

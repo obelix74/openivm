@@ -1667,9 +1667,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 
 	// A linear recursive CTE keeps the full-refresh storage and SQL, with semi-naive refresh for inserts.
-	const bool recursive_semi_naive = refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query &&
-	                                  !target_is_ducklake && facts.ducklake_table_info.empty() &&
-	                                  metadata_location.IsNative() && IsSemiNaiveRecursiveView(context, view_query);
+	// Query-dependent bindings stay on full refresh, as they do for every other refresh type.
+	const bool recursive_semi_naive = refresh_type == RefreshType::FULL_REFRESH && !has_query_dependent_binding &&
+	                                  view_query == original_view_query && !target_is_ducklake &&
+	                                  facts.ducklake_table_info.empty() && metadata_location.IsNative() &&
+	                                  IsSemiNaiveRecursiveView(context, view_query);
 	const auto stored_refresh_type = recursive_semi_naive ? RefreshType::RECURSIVE_SEMI_NAIVE : refresh_type;
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && !recursive_semi_naive && view_query == original_view_query &&
