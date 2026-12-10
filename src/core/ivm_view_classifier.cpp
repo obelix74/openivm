@@ -692,8 +692,10 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	}
 
 	bool aggregate_filter_join = input.stored_query_has_aggregate_filter && input.facts->analysis.found_join;
-	// A batch of source deltas cannot identify the old or new value of an inner aggregate used as a key.
-	if (facts.has_group_key_from_aggregate || facts.analysis.found_asof_join || input.stored_query_has_top_k ||
+	// With one source, delta rows cannot identify the previous or current inner aggregate value.
+	// Join variants already check which inputs need their full aggregate state.
+	bool inner_aggregate_key = facts.source_occurrences.size() == 1 && facts.has_group_key_from_aggregate;
+	if (inner_aggregate_key || facts.analysis.found_asof_join || input.stored_query_has_top_k ||
 	    aggregate_filter_join || (input.stored_query_has_aggregate_filter && input.has_ducklake_source) ||
 	    HasStrategyReason(model, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
 	    HasStrategyReason(model, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
