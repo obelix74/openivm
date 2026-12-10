@@ -2029,12 +2029,16 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		ddl.push_back("drop table if exists " + staged_qdt);
 		cleanup_ddl.push_back(string(OPENIVM_DDL_CLEANUP_PREFIX) + "DROP TABLE IF EXISTS " + staged_qdt);
 	}
+	// Spark's private compiler needs the backing schema, and a scalar aggregate can
+	// produce rows even when every synthetic source table is empty.
+	const string initial_load_modifier = spark_expression_markers ? " WITH NO DATA" : "";
 	if (view_model.HasSemiAntiAux()) {
 		const auto &meta = view_model.semi_anti_aux;
 		string aux_target = get_aux_state_target(meta.aux_table);
 		ddl.push_back(BuildSemiAntiInitialDataSQL(initial_load_target, aux_target, meta.join_type, meta.left_cols,
 		                                          meta.output_cols, meta.null_aware, meta.null_aware_left_col,
-		                                          meta.distinct_output));
+		                                          meta.distinct_output) +
+		              initial_load_modifier);
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
 		if (view_model.HasDistinctAux() &&
@@ -2050,7 +2054,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Shared native publication storage for %s\n", view_name.c_str());
 			auto ordinal = SqlUtils::QuoteIdentifier(openivm::PUBLISHED_ORDINAL_COL);
 			ddl.push_back("CREATE TABLE " + published + " AS SELECT *, CAST(0 AS BIGINT) AS " + ordinal + " FROM (" +
-			              initial_query + ") openivm_initial");
+			              initial_query + ") openivm_initial" + initial_load_modifier);
 			ddl.push_back("ALTER TABLE " + published + " ALTER COLUMN " + ordinal + " SET DEFAULT 0");
 			ddl.push_back("CREATE VIEW " + qdt + " AS SELECT * EXCLUDE (" + ordinal + ") FROM " + published);
 		} else {
@@ -2058,7 +2062,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				initial_query =
 				    DuckLakeInitialLoadQuery(std::move(initial_query), physical_output_names, physical_output_types);
 			}
-			ddl.push_back("create table " + initial_load_target + " as " + initial_query);
+			ddl.push_back("create table " + initial_load_target + " as " + initial_query + initial_load_modifier);
 		}
 	}
 	if (staged_cross_catalog_replace) {

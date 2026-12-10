@@ -26,6 +26,22 @@ statement ok
 CREATE TABLE marker_source (id INTEGER, txt VARCHAR);
 
 statement ok
+CREATE MATERIALIZED VIEW marker_scalar_aggregate AS
+SELECT __openivm_spark_expression('scalar_aggregate_marker', NULL::INTEGER, lo) AS x
+FROM (SELECT MIN(id) AS lo FROM marker_source) bounds;
+
+query I
+SELECT COUNT(*) FROM marker_scalar_aggregate;
+----
+0
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('marker_scalar_aggregate', '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'scalar_aggregate_marker');
+----
+1
+
+statement ok
 CREATE MATERIALIZED VIEW marker_projection AS
 SELECT id, __openivm_spark_expression('projection_marker', NULL::BOOLEAN, 'Ä', '(?i)ä') AS x
 FROM marker_source;
