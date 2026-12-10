@@ -791,7 +791,7 @@ static void CollectReferencedNames(ParsedExpression &expression, case_insensitiv
 // becomes `FROM sources LEFT JOIN (SELECT r.k AS key FROM r [WHERE <r-only>]) lookup ON s.k = lookup.key WHERE ...
 // AND lookup.key IS NULL`. An equality never matches a NULL key, so the matched rows the filter removes are exactly
 // the rows the anti join removes and duplicates of r need no DISTINCT.
-static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup) {
+static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, const DescribeLookupSource &describe) {
 	if (!select.from_table || !select.where_clause || select.from_table->sample || !select.modifiers.empty() ||
 	    !select.groups.grouping_sets.empty() || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
 	    select.having || select.qualify || select.sample) {
@@ -818,6 +818,7 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup) {
 	vector<ParsedExpression *> conjuncts;
 	Conjuncts(*select.where_clause, conjuncts);
 	struct Lookup {
+		ParsedExpression *conjunct;
 		SelectNode *right;
 		vector<pair<const ParsedExpression *, const ParsedExpression *>> keys; // (outer key, right key)
 		vector<ParsedExpression *> right_filters;
@@ -837,7 +838,7 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup) {
 			kept.push_back(conjunct);
 			continue;
 		}
-		Lookup lookup {right, {}, {}};
+		Lookup lookup {conjunct, right, {}, {}};
 		vector<ParsedExpression *> inner;
 		Conjuncts(*right->where_clause, inner);
 		bool supported = true;
@@ -875,7 +876,7 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup) {
 			}
 			lookup.right_filters.push_back(term);
 		}
-		if (!supported || lookup.keys.empty() || lookups.size() + 1 >= openivm::MAX_JOIN_TABLES) {
+		if (!supported || lookup.keys.empty()) {
 			kept.push_back(conjunct);
 			continue;
 		}
@@ -884,15 +885,56 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup) {
 	if (lookups.empty()) {
 		return false;
 	}
+	// Bind the sources to check what the parse tree cannot show. A branch that does not plan on its own (for
+	// example one reading a CTE of an enclosing query) keeps its subqueries.
+	idx_t outer_leaves = 0;
+	case_insensitive_map_t<LogicalType> outer_columns;
+	vector<case_insensitive_map_t<LogicalType>> right_columns;
+	try {
+		outer_columns = describe(select, *select.from_table, &outer_leaves);
+		for (auto &lookup : lookups) {
+			right_columns.push_back(describe(select, *lookup.right->from_table, nullptr));
+		}
+	} catch (std::exception &) {
+		return false;
+	}
+	vector<Lookup> accepted;
+	for (idx_t i = 0; i < lookups.size(); i++) {
+		// A right-side column named like an outer alias (a STRUCT) takes precedence over the correlation, and each
+		// lookup is one more join leaf beside the existing FROM leaves.
+		bool shadowed = std::any_of(lookups[i].keys.begin(), lookups[i].keys.end(), [&](const auto &key) {
+			return right_columns[i].count(ColumnQualifier(*key.first)) > 0;
+		});
+		if (shadowed || outer_leaves + accepted.size() + 1 > openivm::MAX_JOIN_TABLES) {
+			kept.push_back(lookups[i].conjunct);
+			continue;
+		}
+		accepted.push_back(std::move(lookups[i]));
+	}
+	if (accepted.empty()) {
+		return false;
+	}
+	lookups = std::move(accepted);
 	vector<unique_ptr<ParsedExpression>> filters;
 	for (auto conjunct : kept) {
 		filters.push_back(conjunct->Copy());
 	}
 	for (auto &lookup : lookups) {
+		// Neither the lookup alias nor its key columns may collide with a name the branch reads or its sources expose.
+		auto taken = [&](const string &candidate) {
+			return referenced_names.count(candidate) || outer_columns.count(candidate);
+		};
 		string name;
 		do {
 			name = "openivm_anti_lookup_" + to_string(next_lookup++);
-		} while (referenced_names.count(name));
+		} while (taken(name) || [&] {
+			for (idx_t i = 0; i < lookup.keys.size(); i++) {
+				if (taken(name + "_" + to_string(i))) {
+					return true;
+				}
+			}
+			return false;
+		}());
 		Identifier alias(name);
 		auto keys = make_uniq<SelectNode>();
 		keys->from_table = lookup.right->from_table->Copy();
@@ -938,37 +980,39 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup) {
 	return true;
 }
 
-static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup);
+static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
+                                   const DescribeLookupSource &describe);
 
-static bool RewriteUnionAntiExists(TableRef &ref, idx_t &next_lookup) {
+static bool RewriteUnionAntiExists(TableRef &ref, idx_t &next_lookup, const DescribeLookupSource &describe) {
 	if (ref.type == TableReferenceType::SUBQUERY) {
-		return RewriteUnionAntiExists(*ref.Cast<SubqueryRef>().subquery->node, false, next_lookup);
+		return RewriteUnionAntiExists(*ref.Cast<SubqueryRef>().subquery->node, false, next_lookup, describe);
 	}
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
-		bool left = RewriteUnionAntiExists(*join.left, next_lookup);
-		return RewriteUnionAntiExists(*join.right, next_lookup) || left;
+		bool left = RewriteUnionAntiExists(*join.left, next_lookup, describe);
+		return RewriteUnionAntiExists(*join.right, next_lookup, describe) || left;
 	}
 	return false;
 }
 
-static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup) {
+static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
+                                   const DescribeLookupSource &describe) {
 	bool rewritten = false;
 	for (auto &entry : node.cte_map.map) {
-		rewritten = RewriteUnionAntiExists(*entry.second->query_node, false, next_lookup) || rewritten;
+		rewritten = RewriteUnionAntiExists(*entry.second->query_node, false, next_lookup, describe) || rewritten;
 	}
 	if (auto select = AsSelect(node)) {
 		if (select->from_table) {
-			rewritten = RewriteUnionAntiExists(*select->from_table, next_lookup) || rewritten;
+			rewritten = RewriteUnionAntiExists(*select->from_table, next_lookup, describe) || rewritten;
 		}
 		if (union_all_branch) {
-			rewritten = RewriteAntiExistsConjuncts(*select, next_lookup) || rewritten;
+			rewritten = RewriteAntiExistsConjuncts(*select, next_lookup, describe) || rewritten;
 		}
 	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		auto &setop = node.Cast<SetOperationNode>();
 		bool union_all = setop.setop_type == SetOperationType::UNION && setop.setop_all;
 		for (auto &child : setop.children) {
-			rewritten = RewriteUnionAntiExists(*child, union_all, next_lookup) || rewritten;
+			rewritten = RewriteUnionAntiExists(*child, union_all, next_lookup, describe) || rewritten;
 		}
 	}
 	return rewritten;
@@ -976,9 +1020,9 @@ static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t
 
 static bool InlineCommonTableExpressions(QueryNode &node);
 
-bool RewriteUnionAntiExistsLookups(SelectStatement &statement) {
+bool RewriteUnionAntiExistsLookups(SelectStatement &statement, const DescribeLookupSource &describe) {
 	idx_t next_lookup = 0;
-	bool rewritten = RewriteUnionAntiExists(*statement.node, false, next_lookup);
+	bool rewritten = RewriteUnionAntiExists(*statement.node, false, next_lookup, describe);
 	if (rewritten) {
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Rewrote %llu NOT EXISTS lookups in UNION ALL branches to LEFT joins\n",
 		                    static_cast<unsigned long long>(next_lookup));

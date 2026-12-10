@@ -1636,3 +1636,71 @@ SELECT (SELECT count(*) FROM (FROM pad334_v EXCEPT ALL FROM pad334_expected)),
        (SELECT count(*) FROM (FROM pad334_expected EXCEPT ALL FROM pad334_v));
 ----
 0	0
+
+# ============================================================
+# #334 review: a row the filter rejects keeps only its outer-join key in the delta.
+# Its other values (here an uncastable string) never reach the projection.
+# ============================================================
+
+statement ok
+CREATE TABLE cast334_l (k INTEGER);
+
+statement ok
+CREATE TABLE cast334_r (k INTEGER, x VARCHAR);
+
+statement ok
+INSERT INTO cast334_l VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO cast334_r VALUES (2, '20');
+
+statement ok
+CREATE MATERIALIZED VIEW cast334_v AS
+SELECT cast334_l.k, CAST(cast334_r.x AS INTEGER) AS n FROM cast334_l LEFT JOIN cast334_r ON cast334_l.k = cast334_r.k
+WHERE cast334_r.x IS NULL OR TRY_CAST(cast334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE VIEW cast334_v_expected AS
+SELECT cast334_l.k, CAST(cast334_r.x AS INTEGER) AS n FROM cast334_l LEFT JOIN cast334_r ON cast334_l.k = cast334_r.k
+WHERE cast334_r.x IS NULL OR TRY_CAST(cast334_r.x AS INTEGER) IS NOT NULL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'cast334_v';
+----
+2
+
+query II
+SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)),
+       (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
+----
+0	0
+
+# The repro: a right row that fails the cast only removes the NULL-padded row.
+statement ok
+INSERT INTO cast334_r VALUES (1, 'bad');
+
+statement ok
+PRAGMA refresh('cast334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)),
+       (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
+----
+0	0
+
+statement ok
+INSERT INTO cast334_r VALUES (3, 'oops'), (3, '30'), (4, 'x');
+INSERT INTO cast334_l VALUES (4), (5);
+UPDATE cast334_r SET x = 'nope' WHERE k = 2;
+DELETE FROM cast334_r WHERE k = 1;
+UPDATE cast334_r SET x = '11' WHERE x = 'x';
+DELETE FROM cast334_l WHERE k = 3;
+
+statement ok
+PRAGMA refresh('cast334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)),
+       (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
+----
+0	0

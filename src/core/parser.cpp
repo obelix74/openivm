@@ -445,11 +445,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto replaced_sources = parse_data_ref.is_replace
 	                            ? metadata.GetDeltaSources(view_name, view_target_catalog, view_target_schema)
 	                            : vector<RefreshMetadata::DeltaSource>();
-	auto finish_reclassification = [&](const string &assignments = "") {
+	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
+	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
+	auto finish_reclassification = [&](const string &assignments = "", bool stays_full = false) {
 		result.parameters.emplace_back(
 		    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) + " SET classification_version = " +
-		    (assignments.empty() ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") + assignments +
-		    " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
+		    (assignments.empty() || stays_full ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") +
+		    assignments + " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
 		return std::move(result);
 	};
@@ -518,31 +520,33 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
 	bool rewritten_exists = false;
 	bool projected_exists_exceeds_join_limit = false;
+	// Binds one source of a lookup rewrite in its SELECT's scope, returning its columns and a bound on its join leaves.
+	DescribeLookupSource describe_lookup_source = [&](SelectNode &scope, TableRef &source,
+	                                                  optional_ptr<idx_t> leaf_bound) {
+		auto probe = make_uniq<SelectStatement>();
+		probe->node = scope.Copy();
+		auto &select = probe->node->Cast<SelectNode>();
+		select.from_table = source.Copy();
+		select.select_list.clear();
+		select.select_list.push_back(make_uniq<StarExpression>());
+		select.where_clause.reset();
+		Planner source_planner(context);
+		PlanWithSourceColumns(source_planner, std::move(probe));
+		if (leaf_bound) {
+			InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
+			*leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
+		}
+		case_insensitive_map_t<LogicalType> columns;
+		for (idx_t i = 0; i < source_planner.names.size(); i++) {
+			columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
+		}
+		return columns;
+	};
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
-		rewritten_exists = RewriteProjectedExistsLookups(
-		    select_statement, projected_exists_exceeds_join_limit,
-		    [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
-			    auto probe = make_uniq<SelectStatement>();
-			    probe->node = scope.Copy();
-			    auto &select = probe->node->Cast<SelectNode>();
-			    select.from_table = source.Copy();
-			    select.select_list.clear();
-			    select.select_list.push_back(make_uniq<StarExpression>());
-			    select.where_clause.reset();
-			    Planner source_planner(context);
-			    PlanWithSourceColumns(source_planner, std::move(probe));
-			    if (leaf_bound) {
-				    InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
-				    *leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
-			    }
-			    case_insensitive_map_t<LogicalType> columns;
-			    for (idx_t i = 0; i < source_planner.names.size(); i++) {
-				    columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
-			    }
-			    return columns;
-		    });
+		rewritten_exists = RewriteProjectedExistsLookups(select_statement, projected_exists_exceeds_join_limit,
+		                                                 describe_lookup_source);
 	}
-	if (time_travel_pins.Empty() && RewriteUnionAntiExistsLookups(select_statement)) {
+	if (time_travel_pins.Empty() && RewriteUnionAntiExistsLookups(select_statement, describe_lookup_source)) {
 		// Like the projected lookups, the original SQL still holds the anti join this rewrite removed.
 		rewritten_exists = true;
 	}
@@ -1343,7 +1347,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
-			return finish_reclassification();
+			// A view migrated from before full_refresh_reason existed gets its reason here.
+			return finish_reclassification(
+			    ", full_refresh_reason = " + Value(view_model.full_refresh_reason).ToSQLString(), true);
 		}
 	}
 	int64_t lineage_duration_ms =

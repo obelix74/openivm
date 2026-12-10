@@ -428,3 +428,30 @@ SELECT (SELECT count(*) FROM (FROM why_semi_union EXCEPT ALL (SELECT a FROM why_
        (SELECT count(*) FROM ((SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)) EXCEPT ALL FROM why_semi_union));
 ----
 0	0
+
+# A view from before full_refresh_reason existed gets its reason when reclassification keeps it on full refresh,
+# and records the version so later refreshes do not retry.
+statement ok
+UPDATE openivm_views SET full_refresh_reason = NULL, classification_version = 'previous'
+WHERE view_sql_name = 'why_random';
+
+statement ok
+INSERT INTO why_a VALUES (4, 40);
+DELETE FROM why_a WHERE a = 1;
+UPDATE why_a SET b = 21 WHERE a = 2;
+
+statement ok
+PRAGMA refresh('why_random');
+
+query IIT
+SELECT type, classification_version IN ('previous') OR classification_version IS NULL, full_refresh_reason
+FROM openivm_views WHERE view_sql_name = 'why_random';
+----
+3	false	non-deterministic expression random()
+
+# random() differs per evaluation; every deterministic column matches the base query.
+query II
+SELECT (SELECT count(*) FROM (SELECT a FROM why_random EXCEPT ALL SELECT a FROM why_a)),
+       (SELECT count(*) FROM (SELECT a FROM why_a EXCEPT ALL SELECT a FROM why_random));
+----
+0	0

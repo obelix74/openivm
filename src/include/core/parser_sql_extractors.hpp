@@ -76,7 +76,7 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_joi
 // Rewrites `NOT EXISTS (SELECT 1 FROM r WHERE r.k = s.k ...)` conjuncts of UNION ALL branches to
 // `LEFT JOIN (SELECT r.k ...) ON ... WHERE <key> IS NULL`, which is maintained as an outer-join projection
 // (#335); a standalone semi/anti join keeps its own maintenance (SEMI_ANTI_RECOMPUTE).
-bool RewriteUnionAntiExistsLookups(SelectStatement &statement);
+bool RewriteUnionAntiExistsLookups(SelectStatement &statement, const DescribeLookupSource &describe);
 
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).
 // Rewrites each relation a query reads, also in subqueries, to qualify(relation) when that is a

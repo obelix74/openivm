@@ -1212,3 +1212,242 @@ u335_v2	2
 u335_v3	9
 u335_v4	2
 u335_v5	2
+
+# ============================================================
+# #335 review: the NOT EXISTS rewrite binds its sources first.
+# ============================================================
+
+# A right-side STRUCT column named like the outer alias shadows the correlation:
+# `s.k` inside the subquery reads the struct field, so the rewrite must not move it.
+statement ok
+CREATE TABLE u335s_l (k INTEGER);
+
+statement ok
+CREATE TABLE u335s_r (k INTEGER, s STRUCT(k INTEGER));
+
+statement ok
+INSERT INTO u335s_l VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO u335s_r VALUES (1, {'k': 1}), (5, {'k': 7});
+
+statement ok
+CREATE MATERIALIZED VIEW u335s_v AS
+SELECT s.k FROM u335s_l s WHERE NOT EXISTS (SELECT 1 FROM u335s_r r WHERE r.k = s.k) UNION ALL SELECT 0;
+
+statement ok
+CREATE VIEW u335s_v_expected AS
+SELECT s.k FROM u335s_l s WHERE NOT EXISTS (SELECT 1 FROM u335s_r r WHERE r.k = s.k) UNION ALL SELECT 0;
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335s_v EXCEPT ALL FROM u335s_v_expected)),
+       (SELECT count(*) FROM (FROM u335s_v_expected EXCEPT ALL FROM u335s_v));
+----
+0	0
+
+statement ok
+INSERT INTO u335s_l VALUES (5), (7);
+INSERT INTO u335s_r VALUES (2, {'k': 3}), (3, {'k': 2});
+UPDATE u335s_r SET s = {'k': 5} WHERE k = 5;
+DELETE FROM u335s_r WHERE k = 1;
+DELETE FROM u335s_l WHERE k = 3;
+
+statement ok
+PRAGMA refresh('u335s_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335s_v EXCEPT ALL FROM u335s_v_expected)),
+       (SELECT count(*) FROM (FROM u335s_v_expected EXCEPT ALL FROM u335s_v));
+----
+0	0
+
+# Generated key columns must not collide with a name the branch already reads unqualified.
+statement ok
+CREATE TABLE u335c_l (k INTEGER);
+
+statement ok
+CREATE TABLE u335c_r (k INTEGER);
+
+statement ok
+INSERT INTO u335c_l VALUES (1), (2), (3);
+
+statement ok
+INSERT INTO u335c_r VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW u335c_v AS
+SELECT l.k FROM (SELECT k, 1 AS openivm_anti_lookup_0_0 FROM u335c_l) l
+WHERE openivm_anti_lookup_0_0 > 0 AND NOT EXISTS (SELECT 1 FROM u335c_r r WHERE r.k = l.k)
+UNION ALL SELECT 0;
+
+statement ok
+CREATE VIEW u335c_v_expected AS
+SELECT l.k FROM (SELECT k, 1 AS openivm_anti_lookup_0_0 FROM u335c_l) l
+WHERE openivm_anti_lookup_0_0 > 0 AND NOT EXISTS (SELECT 1 FROM u335c_r r WHERE r.k = l.k)
+UNION ALL SELECT 0;
+
+# Still maintained incrementally.
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'u335c_v';
+----
+2
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335c_v EXCEPT ALL FROM u335c_v_expected)),
+       (SELECT count(*) FROM (FROM u335c_v_expected EXCEPT ALL FROM u335c_v));
+----
+0	0
+
+statement ok
+INSERT INTO u335c_l VALUES (4), (5), (2);
+INSERT INTO u335c_r VALUES (3), (4);
+DELETE FROM u335c_r WHERE k = 2;
+UPDATE u335c_l SET k = 6 WHERE k = 4;
+DELETE FROM u335c_l WHERE k = 1;
+
+statement ok
+PRAGMA refresh('u335c_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335c_v EXCEPT ALL FROM u335c_v_expected)),
+       (SELECT count(*) FROM (FROM u335c_v_expected EXCEPT ALL FROM u335c_v));
+----
+0	0
+
+# A branch that already joins 16 tables has no room for the lookup leaf: CREATE keeps the subquery
+# instead of failing on the join limit at refresh.
+statement ok
+CREATE TABLE u335w_1 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_1 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_2 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_2 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_3 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_3 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_4 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_4 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_5 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_5 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_6 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_6 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_7 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_7 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_8 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_8 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_9 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_9 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_10 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_10 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_11 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_11 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_12 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_12 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_13 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_13 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_14 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_14 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_15 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_15 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_16 (k INTEGER);
+
+statement ok
+INSERT INTO u335w_16 VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE u335w_r (k INTEGER);
+
+statement ok
+INSERT INTO u335w_r VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW u335w_v AS
+SELECT t1.k FROM u335w_1 t1 JOIN u335w_2 t2 ON t2.k = t1.k JOIN u335w_3 t3 ON t3.k = t1.k JOIN u335w_4 t4 ON t4.k = t1.k JOIN u335w_5 t5 ON t5.k = t1.k JOIN u335w_6 t6 ON t6.k = t1.k JOIN u335w_7 t7 ON t7.k = t1.k JOIN u335w_8 t8 ON t8.k = t1.k JOIN u335w_9 t9 ON t9.k = t1.k JOIN u335w_10 t10 ON t10.k = t1.k JOIN u335w_11 t11 ON t11.k = t1.k JOIN u335w_12 t12 ON t12.k = t1.k JOIN u335w_13 t13 ON t13.k = t1.k JOIN u335w_14 t14 ON t14.k = t1.k JOIN u335w_15 t15 ON t15.k = t1.k JOIN u335w_16 t16 ON t16.k = t1.k
+WHERE NOT EXISTS (SELECT 1 FROM u335w_r r WHERE r.k = t1.k)
+UNION ALL SELECT 0;
+
+statement ok
+CREATE VIEW u335w_v_expected AS
+SELECT t1.k FROM u335w_1 t1 JOIN u335w_2 t2 ON t2.k = t1.k JOIN u335w_3 t3 ON t3.k = t1.k JOIN u335w_4 t4 ON t4.k = t1.k JOIN u335w_5 t5 ON t5.k = t1.k JOIN u335w_6 t6 ON t6.k = t1.k JOIN u335w_7 t7 ON t7.k = t1.k JOIN u335w_8 t8 ON t8.k = t1.k JOIN u335w_9 t9 ON t9.k = t1.k JOIN u335w_10 t10 ON t10.k = t1.k JOIN u335w_11 t11 ON t11.k = t1.k JOIN u335w_12 t12 ON t12.k = t1.k JOIN u335w_13 t13 ON t13.k = t1.k JOIN u335w_14 t14 ON t14.k = t1.k JOIN u335w_15 t15 ON t15.k = t1.k JOIN u335w_16 t16 ON t16.k = t1.k
+WHERE NOT EXISTS (SELECT 1 FROM u335w_r r WHERE r.k = t1.k)
+UNION ALL SELECT 0;
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335w_v EXCEPT ALL FROM u335w_v_expected)),
+       (SELECT count(*) FROM (FROM u335w_v_expected EXCEPT ALL FROM u335w_v));
+----
+0	0
+
+statement ok
+INSERT INTO u335w_r VALUES (3), (1);
+DELETE FROM u335w_r WHERE k = 2;
+INSERT INTO u335w_1 VALUES (2);
+UPDATE u335w_16 SET k = 4 WHERE k = 1;
+DELETE FROM u335w_8 WHERE k = 3;
+
+statement ok
+PRAGMA refresh('u335w_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335w_v EXCEPT ALL FROM u335w_v_expected)),
+       (SELECT count(*) FROM (FROM u335w_v_expected EXCEPT ALL FROM u335w_v));
+----
+0	0
