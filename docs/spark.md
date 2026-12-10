@@ -148,7 +148,7 @@ SELECT sql FROM openivm_compile_with_facts('tagged', '{"target_dialect":"spark",
 - The private Spark bridge sets `openivm_spark_schema_only` on its planning session so
   CREATE binds empty backing and auxiliary schemas even for queries that can produce rows
   from empty inputs. Spark performs the initial load from the archived query.
-- With the setting off, binding a marker fails with
+- With `openivm_spark_expression_markers` off, binding a marker fails with
   `Spark expression markers are restricted to compiler-only use`.
 - For classification the marker counts as deterministic. Views that use it in projections,
   filters, `HAVING`, or window partition and order keys keep the same refresh type they would

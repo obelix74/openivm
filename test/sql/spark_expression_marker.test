@@ -89,6 +89,24 @@ WHERE refresh_type_name = 'SIMPLE_PROJECTION'
 ----
 true
 
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection',
+    '{"target_dialect":"spark","compile_only":true,"assume_insert_only":true}')
+WHERE starts_with(sql, 'INSERT INTO memory.main.openivm_data_')
+  AND contains(sql, 'SELECT `payload__entry$id_`')
+  AND NOT contains(sql, '"payload__entry$id_"');
+----
+true
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'v.`payload__entry$id_` AS `payload__entry$id_`')
+  AND contains(sql, 'PARTITION BY `payload__entry$id_`')
+  AND NOT contains(sql, '"payload__entry$id_"');
+----
+true
+
 statement ok
 CREATE MATERIALIZED VIEW spark_quoted_aggregate AS SELECT SUM(`amount$usd`) FROM spark_quoted_source;
 
@@ -98,11 +116,45 @@ WHERE table_name = 'spark_quoted_aggregate' AND column_name = 'sum_amount$usd';
 ----
 1
 
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_aggregate',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'SUM(openivm_multiplicity * `sum_amount$usd`) AS `d_sum_amount$usd`')
+  AND contains(sql, '`sum_amount$usd` = ')
+  AND contains(sql, 'COALESCE(`sum_amount$usd`, 0)')
+  AND contains(sql, '(SELECT `d_sum_amount$usd` FROM openivm_delta)')
+  AND NOT contains(sql, '"sum_amount$usd"')
+  AND NOT contains(sql, '"d_sum_amount$usd"');
+----
+true
+
 statement ok
 CREATE TABLE spark_key_input (id INTEGER, k INTEGER);
 
 statement ok
 INSERT INTO spark_key_input VALUES (1, 10), (2, 20), (3, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_group AS
+SELECT k AS `k$id`, COUNT(id) AS n FROM spark_key_input GROUP BY k;
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE refresh_type_name = 'AGGREGATE_GROUP'
+  AND contains(sql, '(`k$id`, n,')
+  AND contains(sql, 'SELECT d.`k$id`, NULL')
+  AND regexp_matches(sql, 'd\.`k\$id` +<=> +m\.`k\$id`')
+  AND NOT contains(sql, '"k$id"');
+----
+true
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, '"k$id"');
+----
+0
 
 statement ok
 CREATE MATERIALIZED VIEW spark_window_key AS
@@ -138,6 +190,46 @@ SELECT COUNT(*) FROM (
     (SELECT * FROM spark_window_key EXCEPT ALL SELECT * FROM expected)
     UNION ALL
     (SELECT * FROM expected EXCEPT ALL SELECT * FROM spark_window_key)
+) difference;
+----
+0
+
+statement ok
+CREATE TABLE spark_preserved (id INTEGER NOT NULL);
+CREATE TABLE spark_nullable (id INTEGER, preserved_id INTEGER);
+INSERT INTO spark_preserved VALUES (1);
+INSERT INTO spark_nullable VALUES (1, 1);
+SET openivm_left_join_merge = true;
+SET openivm_input_dialect = 'spark';
+CREATE MATERIALIZED VIEW spark_quoted_left_join AS
+SELECT l.id, COUNT(l.id) AS `n$id`, COUNT(r.id) AS matches
+FROM spark_preserved l LEFT JOIN spark_nullable r ON l.id = r.preserved_id
+GROUP BY l.id;
+RESET openivm_input_dialect;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name = 'spark_quoted_left_join' AND type = 0;
+----
+1
+
+statement ok
+INSERT INTO spark_preserved VALUES (1), (2);
+INSERT INTO spark_nullable VALUES (2, 1);
+UPDATE spark_nullable SET preserved_id = 2 WHERE id = 2;
+DELETE FROM spark_nullable WHERE id = 1;
+PRAGMA refresh('spark_quoted_left_join');
+RESET openivm_left_join_merge;
+
+query I
+WITH expected AS (
+    SELECT l.id, COUNT(l.id) AS "n$id", COUNT(r.id) AS matches
+    FROM spark_preserved l LEFT JOIN spark_nullable r ON l.id = r.preserved_id
+    GROUP BY l.id
+)
+SELECT COUNT(*) FROM (
+    (SELECT * FROM spark_quoted_left_join EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM spark_quoted_left_join)
 ) difference;
 ----
 0

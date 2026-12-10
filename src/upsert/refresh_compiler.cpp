@@ -1575,12 +1575,13 @@ const string &IndexedStateColumn(const vector<string> &columns, const string &st
 	return columns[index];
 }
 
-static unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix) {
+static unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
+                                                               SqlDialect dialect) {
 	unordered_map<string, string> result;
 	for (auto &column : columns) {
 		if (StringUtil::StartsWith(column, prefix)) {
-			result[SqlUtils::QuoteIdentifier(IndexedStateColumn(columns, column, prefix))] =
-			    SqlUtils::QuoteIdentifier(column);
+			result[SqlUtils::QuoteIdentifier(IndexedStateColumn(columns, column, prefix), dialect)] =
+			    SqlUtils::QuoteIdentifier(column, dialect);
 		}
 	}
 	return result;
@@ -1683,7 +1684,7 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 	vector<string> flips;
 	vector<string> assignments;
 	for (auto &key : keys) {
-		auto quoted_key = SqlUtils::QuoteIdentifier(key);
+		auto quoted_key = SqlUtils::QuoteIdentifier(key, dialect);
 		auto count = group_sign_counts.find(quoted_key);
 		if (count == group_sign_counts.end()) {
 			assignments.push_back(quoted_key + " = " + quoted_key);
@@ -1695,8 +1696,8 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 		auto &negative = count->second;
 		auto is_negative = SqlUtils::NegativeZeroSQL(quoted_key, dialect);
 		auto flip = "(" + quoted_key + " = 0 AND CASE WHEN " + negative + " = 0 THEN " + is_negative + " ELSE " +
-		            negative + " = " + SqlUtils::QuoteIdentifier(group_count_column) + " AND NOT " + is_negative +
-		            " END)";
+		            negative + " = " + SqlUtils::QuoteIdentifier(group_count_column, dialect) + " AND NOT " +
+		            is_negative + " END)";
 		assignments.push_back(quoted_key + " = CASE WHEN " + flip + " THEN -" + quoted_key + " ELSE " + quoted_key +
 		                      " END");
 		flips.push_back(flip);
@@ -1710,7 +1711,7 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 	OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] maintaining zero signs of %zu floating keys\n", flips.size());
 	return "UPDATE " + data_table + " AS openivm_target SET " + StringUtil::Join(assignments, ", ") + " WHERE (" +
 	       StringUtil::Join(flips, " OR ") + ") AND EXISTS (SELECT 1 FROM " + delta_rows + " AND " +
-	       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_target.", "openivm_touched.") + ");\n";
+	       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_target.", "openivm_touched.", dialect) + ");\n";
 }
 
 string CompileAggregateGroups(const string &view_name, const vector<string> &column_names,
@@ -1748,7 +1749,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		}
 	}
 	auto group_key = [&](const string &column, const string &prefix) {
-		auto value = prefix + SqlUtils::QuoteIdentifier(column);
+		auto value = prefix + SqlUtils::QuoteIdentifier(column, options.dialect);
 		auto bound = std::find_if(collated_keys.begin(), collated_keys.end(),
 		                          [&](const auto &entry) { return StringUtil::CIEquals(column, entry.first); });
 		return bound == collated_keys.end() ? value : options.row_identity.CollatedKeySQL(value, bound->second);
@@ -1762,7 +1763,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	const auto group_keys =
 	    StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) { return group_key(column, ""); });
 	const auto projected_keys = StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) {
-		auto quoted = SqlUtils::QuoteIdentifier(column);
+		auto quoted = SqlUtils::QuoteIdentifier(column, options.dialect);
 		auto key = group_key(column, "");
 		return key == quoted ? quoted : key + " AS " + quoted;
 	});
@@ -1775,7 +1776,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	                                      !options.derived_output_expressions.empty() && (!has_minmax || insert_only);
 	if (use_derived_output_merge) {
 		for (auto &entry : options.derived_output_expressions) {
-			quoted_derived_output_expressions[SqlUtils::QuoteIdentifier(entry.first)] = entry.second;
+			quoted_derived_output_expressions[SqlUtils::QuoteIdentifier(entry.first, options.dialect)] = entry.second;
 		}
 		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] insert-only derived-output MERGE for '%s' (%zu outputs)\n",
 		                    view_name.c_str(), quoted_derived_output_expressions.size());
@@ -1786,7 +1787,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	for (size_t i = 0; i < column_names.size(); i++) {
 		const auto &column = column_names[i];
 		if (keys_set.find(column) == keys_set.end() && column != string(openivm::MULTIPLICITY_COL)) {
-			string quoted_column = SqlUtils::QuoteIdentifier(column);
+			string quoted_column = SqlUtils::QuoteIdentifier(column, options.dialect);
 			aggregates.push_back(quoted_column);
 			aggregate_raw_names[quoted_column] = column;
 			if (i < options.column_types.size() && !options.column_types[i].IsNumeric() &&
@@ -1811,7 +1812,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	}
 
 	auto decomp = DetectDerivedAggColumns(aggregates);
-	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX);
+	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX, options.dialect);
 
 	// Detect AVG/STDDEV-derived columns that can't be maintained incrementally.
 	//
@@ -1834,7 +1835,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	unordered_set<string> aggregate_set(aggregates.begin(), aggregates.end());
 	bool has_orphan_derived = false;
 	for (auto &alias : decomp.derived_cols) {
-		if (!aggregate_set.count(SqlUtils::QuoteIdentifier(alias)) && !aggregate_set.count(alias)) {
+		if (!aggregate_set.count(SqlUtils::QuoteIdentifier(alias, options.dialect)) && !aggregate_set.count(alias)) {
 			has_orphan_derived = true;
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Orphan derived alias '%s' → group-recompute\n",
 			                    alias.c_str());
@@ -1939,7 +1940,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		if (use_derived_output_merge) {
 			unordered_set<string> bound_outputs;
 			for (auto &input : options.aggregate_inputs) {
-				bound_outputs.insert(SqlUtils::QuoteIdentifier(input.output_column));
+				bound_outputs.insert(SqlUtils::QuoteIdentifier(input.output_column, options.dialect));
 			}
 			all_outputs_bound = std::all_of(aggregates.begin(), aggregates.end(), [&](const string &column) {
 				return bound_outputs.count(column) || decomp.derived_cols.count(column) ||
@@ -1982,7 +1983,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	unordered_map<string, string> col_agg_type;
 	if (options.derived_output_expressions_complete && !options.aggregate_inputs.empty()) {
 		for (auto &input : options.aggregate_inputs) {
-			col_agg_type[SqlUtils::QuoteIdentifier(input.output_column)] = input.aggregate_type;
+			col_agg_type[SqlUtils::QuoteIdentifier(input.output_column, options.dialect)] = input.aggregate_type;
 		}
 	} else if (!aggregate_types.empty()) {
 		idx_t type_idx = 0;
@@ -2033,7 +2034,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			group_count_column = count_column;
 		}
 	}
-	auto group_sign_counts = DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
+	auto group_sign_counts =
+	    DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX, options.dialect);
 	// Insertions only add support, so an insert-only refresh never flips a stored zero key.
 	string sign_fixup;
 	if (!insert_only) {
@@ -2159,8 +2161,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	unordered_map<string, string> updated_column_expressions;
 	unordered_map<string, string> inserted_column_expressions;
 	for (auto &key : keys) {
-		updated_column_expressions[key] = "d." + SqlUtils::QuoteIdentifier(key);
-		inserted_column_expressions[key] = "d." + SqlUtils::QuoteIdentifier(key);
+		updated_column_expressions[key] = "d." + SqlUtils::QuoteIdentifier(key, options.dialect);
+		inserted_column_expressions[key] = "d." + SqlUtils::QuoteIdentifier(key, options.dialect);
 	}
 	for (auto &column : aggregates) {
 		if (quoted_derived_output_expressions.count(column)) {
@@ -2208,7 +2210,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 
 	string group_count = group_count_column.empty() ? "" : updated_column_expressions.at(group_count_column);
 	for (auto &key : keys) {
-		auto quoted_key = SqlUtils::QuoteIdentifier(key);
+		auto quoted_key = SqlUtils::QuoteIdentifier(key, options.dialect);
 		auto count = group_sign_counts.find(quoted_key);
 		if (count != group_sign_counts.end()) {
 			// Derived outputs observe the representative the sign fix-up stores.
@@ -2221,7 +2223,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	vector<string> floating_states;
 	for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {
 		auto &name = column_names[i];
-		auto column = SqlUtils::QuoteIdentifier(name);
+		auto column = SqlUtils::QuoteIdentifier(name, options.dialect);
 		auto aggregate = col_agg_type.find(column);
 		bool extremum = aggregate != col_agg_type.end() && (aggregate->second == "min" || aggregate->second == "max");
 		if (options.column_types[i].IsFloating() && !keys_set.count(name) &&
@@ -2317,7 +2319,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			insert_vals += inserted_column_expressions.at(raw_column);
 		}
 	}
-	string insert_cols = SqlUtils::JoinQuotedColumns(keys) + ", " + StringUtil::Join(aggregates, ", ");
+	string insert_cols = SqlUtils::JoinQuotedColumns(keys, options.dialect) + ", " + StringUtil::Join(aggregates, ", ");
 
 	if (has_match_count) {
 		// Larson & Zhou LEFT JOIN MERGE: single WHEN MATCHED with CASE WHEN expressions.
@@ -2356,7 +2358,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			// so the agg_type test alone never caught it and it fell through to the gated branch, which
 			// zeroes it on a >0 -> 0 match transition. It counts LEFT JOIN OUTPUT rows, so the
 			// NULL-padded row keeps it at 1 and it must follow the left side.
-			if (agg_type == "count_star" || col == string(openivm::COUNT_STAR_COL) || is_preserved_side(col)) {
+			if (agg_type == "count_star" || col == string(openivm::COUNT_STAR_COL) ||
+			    is_preserved_side(aggregate_raw_names.at(col))) {
 				// count_star and preserved/left-side COUNT columns are left-side-driven: a right-side
 				// match_count transition must NOT zero them. Always apply the normal aggregate update.
 				update_set += col + " = " + BuildUpdatedAggregateColumn(col);
@@ -2461,7 +2464,9 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		                      count_star_anchor + ", 0) = 0 THEN DELETE";
 		insert_condition = " AND COALESCE(d." + count_star_anchor + ", 0) <> 0";
 	}
-	string key_insert_values = SqlUtils::JoinQualifiedQuotedColumns(keys, "d");
+	auto key_insert_values = StringUtil::Join(keys, keys.size(), ", ", [&](const string &key) {
+		return "d." + SqlUtils::QuoteIdentifier(key, options.dialect);
+	});
 	unordered_map<string, string> repaired_outputs;
 	if (!floating_states.empty() && !quoted_derived_output_expressions.empty()) {
 		unordered_map<string, string> inputs;
@@ -2600,7 +2605,7 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
 	auto decomp = DetectDerivedAggColumns(column_names);
-	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX);
+	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX, dialect);
 	auto &d_derived = decomp.derived_cols;
 	auto &d_sum = decomp.sum_cols;
 	auto &d_sum_sq = decomp.sum_sq_cols;
@@ -2621,8 +2626,8 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 		if (raw_col == mul || d_derived.count(raw_col) || derived_columns.count(raw_col)) {
 			continue; // skip multiplicity and derived columns (AVG, STDDEV, VARIANCE)
 		}
-		string column = SqlUtils::QuoteIdentifier(raw_col);
-		string delta_column = SqlUtils::QuoteIdentifier("d_" + raw_col);
+		string column = SqlUtils::QuoteIdentifier(raw_col, dialect);
+		string delta_column = SqlUtils::QuoteIdentifier("d_" + raw_col, dialect);
 		if (!first) {
 			cte += ",\n    ";
 			update_set += ",\n  ";
@@ -2662,29 +2667,30 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	// Recompute derived columns (AVG, STDDEV/VARIANCE) from updated hidden columns
 	for (auto &entry : d_sum) {
 		auto &alias = entry.first;
-		auto &sum_col = entry.second;
+		auto sum_col = SqlUtils::QuoteIdentifier(entry.second, dialect);
 		if (!d_derived.count(alias) || derived_columns.count(alias) ||
 		    std::find(column_names.begin(), column_names.end(), alias) == column_names.end()) {
 			continue;
 		}
-		string count_col = d_count[alias];
+		string count_col = SqlUtils::QuoteIdentifier(d_count[alias], dialect);
 		string formula;
 		if (d_sum_sq.count(alias)) {
 			// STDDEV/VARIANCE: recompute from sum, sum_sq, count
-			formula =
-			    BuildGuardedVarianceFormula(sum_col, d_sum_sq.at(alias), count_col, decomp.variance_kinds.at(alias));
+			formula = BuildGuardedVarianceFormula(sum_col, SqlUtils::QuoteIdentifier(d_sum_sq.at(alias), dialect),
+			                                      count_col, decomp.variance_kinds.at(alias));
 		} else {
 			// AVG: recompute from sum/count
 			formula = BuildAvgFormula(sum_col, count_col);
 		}
-		result += "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias) + " = " + formula + ";\n";
+		result +=
+		    "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias, dialect) + " = " + formula + ";\n";
 	}
 	if (!derived_columns.empty()) {
 		vector<string> assignments;
 		for (auto &output : derived_outputs.outputs) {
 			auto expression =
 			    render_derived_output ? render_derived_output(output.expression_sql, {}) : output.expression_sql;
-			assignments.push_back(SqlUtils::QuoteIdentifier(output.output_column) + " = " + expression);
+			assignments.push_back(SqlUtils::QuoteIdentifier(output.output_column, dialect) + " = " + expression);
 		}
 		result += "UPDATE " + data_table + " SET " + StringUtil::Join(assignments, ", ") + ";\n";
 		OPENIVM_DEBUG_PRINT("[CompileSimpleAggregates] Finalized %zu derived outputs from updated state\n",
@@ -2717,9 +2723,9 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		                            "user-visible columns",
 		                            data_table, delta_view);
 	}
-	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
+	string select_columns = SqlUtils::JoinQuotedColumns(data_columns, identity.dialect);
 	auto insert_target = name_insert_columns ? data_table + " (" + select_columns + ")" : data_table;
-	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
+	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v", identity.dialect);
 
 	if (insert_only) {
 		// Insert-only fast path: append projected delta rows directly. Do not run the signed net
@@ -2746,7 +2752,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		if (column_names[index] == mul) {
 			continue;
 		}
-		auto column = SqlUtils::QuoteIdentifier(column_names[index]);
+		auto column = SqlUtils::QuoteIdentifier(column_names[index], identity.dialect);
 		const auto &type = column_types[index];
 		if (native && type.id() == LogicalTypeId::VARCHAR &&
 		    SqlUtils::ContainsCollatedString(type, identity.collation)) {

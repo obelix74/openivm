@@ -1095,8 +1095,17 @@ vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
 	return result;
 }
 
+string SqlUtils::QuoteIdentifier(const string &name, SqlDialect dialect) {
+	auto quoted = QuoteIdentifier(name);
+	return dialect == SqlDialect::SPARK && quoted != name ? DialectQuoteIdent(name, dialect) : quoted;
+}
+
 string SqlUtils::JoinQuotedColumns(const vector<string> &columns) {
-	return JoinEach(columns, ", ", [](const string &column) { return QuoteIdentifier(column); });
+	return JoinQuotedColumns(columns, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &column) { return QuoteIdentifier(column, dialect); });
 }
 
 string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias) {
@@ -1104,8 +1113,12 @@ string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const
 }
 
 string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias) {
+	return JoinQualifiedAliasedColumns(columns, alias, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
 	return JoinEach(columns, ", ", [&](const string &c) {
-		auto column = QuoteIdentifier(c);
+		auto column = QuoteIdentifier(c, dialect);
 		return alias + "." + column + " AS " + column;
 	});
 }
@@ -1161,8 +1174,13 @@ string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string 
 
 string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
                                            const string &right_prefix) {
+	return BuildNullSafeKeyPredicate(columns, left_prefix, right_prefix, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
+                                           const string &right_prefix, SqlDialect dialect) {
 	return JoinEach(columns, " AND ", [&](const string &c) {
-		auto column = QuoteIdentifier(c);
+		auto column = QuoteIdentifier(c, dialect);
 		return left_prefix + column + " IS NOT DISTINCT FROM " + right_prefix + column;
 	});
 }

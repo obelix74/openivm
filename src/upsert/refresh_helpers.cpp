@@ -798,11 +798,14 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 		return "";
 	}
 
-	string col_list = SqlUtils::JoinQuotedColumns(column_names);
+	auto quote = [&](const string &name) {
+		return SqlUtils::QuoteIdentifier(name, identity.dialect);
+	};
+	string col_list = SqlUtils::JoinQuotedColumns(column_names, identity.dialect);
 	// Collation-equal strings group by their bytes instead (RowIdentity).
 	auto types = identity.TypesOf(column_names);
-	string data_select = identity.GroupedSelect(column_names, types);
-	string group_by = identity.KeyList(column_names, types);
+	string data_select = identity.GroupedSelect(column_names, types, "", quote);
+	string group_by = identity.KeyList(column_names, types, "", quote);
 
 	string where_clause = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string temp_name = string(openivm::TEMP_TABLE_PREFIX) + "compact_" + view_name;

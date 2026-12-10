@@ -2353,11 +2353,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
 		string raw_refresh_sql;
 		// The delta rows are written by position; name the internal delta table and its columns.
-		auto insert_columns = StringUtil::Join(column_names, column_names.size(), ", ", [&](const string &column) {
-			auto name = SqlUtils::QuoteIdentifier(column);
-			return name != column && target_dialect == SqlDialect::SPARK ? DialectQuoteIdent(column, target_dialect)
-			                                                             : name;
-		});
+		auto insert_columns = SqlUtils::JoinQuotedColumns(column_names, target_dialect);
 		string delta_insert_target = delta_view_name + " (" + insert_columns + ")";
 		if (IsEmptyDeltaPlan(plan.get())) {
 			raw_refresh_sql = BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, target_dialect);
@@ -2426,18 +2422,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				auto key_rows = [&](const string &weight) {
 					vector<string> values;
 					for (auto &col : column_names) {
-						values.push_back(keys_set.count(col)                ? "d." + col
+						values.push_back(keys_set.count(col) ? "d." + SqlUtils::QuoteIdentifier(col, target_dialect)
 						                 : col == openivm::MULTIPLICITY_COL ? weight
 						                                                    : "NULL");
 					}
 					return StringUtil::Join(values, ", ");
 				};
-				string insert_into =
-				    "INSERT INTO " + delta_view_name + " (" + StringUtil::Join(column_names, ", ") + ") SELECT ";
+				string insert_into = "INSERT INTO " + delta_insert_target + " SELECT ";
 				string mul = "d." + string(openivm::MULTIPLICITY_COL);
 				string ts_predicate = delta_ts_filter.empty() ? "" : " AND d." + delta_ts_filter;
 				string group_exists = " AND EXISTS (SELECT 1 FROM " + data_table + " m WHERE " +
-				                      SqlUtils::BuildNullSafeMatch(group_cols, "d", "m");
+				                      SqlUtils::BuildNullSafeKeyPredicate(group_cols, "d.", "m.", target_dialect);
 				companion_query = insert_into + key_rows("-1") + " FROM " + delta_view_name + " d WHERE " + mul +
 				                  " > 0" + ts_predicate + group_exists + ");\n";
 				if (std::find(column_names.begin(), column_names.end(), openivm::COUNT_STAR_COL) !=
