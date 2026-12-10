@@ -104,6 +104,7 @@ struct CreateMVPlanFacts {
 	bool has_unsupported_set_operation = false;
 	bool has_pivot = false;
 	bool has_filter_above_aggregate = false;
+	bool has_group_key_from_aggregate = false;
 	bool has_cardinality_changing_filter = false;
 	bool has_hidden_minmax_having_column = false;
 	bool has_computed_minmax_aggregate_projection = false;
