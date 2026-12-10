@@ -166,12 +166,10 @@ struct CompileWithFactsGlobalState : public GlobalTableFunctionState {
 };
 
 // Pushes each top-level statement of a SQL fragment, tagged with `kind`, into the bind result.
-// Splitting reads DuckDB quoting, so Spark literal escaping happens per statement afterwards.
 static void PushBucket(CompileWithFactsBindData &bd, const string &kind, const string &sql_block, SqlDialect dialect) {
-	for (auto &statement : SqlUtils::SplitSQLStatements(sql_block)) {
+	for (auto &statement : SqlUtils::SplitSQLStatements(sql_block, dialect)) {
 		bd.stmt_kinds.push_back(kind);
-		bd.stmt_sqls.push_back(
-		    (dialect == SqlDialect::SPARK ? SqlUtils::SparkStringLiteralsSQL(statement) : statement) + ";");
+		bd.stmt_sqls.push_back(statement + ";");
 	}
 }
 

@@ -31,6 +31,8 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/peg/keyword_helper/duckdb_keyword_helper.hpp"
+#include "duckdb/parser/peg/tokenizer/highlight_tokenizer.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "lpts_sql_scanner.hpp"
 
@@ -884,64 +886,49 @@ unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 	return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 }
 
-vector<string> SqlUtils::SplitSQLStatements(const string &sql) {
+namespace {
+
+class SQLDialectTokenizer : public Tokenizer {
+public:
+	explicit SQLDialectTokenizer(SqlDialect dialect) : Tokenizer(DuckDBKeywordHelper::Instance()), dialect(dialect) {
+	}
+
+protected:
+	bool BackslashEscapesStringLiterals() const override {
+		return DialectUsesBackslashStringEscapes(dialect);
+	}
+
+private:
+	SqlDialect dialect;
+};
+
+} // namespace
+
+vector<MatcherToken> SqlUtils::TokenizeSQL(const string &sql, SqlDialect dialect) {
+	HighlightTokenizerBehavior behavior(sql);
+	SQLDialectTokenizer(dialect).TokenizeInput(behavior);
+	behavior.tokens.pop_back(); // End of input.
+	return std::move(behavior.tokens);
+}
+
+vector<string> SqlUtils::SplitSQLStatements(const string &sql, SqlDialect dialect) {
 	vector<string> statements;
 	idx_t start = 0;
-	// Match DuckDB's own statement splitting, including dollar-quoted strings
-	// and nested comments, rather than maintaining a second SQL lexer.
-	for (auto &token : Parser::Tokenize(sql)) {
-		if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR || sql[token.start] != ';') {
+	for (auto &token : TokenizeSQL(sql, dialect)) {
+		if (token.type != TokenType::TERMINATOR) {
 			continue;
 		}
-		auto statement = TrimSQLFragment(sql.substr(start, token.start - start));
+		auto statement = TrimSQLFragment(sql.substr(start, token.offset - start));
 		if (!statement.empty()) {
 			statements.push_back(std::move(statement));
 		}
-		start = token.start + 1;
+		start = token.offset + 1;
 	}
 	auto statement = TrimSQLFragment(sql.substr(start));
 	if (!statement.empty()) {
 		statements.push_back(std::move(statement));
 	}
 	return statements;
-}
-
-string SqlUtils::SparkStringLiteralsSQL(const string &sql) {
-	// Spark lexes '' inside a literal as two adjacent literals and treats backslash as an escape character.
-	auto tokens = Parser::Tokenize(sql);
-	string result;
-	result.reserve(sql.size());
-	idx_t cursor = 0;
-	for (idx_t i = 0; i < tokens.size(); i++) {
-		if (tokens[i].type != SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT || sql[tokens[i].start] != '\'') {
-			continue;
-		}
-		auto start = tokens[i].start;
-		auto end = i + 1 < tokens.size() ? tokens[i + 1].start : sql.size();
-		while (end > start + 1 && sql[end - 1] != '\'') {
-			end--;
-		}
-		if (end <= start + 1) {
-			continue;
-		}
-		result.append(sql, cursor, start - cursor);
-		result += '\'';
-		for (idx_t pos = start + 1; pos + 1 < end; pos++) {
-			if (sql[pos] == '\'') {
-				// DuckDB doubles an embedded quote; the lexer guarantees its partner follows.
-				result += "\\'";
-				pos++;
-			} else if (sql[pos] == '\\') {
-				result += "\\\\";
-			} else {
-				result += sql[pos];
-			}
-		}
-		result += '\'';
-		cursor = end;
-	}
-	result.append(sql, cursor, sql.size() - cursor);
-	return result;
 }
 
 string SqlUtils::SQLStatementPreview(const string &statement) {
