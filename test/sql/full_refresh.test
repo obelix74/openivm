@@ -363,3 +363,68 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# ============================================================
+# Issue #335: every FULL_REFRESH view records why it is not incremental
+# ============================================================
+
+statement ok
+CREATE TABLE why_a (a INT, b INT);
+
+statement ok
+CREATE TABLE why_b (a INT, c INT);
+
+statement ok
+INSERT INTO why_a VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO why_b VALUES (2, 200), (3, 300);
+
+statement ok
+CREATE MATERIALIZED VIEW why_random AS SELECT a, random() AS r FROM why_a;
+
+statement ok
+CREATE MATERIALIZED VIEW why_intersect AS SELECT a FROM why_a INTERSECT SELECT a FROM why_b;
+
+statement ok
+CREATE MATERIALIZED VIEW why_limit AS SELECT a FROM why_a LIMIT 3;
+
+statement ok
+CREATE MATERIALIZED VIEW why_semi_union AS
+SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a);
+
+statement ok
+CREATE MATERIALIZED VIEW why_incremental AS SELECT a, b FROM why_a;
+
+query IIT
+SELECT view_sql_name, type, full_refresh_reason FROM openivm_views WHERE view_sql_name LIKE 'why_%' ORDER BY 1;
+----
+why_incremental	2	NULL
+why_intersect	3	INTERSECT or EXCEPT
+why_limit	3	LIMIT without ORDER BY
+why_random	3	non-deterministic expression random()
+why_semi_union	3	a semi/anti join (EXISTS, IN, NOT EXISTS) in a shape semi/anti maintenance does not cover
+
+statement ok
+INSERT INTO why_a VALUES (3, 30);
+
+statement ok
+DELETE FROM why_b WHERE a = 2;
+
+statement ok
+PRAGMA refresh('why_intersect');
+
+statement ok
+PRAGMA refresh('why_semi_union');
+
+query II
+SELECT (SELECT count(*) FROM (FROM why_intersect EXCEPT ALL (SELECT a FROM why_a INTERSECT SELECT a FROM why_b))),
+       (SELECT count(*) FROM ((SELECT a FROM why_a INTERSECT SELECT a FROM why_b) EXCEPT ALL FROM why_intersect));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM why_semi_union EXCEPT ALL (SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)))),
+       (SELECT count(*) FROM ((SELECT a FROM why_a UNION ALL SELECT a FROM why_b WHERE EXISTS (SELECT 1 FROM why_a WHERE why_a.a = why_b.a)) EXCEPT ALL FROM why_semi_union));
+----
+0	0

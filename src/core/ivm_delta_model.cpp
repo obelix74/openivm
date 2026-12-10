@@ -257,6 +257,7 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 		           (!has_lineage || AsofWindowPartitionReadsRightSideDirectly(direct_lineage_ops, facts) ||
 		            !WindowLineageCoversAllSources(model.window_lineage.ops, facts))) {
 			model.type = RefreshType::FULL_REFRESH;
+			model.full_refresh_reason = "a window over an ASOF join whose partitions do not trace to every source";
 			model.window_lineage = RefreshMetadata::WindowPartitionLineage();
 		}
 		return;

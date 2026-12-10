@@ -778,7 +778,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog);
 	if (has_query_dependent_binding) {
-		facts.analysis.incremental_compatible = false;
+		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");
 	}
 	unordered_set<string> table_names;
@@ -1334,7 +1334,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			auto clear_full_refresh_plan =
 			    metadata.GetFullRefreshPlan(view_name).IsNull() ? "" : ", full_refresh_plan = NULL";
 			return finish_reclassification(", type = " + to_string(int(refresh_type)) +
-			                               ", reclassification_query = NULL, lineage_json = " +
+			                               ", reclassification_query = NULL, full_refresh_reason = NULL, "
+			                               "lineage_json = " +
 			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
@@ -1369,14 +1370,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
 
-	if (view_model.warn_unsupported_incremental) {
+	if (refresh_type == RefreshType::FULL_REFRESH) {
+		D_ASSERT(!view_model.full_refresh_reason.empty());
 		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' uses constructs not supported for incremental maintenance. "
-		               "Full refresh will be used.");
-	}
-	if (view_model.warn_unrecognized_pattern) {
-		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' has an unrecognized query pattern. Full refresh will be used.");
+		               "' uses constructs not supported for incremental maintenance (" +
+		               view_model.full_refresh_reason + "). Full refresh will be used.");
 	}
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
@@ -1702,7 +1700,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan) "
+	    "full_refresh_plan, full_refresh_reason) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1718,9 +1716,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	         ? Value(original_view_query).ToSQLString()
 	         : "null") +
 	    ", " +
-	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString()
-	                                                      : "null") +
-	    ", " + full_refresh_plan_sql + ")";
+	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
+	    ", " + full_refresh_plan_sql + ", " +
+	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
+	    ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);

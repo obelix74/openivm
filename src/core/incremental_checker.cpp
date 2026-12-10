@@ -397,7 +397,11 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 	auto *node = &op;
 	// Join predicates and sort keys are stored outside op.expressions.
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
-		result.incremental_compatible = result.incremental_compatible && !AnyExpression(*root, IsVolatileExpression);
+		if (AnyExpression(*root, IsVolatileExpression)) {
+			auto text = (*root)->ToString();
+			result.MarkIncompatible("non-deterministic expression " +
+			                        (text.size() > 80 ? text.substr(0, 77) + "..." : text));
+		}
 	});
 	switch (node->type) {
 	// Infrastructure nodes — always compatible, no metadata
@@ -426,7 +430,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 		result.found_projection = true;
 		if (std::any_of(node->expressions.begin(), node->expressions.end(),
 		                [&](auto &expr) { return AnyExpression(expr, IsNonFoldableUnnestExpression); })) {
-			result.incremental_compatible = false;
+			result.MarkIncompatible("UNNEST of a non-constant list");
 		}
 		break;
 
@@ -441,7 +445,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 		result.found_sample = true;
 		auto &sample = node->Cast<LogicalSample>();
 		if (!sample.sample_options || !sample.sample_options->seed.IsValid()) {
-			result.incremental_compatible = false;
+			result.MarkIncompatible("SAMPLE without a fixed seed");
 		}
 		break;
 	}
@@ -488,7 +492,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 			if (type != JoinType::INNER && type != JoinType::LEFT && type != JoinType::RIGHT &&
 			    type != JoinType::OUTER && type != JoinType::SEMI && type != JoinType::ANTI && type != JoinType::MARK &&
 			    type != JoinType::SINGLE) {
-				result.incremental_compatible = false;
+				result.MarkIncompatible(JoinTypeToString(type) + " join");
 			}
 			result.found_single_join |= type == JoinType::SINGLE;
 			result.found_semi_anti_join |= type == JoinType::SEMI || type == JoinType::ANTI || type == JoinType::MARK;
@@ -520,7 +524,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 				const bool supported_aggregate =
 				    supported.count(name) || (name == "first" && result.group_index.IsValid());
 				if (!supported_aggregate) {
-					result.incremental_compatible = false;
+					result.MarkIncompatible("aggregate " + name);
 				}
 				// COUNT(DISTINCT x) can't be summed from delta counts, but group-recompute
 				// (delete affected groups + re-insert from original query) is correct.
@@ -533,7 +537,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 					if (supported_aggregate) {
 						result.found_retained_aggregate_filter = true;
 					} else {
-						result.incremental_compatible = false;
+						result.MarkIncompatible("FILTER on aggregate " + name);
 					}
 				}
 				result.found_minmax |= name == "min" || name == "max" || name == "arg_min" || name == "arg_max";
@@ -619,7 +623,7 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 		// be emitted in the user-facing top-k view.
 		auto &top_n = node->Cast<LogicalTopN>();
 		if (!HasSimpleOrderBy(top_n.orders)) {
-			result.incremental_compatible = false; // non-column ORDER BY: fall through to FULL_REFRESH
+			result.MarkIncompatible("LIMIT ordered by a computed expression");
 		}
 		break;
 	}
@@ -630,14 +634,13 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 		// remains in the backing-table plan; maintaining only its current rows
 		// cannot refill the boundary after a deletion, so it requires full refresh.
 		if (node->children.empty() || node->children[0]->type != LogicalOperatorType::LOGICAL_ORDER_BY) {
-			result.incremental_compatible = false;
+			result.MarkIncompatible("LIMIT without ORDER BY");
 		}
 		break;
 	}
 
 	default:
-		// Unsupported operator type
-		result.incremental_compatible = false;
+		result.MarkIncompatible("operator " + LogicalOperatorToString(node->type));
 		break;
 	}
 }
@@ -655,7 +658,7 @@ static bool PlanAnalysis::*const TOPK_INPUT_LOCAL_FACTS[] = {
 void MergeTopKInputAnalysis(PlanAnalysis &result, const PlanAnalysis &input) {
 	// DISTINCT and join facts still reach the view: maintained DISTINCT selections (DISTINCT_INCREMENTAL) and join
 	// metadata depend on them. Unsupported constructs still make the view non-incremental.
-	result.incremental_compatible = result.incremental_compatible && input.incremental_compatible;
+	result.MergeCompatibility(input);
 	for (auto fact : NON_LOCAL_FACTS) {
 		result.*fact = result.*fact || input.*fact;
 	}
@@ -669,7 +672,7 @@ void MergeTopKInputAnalysis(PlanAnalysis &result, const PlanAnalysis &input) {
 
 void MergeMaterializedCteBodyAnalysis(PlanAnalysis &result, PlanAnalysis body) {
 	const bool outer_passthrough = !result.found_aggregation && !result.found_distinct && !result.found_join;
-	result.incremental_compatible = result.incremental_compatible && body.incremental_compatible;
+	result.MergeCompatibility(body);
 	for (auto fact : NON_LOCAL_FACTS) {
 		result.*fact = result.*fact || body.*fact;
 	}
