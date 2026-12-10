@@ -11,6 +11,7 @@ namespace duckdb {
 	X(SCAN_DELTA)                                                                                                      \
 	X(FILTER_LINEAR)                                                                                                   \
 	X(FILTER_HAVING_STRIP)                                                                                             \
+	X(FILTER_OUTER_JOIN_KEY_MARKER)                                                                                    \
 	X(PROJECTION_APPEND_MULTIPLICITY)                                                                                  \
 	X(AGGREGATE_GROUP_BY_MULTIPLICITY)                                                                                 \
 	X(JOIN_INCLUSION_EXCLUSION)                                                                                        \
