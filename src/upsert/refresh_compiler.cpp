@@ -1326,14 +1326,17 @@ static string AffectedGroupFilter(const string &affected_temp, const vector<stri
 static string BuildAffectedGroupCascadeSQL(const string &view_name, const string &data_table,
                                            const string &recompute_query, const string &affected_temp,
                                            const string &affected_subquery, const vector<string> &group_columns,
-                                           const string &catalog_prefix) {
+                                           const string &catalog_prefix, SqlDialect dialect = SqlDialect::DUCKDB) {
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp = SqlUtils::QuoteIdentifier("openivm_new_" + view_name);
-	return "CREATE OR REPLACE TEMP TABLE " + affected_temp + " AS\n" + affected_subquery + ";\n\n" +
+	auto affected = QualifySparkRefreshStage(affected_temp, data_table, dialect);
+	old_temp = QualifySparkRefreshStage(old_temp, data_table, dialect);
+	new_temp = QualifySparkRefreshStage(new_temp, data_table, dialect);
+	return BuildRefreshStageSQL(affected, affected_subquery, dialect) +
 	       BuildSnapshotDeltaRefreshSQL(data_table, recompute_query, delta_table, old_temp, new_temp,
-	                                    AffectedGroupFilter(affected_temp, group_columns)) +
-	       "DROP TABLE IF EXISTS " + affected_temp + ";\n";
+	                                    AffectedGroupFilter(affected, group_columns), false, dialect) +
+	       "DROP TABLE IF EXISTS " + affected + ";\n";
 }
 
 static string BuildAffectedGroupRecomputeSQL(const string &view_name, const string &data_table,
@@ -1409,7 +1412,7 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	string sql = BuildRefreshStageSQL(current_temp, view_query_sql, dialect);
 	if (emit_cascade_delta) {
 		sql += BuildAffectedGroupCascadeSQL(view_name, data_table, current_rows, affected_temp, changed_groups,
-		                                    group_columns, catalog_prefix);
+		                                    group_columns, catalog_prefix, dialect);
 	} else {
 		affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 		sql += BuildAffectedGroupRecomputeSQL(view_name, data_table, current_rows, changed_groups, affected_temp,
@@ -2078,10 +2081,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// for VARCHAR etc. regardless of whether the negative branch is reached.
 		// For MIN/MAX without non-summable cols, insert_only uses GREATEST/LEAST in
 		// the MERGE path below.
+		string rendered_recompute;
+		if (options.render_recompute_query) {
+			rendered_recompute =
+			    options.render_recompute_query(options.view_query_sql, SqlUtils::WithoutMultiplicity(column_names));
+		}
+		const auto &recompute_query = rendered_recompute.empty() ? options.view_query_sql : rendered_recompute;
 		if (options.use_current_diff_affected_keys && !options.view_query_sql.empty()) {
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] using current-diff affected keys for '%s'\n",
 			                    view_name.c_str());
-			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys,
+			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, recompute_query, keys,
 			                                         options.row_identity) +
 			       sign_fixup;
 		}
@@ -2112,7 +2121,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// The keyed upsert never rewrites a matched key, so it adopts the recomputed key sign; the
 		// delta-driven sign fix-up would keep the stored sign while the derived outputs change. Other
 		// dialects keep the delta-driven fix-up.
-		return BuildAffectedKeyRefreshSQL(data_table, options.view_query_sql, "  " + affected, "openivm_tgt",
+		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
 		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
@@ -2900,8 +2909,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const GroupRecomputeOutputOptions &output) {
 	auto dialect = identity.dialect;
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
-	D_ASSERT(!output.render_query ||
-	         (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS && !emit_cascade_delta));
+	D_ASSERT(!output.render_query || (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
+	                                  (!emit_cascade_delta || dialect == SqlDialect::SPARK)));
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than
@@ -3147,17 +3156,17 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// scoped view query twice.
 	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source deltas, cascade delta: %s\n",
 	                    group_columns.size(), delta_table_specs.size(), emit_cascade_delta ? "enabled" : "disabled");
+	if (output.render_query) {
+		recompute_query = output.render_query(recompute_query, output.data_columns);
+		affected_subquery = output.render_query(affected_subquery, group_columns);
+	}
 	if (!emit_cascade_delta) {
-		if (output.render_query) {
-			recompute_query = output.render_query(recompute_query, output.data_columns);
-			affected_subquery = output.render_query(affected_subquery, group_columns);
-		}
 		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
 		                                      affected_temp_table, group_columns, output, dialect);
 	}
 
 	return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table, affected_subquery,
-	                                    group_columns, catalog_prefix);
+	                                    group_columns, catalog_prefix, dialect);
 }
 
 } // namespace duckdb

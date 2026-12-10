@@ -588,7 +588,13 @@ statement ok
 CREATE TABLE fk (g DOUBLE, v INTEGER, w INTEGER);
 
 statement ok
-INSERT INTO fk VALUES (1.5, 1, 1), (2.5, 2, 2), (-0.0, 4, 4), (0.0, 5, 5);
+INSERT INTO fk VALUES (1.5, 1, 1), (2.5, 2, 2), ('-0.0'::DOUBLE, 4, 4), (0.0, 5, 5);
+
+query II
+SELECT count(*) FILTER (WHERE signbit(g)), count(*) FILTER (WHERE NOT signbit(g))
+FROM fk WHERE g = 0;
+----
+1	1
 
 statement ok
 CREATE MATERIALIZED VIEW fk_any AS SELECT g, any_value(v) AS a FROM fk GROUP BY g;
@@ -634,12 +640,37 @@ SELECT (SELECT count(*) FROM (SELECT g::VARCHAR, a FROM fk_amax EXCEPT ALL SELEC
 ----
 0	0
 
+# Spark receives a rendered recompute query and persistent stages for a forced cascade.
+foreach mv fk_any av_having av_scalar
+
+foreach cascade false true
+
+query II
+SELECT count(*) FILTER (WHERE contains(lower(sql), '"system".main.')
+                            OR contains(lower(sql), 'count_star(')
+                            OR contains(lower(sql), 'temp table')),
+       CAST(count(*) FILTER (WHERE contains(lower(sql), 'any_value(')) > 0 AS INTEGER)
+FROM openivm_compile_with_facts('{mv}', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":{cascade}}');
+----
+0	1
+
+endloop
+
+endloop
+
 statement ok
-INSERT INTO fk VALUES (1.5, 7, 0), (-0.0, 9, 9), (4.5, 6, 6);
+INSERT INTO fk VALUES (1.5, 7, 0), ('-0.0'::DOUBLE, 9, 9), (4.5, 6, 6);
 DELETE FROM fk WHERE v IN (2, 5);
 UPDATE fk SET v = 8 WHERE v = 1;
-UPDATE fk SET g = 0.0 WHERE v = 4;
+DELETE FROM fk WHERE v = 4;
+INSERT INTO fk VALUES ('0.0'::DOUBLE, 4, 4);
 DELETE FROM fk WHERE v = 6;
+
+query II
+SELECT count(*) FILTER (WHERE signbit(g)), count(*) FILTER (WHERE NOT signbit(g))
+FROM fk WHERE g = 0;
+----
+1	1
 
 statement ok
 PRAGMA refresh('fk_any');

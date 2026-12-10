@@ -35,6 +35,8 @@ struct GroupRecomputeDeltaSpec {
 	string source_key;
 };
 
+using GroupRecomputeQueryRenderer = std::function<string(const string &, const vector<string> &)>;
+
 struct GroupRecomputeOutputOptions {
 	// Read value-identity types from the existing storage when the data table is created in this refresh.
 	string identity_source;
@@ -42,7 +44,7 @@ struct GroupRecomputeOutputOptions {
 	vector<LogicalType> data_column_types;
 	bool indexed = false;
 	RefreshPublicationScope *publication_scope = nullptr;
-	std::function<string(const string &, const vector<string> &)> render_query;
+	GroupRecomputeQueryRenderer render_query;
 };
 
 struct WindowPartitionDeltaSpec {
@@ -84,6 +86,7 @@ struct AggregateGroupsOptions {
 	bool force_group_recompute = false;
 	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
 	AggregateRepairQueryRenderer render_repair_query;
+	GroupRecomputeQueryRenderer render_recompute_query;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 	RowIdentity row_identity;
 };
