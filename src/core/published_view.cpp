@@ -135,14 +135,21 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool private_connection, const RowIdentity &identity, const string &previous_rows) {
+                           bool direct_native_refresh, const RowIdentity &identity, const string &previous_rows) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
 	auto visible = prefix + quote(PublishedViewName(view_name));
 	auto delta_name = SqlUtils::DeltaName(PublishedViewName(view_name));
 	auto delta = prefix + quote(delta_name);
-	auto consumers = RefreshMetadata::BuildDeltaConsumersSQL(delta, delta_name, metadata_table, delta_metadata_tables);
+	// A direct native refresh already checked for consumers under the mutation gate.
+	// Reusable programs must still check when they execute.
+	string consumer_filter;
+	if (!ducklake && !direct_native_refresh) {
+		consumer_filter =
+		    " WHERE EXISTS (" +
+		    RefreshMetadata::BuildDeltaConsumersSQL(delta, delta_name, metadata_table, delta_metadata_tables) + ")";
+	}
 	auto next = (dialect == SqlDialect::SPARK ? prefix : "") + quote("openivm_publish_next_" + view_name);
 	auto changes = (dialect == SqlDialect::SPARK ? prefix : "") + quote("openivm_publish_changes_" + view_name);
 	// Without consumers the guarded delta INSERT writes nothing and the cleanup deletes every
@@ -169,7 +176,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 			auto timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
 			sql += "INSERT INTO " + delta + " (" + column_list +
 			       ", openivm_multiplicity, openivm_timestamp) SELECT *, 1::INTEGER, " + timestamp + " FROM (" + rows +
-			       ") published_rows WHERE EXISTS (" + consumers + ");\n";
+			       ") published_rows" + consumer_filter + ";\n";
 			sql +=
 			    RefreshMetadata::BuildDeltaCleanupSQL(delta, delta_name, metadata_table, nullptr, delta_metadata_tables,
 			                                          "", "", "", dialect == SqlDialect::DUCKDB);
@@ -278,7 +285,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		auto expansion = SqlUtils::BuildRowRepetitionSQL("abs(c." + weight + ")", "repetitions", dialect);
 		sql += "INSERT INTO " + delta + " (" + column_list + ", openivm_multiplicity, openivm_timestamp) SELECT " +
 		       StringUtil::Join(delta_columns, ", ") + ", CAST(sign(c." + weight + ") AS INTEGER), " + timestamp +
-		       " FROM " + changes + " c" + expansion + " WHERE EXISTS (" + consumers + ");\n";
+		       " FROM " + changes + " c" + expansion + consumer_filter + ";\n";
 	}
 	// Shared storage already contains the new rows. A separate publication
 	// replaces only affected bags, preserving its physical relation identity.
@@ -294,7 +301,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 			       " d WHERE " + equality + ");\n";
 		}
 	}
-	if (!private_connection) {
+	if (!direct_native_refresh) {
 		// A private refresh connection discards its temporary stages when it closes.
 		sql += "DROP TABLE " + changes + ";\nDROP TABLE " + next + ";\n";
 	}
