@@ -149,6 +149,69 @@ SELECT (SELECT count(*) FROM (FROM sph_quote_mv EXCEPT ALL FROM expected)),
 ----
 0	0
 
+# A data-dependent Spark compile can inline pending keys for a scoped semi/anti input.
+statement ok
+CREATE TABLE sph_scope_lhs (id VARCHAR);
+
+statement ok
+CREATE TABLE sph_scope_joined (id VARCHAR, z INT);
+
+statement ok
+CREATE TABLE sph_scope_excluded (id VARCHAR);
+
+statement ok
+INSERT INTO sph_scope_lhs VALUES ('a''\b'), ('skip'), (NULL);
+
+statement ok
+INSERT INTO sph_scope_joined VALUES ('a''\b', 10);
+
+statement ok
+INSERT INTO sph_scope_excluded VALUES ('skip');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_quoted_scope_mv AS
+    SELECT id, z FROM (SELECT DISTINCT a.id, c.z FROM sph_scope_lhs a LEFT JOIN sph_scope_joined c ON a.id = c.id) s
+    WHERE NOT EXISTS (SELECT 1 FROM sph_scope_excluded b WHERE b.id = s.id);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_quoted_scope_mv';
+----
+9
+
+statement ok
+INSERT INTO sph_scope_joined VALUES ('a''\b', 20), (NULL, 30);
+
+statement ok
+UPDATE sph_scope_joined SET z = 25 WHERE id = 'a''\b' AND z = 20;
+
+statement ok
+DELETE FROM sph_scope_joined WHERE id = 'a''\b' AND z = 10;
+
+query II
+SELECT bool_or(contains(sql, $$'a\'\\b'$$)), bool_or(contains(sql, $$'a''\b'$$))
+FROM openivm_compile_with_facts('sph_quoted_scope_mv', '{"target_dialect":"spark","compile_only":false}');
+----
+true	false
+
+query I
+SELECT bool_or(contains(sql, $$'a\'\\b'$$) OR contains(sql, $$'a''\b'$$))
+FROM openivm_compile_with_facts('sph_quoted_scope_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+false
+
+statement ok
+PRAGMA refresh('sph_quoted_scope_mv');
+
+query II
+WITH expected AS (
+    SELECT id, z FROM (SELECT DISTINCT a.id, c.z FROM sph_scope_lhs a LEFT JOIN sph_scope_joined c ON a.id = c.id) s
+    WHERE NOT EXISTS (SELECT 1 FROM sph_scope_excluded b WHERE b.id = s.id)
+)
+SELECT (SELECT count(*) FROM (FROM sph_quoted_scope_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM sph_quoted_scope_mv));
+----
+0	0
+
 # Spark null-safe join conditions should use <=> rather than IS NOT DISTINCT FROM.
 statement ok
 CREATE TABLE sph_null_l(id INT, k INT);

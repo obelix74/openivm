@@ -61,6 +61,18 @@ static bool RequiresNativeValueIdentity(const vector<string> &expressions) {
 	return false;
 }
 
+static string RenderNativeStringLiteralsForSpark(string sql) {
+	auto tokens = SqlUtils::TokenizeSQL(sql, SqlDialect::DUCKDB);
+	for (auto token = tokens.rbegin(); token != tokens.rend(); ++token) {
+		if (token->type != TokenType::STRING_LITERAL || token->text.front() != '\'') {
+			continue;
+		}
+		auto value = StringUtil::Replace(token->text.substr(1, token->length - 2), "''", "'");
+		sql.replace(token->offset, token->length, DialectQuoteString(value, SqlDialect::SPARK));
+	}
+	return sql;
+}
+
 string SparkPortableRefreshSQL(string sql) {
 	// Use lexer tokens so helper syntax is translated without changing
 	// identifiers, literals or comments.
@@ -2159,6 +2171,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				result.delta_sql = BuildSemiAntiInputDelta(input, cols, leaves, result.last_update, !nonlinear,
 				                                           old_rows, internal_catalog_prefix,
 				                                           scope.leaf_cols.empty() ? nullptr : &scope, delta_identity);
+				if (target_dialect == SqlDialect::SPARK && !scope.leaf_cols.empty()) {
+					// The scoped predicates must survive DuckDB parsing before emitting Spark literals.
+					result.delta_sql = RenderNativeStringLiteralsForSpark(std::move(result.delta_sql));
+				}
 				return result;
 			};
 			auto left_input = resolve_input(
