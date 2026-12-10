@@ -34,6 +34,9 @@ void RegisterSparkExpressionMarker(ExtensionLoader &loader) {
 	db_config.AddExtensionOption("openivm_spark_expression_markers",
 	                             "enable compiler-only opaque Spark expression markers", LogicalType::BOOLEAN,
 	                             Value::BOOLEAN(false));
+	db_config.AddExtensionOption(OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
+	                             "bind empty backing and auxiliary schemas for the private Spark compiler",
+	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	ScalarFunction marker("__openivm_spark_expression", {LogicalType::VARCHAR, LogicalType::ANY}, LogicalType::ANY,
 	                      SparkExpressionMarker, BindSparkExpressionMarker, nullptr, nullptr, LogicalType::ANY);
 	// DuckDB rejects volatile window keys; a fallible marker cannot be folded into a value.

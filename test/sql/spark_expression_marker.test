@@ -22,8 +22,96 @@ SELECT typeof(__openivm_spark_expression('type', NULL::VARCHAR[], NULL));
 ----
 VARCHAR[]
 
+# Marker permission alone must still load and maintain ordinary native data.
+statement ok
+CREATE TABLE marker_permission_source (id INTEGER);
+
+statement ok
+INSERT INTO marker_permission_source VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_permission_mv AS SELECT * FROM marker_permission_source;
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM marker_permission_mv EXCEPT ALL SELECT * FROM marker_permission_source)
+    UNION ALL
+    (SELECT * FROM marker_permission_source EXCEPT ALL SELECT * FROM marker_permission_mv)
+) difference;
+----
+0
+
+statement ok
+UPDATE marker_permission_source SET id = 3 WHERE id = 2;
+
+statement ok
+INSERT INTO marker_permission_source VALUES (1), (4);
+
+statement ok
+DELETE FROM marker_permission_source WHERE id = 3;
+
+statement ok
+PRAGMA refresh('marker_permission_mv');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM marker_permission_mv EXCEPT ALL SELECT * FROM marker_permission_source)
+    UNION ALL
+    (SELECT * FROM marker_permission_source EXCEPT ALL SELECT * FROM marker_permission_mv)
+) difference;
+----
+0
+
+statement ok
+SET SESSION openivm_spark_expression_markers = false;
+
+statement ok
+SET openivm_input_dialect = 'spark';
+
+statement ok
+CREATE TABLE spark_quoted_source (payload VARCHAR, "amount$usd" INTEGER, region VARCHAR);
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_projection AS
+SELECT payload AS `payload__entry$id_` FROM spark_quoted_source WHERE region = 'east';
+
+query I
+SELECT COUNT(*) FROM duckdb_columns()
+WHERE table_name = 'spark_quoted_projection' AND column_name = 'payload__entry$id_';
+----
+1
+
+query I
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_PROJECTION'
+  AND contains(sql, 'INSERT INTO memory.main.openivm_delta_')
+  AND contains(sql, '("payload__entry$id_", openivm_multiplicity)');
+----
+true
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_aggregate AS SELECT SUM(`amount$usd`) FROM spark_quoted_source;
+
+query I
+SELECT COUNT(*) FROM duckdb_columns()
+WHERE table_name = 'spark_quoted_aggregate' AND column_name = 'sum_amount$usd';
+----
+1
+
+statement ok
+RESET openivm_input_dialect;
+
+statement ok
+SET SESSION openivm_spark_expression_markers = true;
+
+statement ok
+SET SESSION openivm_spark_schema_only = true;
+
 statement ok
 CREATE TABLE marker_source (id INTEGER, txt VARCHAR);
+
+statement ok
+SET openivm_files_path='__TEST_DIR__';
 
 statement ok
 CREATE MATERIALIZED VIEW marker_scalar_aggregate AS
@@ -41,22 +129,30 @@ WHERE contains(sql, 'scalar_aggregate_marker');
 ----
 1
 
-statement ok
-CREATE TABLE spark_quoted_source ("payload$id" VARCHAR, region VARCHAR);
+query I
+SELECT regexp_matches(content, '(?is)create table [^;]*scalar_aggregate_marker[^;]*WITH NO DATA;')
+FROM read_text('__TEST_DIR__/openivm_compiled_queries___openivm_mv_6d656d6f7279_6d61696e_' ||
+               lower(hex('marker_scalar_aggregate')) || '_.sql');
+----
+true
 
 statement ok
-CREATE MATERIALIZED VIEW spark_quoted_projection AS
-SELECT * FROM spark_quoted_source WHERE region = 'east';
+CREATE TABLE marker_anti_right (id INTEGER);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_anti AS
+SELECT l.id, __openivm_spark_expression('anti_projection_marker', NULL::INTEGER, l.id) AS payload
+FROM (SELECT id FROM marker_source UNION ALL SELECT 1) l ANTI JOIN marker_anti_right r ON l.id = r.id;
 
 query I
-SELECT COUNT(*) FROM duckdb_columns()
-WHERE table_name = 'spark_quoted_projection' AND column_name = 'payload$id';
+SELECT COUNT(*) FROM openivm_views
+WHERE view_sql_name = 'marker_anti' AND semi_anti_aux_meta_json IS NOT NULL;
 ----
 1
 
 query I
-SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection', '{"target_dialect":"spark","compile_only":true}')
-WHERE refresh_type_name = 'SIMPLE_PROJECTION' AND contains(sql, '`payload$id`');
+SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('marker_anti', '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SEMI_ANTI_RECOMPUTE' AND contains(sql, 'anti_projection_marker');
 ----
 true
 

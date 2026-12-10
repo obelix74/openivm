@@ -5479,14 +5479,18 @@ vector<RefreshMetadata::FullOuterScope> BuildFullOuterScopes(const CreateMVPlanF
 	return scopes;
 }
 
-static string SanitizeOutputName(const string &name) {
+static string SanitizeOutputName(const string &name, bool preserve_spark_names) {
 	if (IncrementalTableNames::IsInternalColumn(name)) {
+		return name;
+	}
+	if (preserve_spark_names && name.find('$') != string::npos &&
+	    std::all_of(name.begin(), name.end(), [](unsigned char c) { return isalnum(c) || c == '_' || c == '$'; })) {
 		return name;
 	}
 	string clean;
 	bool last_was_underscore = false;
 	for (auto c : name) {
-		if (isalnum(c)) {
+		if (isalnum(static_cast<unsigned char>(c)) || (preserve_spark_names && c == '$')) {
 			clean += c;
 			last_was_underscore = false;
 		} else if (!last_was_underscore && !clean.empty()) {
@@ -5590,10 +5594,7 @@ vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<str
                                   bool preserve_spark_names) {
 	auto output_names = planner_names;
 	for (auto &name : output_names) {
-		// Spark resolves quoted user columns by name when publishing the backing table.
-		if (!preserve_spark_names || name.find('$') == string::npos) {
-			name = SanitizeOutputName(name);
-		}
+		name = SanitizeOutputName(name, preserve_spark_names);
 	}
 	if (select_plan) {
 		AppendHiddenOutputNames(select_plan, output_names);
