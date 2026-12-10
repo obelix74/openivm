@@ -13,6 +13,9 @@ struct DeltaPlanFragment {
 
 	unique_ptr<LogicalOperator> op;
 	ColumnBinding mul_binding;
+	//! Rows of weight 0 mark outer-join keys a filter rejected (#334). Operators above must not evaluate
+	//! expressions on them: the original query never does.
+	bool zero_weight_markers = false;
 };
 
 } // namespace duckdb

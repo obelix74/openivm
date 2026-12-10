@@ -1704,3 +1704,69 @@ SELECT (SELECT count(*) FROM (FROM cast334_v EXCEPT ALL FROM cast334_v_expected)
        (SELECT count(*) FROM (FROM cast334_v_expected EXCEPT ALL FROM cast334_v));
 ----
 0	0
+
+# An expression that replaces NULL (here COALESCE) must not run on a rejected row either: the projection evaluates
+# computed outputs only on weighted rows. Every key keeps a valid match, so the base query never casts 'bad'.
+statement ok
+CREATE TABLE coal334_l (k INTEGER);
+
+statement ok
+CREATE TABLE coal334_r (k INTEGER, x VARCHAR);
+
+statement ok
+INSERT INTO coal334_l VALUES (1), (2);
+
+statement ok
+INSERT INTO coal334_r VALUES (1, '1'), (2, '2');
+
+statement ok
+CREATE MATERIALIZED VIEW coal334_v AS
+SELECT coal334_l.k, CAST(COALESCE(coal334_r.x, 'bad') AS INTEGER) AS n
+FROM coal334_l LEFT JOIN coal334_r ON coal334_l.k = coal334_r.k
+WHERE coal334_r.x IS NULL OR TRY_CAST(coal334_r.x AS INTEGER) IS NOT NULL;
+
+statement ok
+CREATE VIEW coal334_v_expected AS
+SELECT coal334_l.k, CAST(COALESCE(coal334_r.x, 'bad') AS INTEGER) AS n
+FROM coal334_l LEFT JOIN coal334_r ON coal334_l.k = coal334_r.k
+WHERE coal334_r.x IS NULL OR TRY_CAST(coal334_r.x AS INTEGER) IS NOT NULL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'coal334_v';
+----
+2
+
+query II
+SELECT (SELECT count(*) FROM (FROM coal334_v EXCEPT ALL FROM coal334_v_expected)),
+       (SELECT count(*) FROM (FROM coal334_v_expected EXCEPT ALL FROM coal334_v));
+----
+0	0
+
+# The repro: a second, uncastable match for key 1.
+statement ok
+INSERT INTO coal334_r VALUES (1, 'bad');
+
+statement ok
+PRAGMA refresh('coal334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM coal334_v EXCEPT ALL FROM coal334_v_expected)),
+       (SELECT count(*) FROM (FROM coal334_v_expected EXCEPT ALL FROM coal334_v));
+----
+0	0
+
+statement ok
+INSERT INTO coal334_r VALUES (2, 'oops'), (2, '22'), (3, '3'), (3, 'zzz');
+INSERT INTO coal334_l VALUES (3);
+UPDATE coal334_r SET x = '11' WHERE x = '1';
+DELETE FROM coal334_r WHERE x = '2';
+UPDATE coal334_r SET x = 'nope' WHERE x = 'bad';
+
+statement ok
+PRAGMA refresh('coal334_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM coal334_v EXCEPT ALL FROM coal334_v_expected)),
+       (SELECT count(*) FROM (FROM coal334_v_expected EXCEPT ALL FROM coal334_v));
+----
+0	0

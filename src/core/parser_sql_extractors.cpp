@@ -791,7 +791,32 @@ static void CollectReferencedNames(ParsedExpression &expression, case_insensitiv
 // becomes `FROM sources LEFT JOIN (SELECT r.k AS key FROM r [WHERE <r-only>]) lookup ON s.k = lookup.key WHERE ...
 // AND lookup.key IS NULL`. An equality never matches a NULL key, so the matched rows the filter removes are exactly
 // the rows the anti join removes and duplicates of r need no DISTINCT.
-static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, const DescribeLookupSource &describe) {
+// `select` with every enclosing CTE in scope, outermost first, so a probe binds names as the final query does.
+// Null when a name is defined at two levels.
+static unique_ptr<SelectNode> WithEnclosingCtes(const SelectNode &select,
+                                                const vector<const CommonTableExpressionMap *> &scopes) {
+	auto copy = unique_ptr_cast<QueryNode, SelectNode>(select.Copy());
+	CommonTableExpressionMap merged;
+	for (auto scope : scopes) {
+		for (auto &entry : scope->map) {
+			if (merged.map.contains(entry.first)) {
+				return nullptr;
+			}
+			merged.map.insert(entry.first, entry.second->Copy());
+		}
+	}
+	for (auto &entry : copy->cte_map.map) {
+		if (merged.map.contains(entry.first)) {
+			return nullptr;
+		}
+		merged.map.insert(entry.first, std::move(entry.second));
+	}
+	copy->cte_map = std::move(merged);
+	return copy;
+}
+
+static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, const DescribeLookupSource &describe,
+                                       const vector<const CommonTableExpressionMap *> &scopes) {
 	if (!select.from_table || !select.where_clause || select.from_table->sample || !select.modifiers.empty() ||
 	    !select.groups.grouping_sets.empty() || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
 	    select.having || select.qualify || select.sample) {
@@ -887,28 +912,34 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 	}
 	// Bind the sources to check what the parse tree cannot show. A branch that does not plan on its own (for
 	// example one reading a CTE of an enclosing query) keeps its subqueries.
-	idx_t outer_leaves = 0;
+	auto scoped = WithEnclosingCtes(select, scopes);
+	if (!scoped) {
+		return false;
+	}
+	idx_t leaves = 0;
 	case_insensitive_map_t<LogicalType> outer_columns;
 	vector<case_insensitive_map_t<LogicalType>> right_columns;
+	vector<idx_t> right_leaves(lookups.size(), 0);
 	try {
-		outer_columns = describe(select, *select.from_table, &outer_leaves);
-		for (auto &lookup : lookups) {
-			right_columns.push_back(describe(select, *lookup.right->from_table, nullptr));
+		outer_columns = describe(*scoped, *select.from_table, &leaves);
+		for (idx_t i = 0; i < lookups.size(); i++) {
+			right_columns.push_back(describe(*scoped, *lookups[i].right->from_table, &right_leaves[i]));
 		}
 	} catch (std::exception &) {
 		return false;
 	}
 	vector<Lookup> accepted;
 	for (idx_t i = 0; i < lookups.size(); i++) {
-		// A right-side column named like an outer alias (a STRUCT) takes precedence over the correlation, and each
-		// lookup is one more join leaf beside the existing FROM leaves.
+		// A right-side column named like an outer alias (a STRUCT) takes precedence over the correlation. The
+		// lookup's source adds its own join leaves (a view may join several tables) beside the FROM leaves.
 		bool shadowed = std::any_of(lookups[i].keys.begin(), lookups[i].keys.end(), [&](const auto &key) {
 			return right_columns[i].count(ColumnQualifier(*key.first)) > 0;
 		});
-		if (shadowed || outer_leaves + accepted.size() + 1 > openivm::MAX_JOIN_TABLES) {
+		if (shadowed || leaves + right_leaves[i] > openivm::MAX_JOIN_TABLES) {
 			kept.push_back(lookups[i].conjunct);
 			continue;
 		}
+		leaves += right_leaves[i];
 		accepted.push_back(std::move(lookups[i]));
 	}
 	if (accepted.empty()) {
@@ -987,38 +1018,48 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 }
 
 static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
-                                   const DescribeLookupSource &describe);
+                                   const DescribeLookupSource &describe,
+                                   const vector<const CommonTableExpressionMap *> &scopes);
 
-static bool RewriteUnionAntiExists(TableRef &ref, idx_t &next_lookup, const DescribeLookupSource &describe) {
+static bool RewriteUnionAntiExists(TableRef &ref, idx_t &next_lookup, const DescribeLookupSource &describe,
+                                   const vector<const CommonTableExpressionMap *> &scopes) {
 	if (ref.type == TableReferenceType::SUBQUERY) {
-		return RewriteUnionAntiExists(*ref.Cast<SubqueryRef>().subquery->node, false, next_lookup, describe);
+		return RewriteUnionAntiExists(*ref.Cast<SubqueryRef>().subquery->node, false, next_lookup, describe, scopes);
 	}
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
-		bool left = RewriteUnionAntiExists(*join.left, next_lookup, describe);
-		return RewriteUnionAntiExists(*join.right, next_lookup, describe) || left;
+		bool left = RewriteUnionAntiExists(*join.left, next_lookup, describe, scopes);
+		return RewriteUnionAntiExists(*join.right, next_lookup, describe, scopes) || left;
 	}
 	return false;
 }
 
+// `scopes` holds the CTE maps of the enclosing nodes, outermost first; `node`'s own map is added for its children.
 static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t &next_lookup,
-                                   const DescribeLookupSource &describe) {
+                                   const DescribeLookupSource &describe,
+                                   const vector<const CommonTableExpressionMap *> &scopes) {
+	auto inner_scopes = scopes;
+	if (!node.cte_map.map.empty()) {
+		inner_scopes.push_back(&node.cte_map);
+	}
 	bool rewritten = false;
 	for (auto &entry : node.cte_map.map) {
-		rewritten = RewriteUnionAntiExists(*entry.second->query_node, false, next_lookup, describe) || rewritten;
+		rewritten =
+		    RewriteUnionAntiExists(*entry.second->query_node, false, next_lookup, describe, inner_scopes) || rewritten;
 	}
 	if (auto select = AsSelect(node)) {
 		if (select->from_table) {
-			rewritten = RewriteUnionAntiExists(*select->from_table, next_lookup, describe) || rewritten;
+			rewritten = RewriteUnionAntiExists(*select->from_table, next_lookup, describe, inner_scopes) || rewritten;
 		}
 		if (union_all_branch) {
-			rewritten = RewriteAntiExistsConjuncts(*select, next_lookup, describe) || rewritten;
+			// The branch's own WITH is part of `select` itself.
+			rewritten = RewriteAntiExistsConjuncts(*select, next_lookup, describe, scopes) || rewritten;
 		}
 	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		auto &setop = node.Cast<SetOperationNode>();
 		bool union_all = setop.setop_type == SetOperationType::UNION && setop.setop_all;
 		for (auto &child : setop.children) {
-			rewritten = RewriteUnionAntiExists(*child, union_all, next_lookup, describe) || rewritten;
+			rewritten = RewriteUnionAntiExists(*child, union_all, next_lookup, describe, inner_scopes) || rewritten;
 		}
 	}
 	return rewritten;
@@ -1028,7 +1069,7 @@ static bool InlineCommonTableExpressions(QueryNode &node);
 
 bool RewriteUnionAntiExistsLookups(SelectStatement &statement, const DescribeLookupSource &describe) {
 	idx_t next_lookup = 0;
-	bool rewritten = RewriteUnionAntiExists(*statement.node, false, next_lookup, describe);
+	bool rewritten = RewriteUnionAntiExists(*statement.node, false, next_lookup, describe, {});
 	if (rewritten) {
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Rewrote %llu NOT EXISTS lookups in UNION ALL branches to LEFT joins\n",
 		                    static_cast<unsigned long long>(next_lookup));
