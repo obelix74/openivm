@@ -1746,3 +1746,52 @@ SELECT (SELECT count(*) FROM (FROM u342_mv EXCEPT ALL FROM u342_expected)),
        (SELECT count(*) FROM (FROM u342_expected EXCEPT ALL FROM u342_mv));
 ----
 0	0
+
+# An empty list on the first match still invalidates the previous NULL-extended row.
+statement ok
+CREATE TABLE u342_lists(k INT, a INT[]);
+
+statement ok
+CREATE VIEW u342_list_expected AS
+SELECT l.k, unnest(coalesce(r.a, [NULL::INT])) AS x
+FROM u342_l l LEFT JOIN u342_lists r ON l.k = r.k
+WHERE NOT EXISTS (SELECT 1 FROM u342_blocked b WHERE b.k = l.k)
+UNION ALL SELECT 0, NULL;
+
+statement ok
+CREATE MATERIALIZED VIEW u342_list_mv AS
+SELECT l.k, unnest(coalesce(r.a, [NULL::INT])) AS x
+FROM u342_l l LEFT JOIN u342_lists r ON l.k = r.k
+WHERE NOT EXISTS (SELECT 1 FROM u342_blocked b WHERE b.k = l.k)
+UNION ALL SELECT 0, NULL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'u342_list_mv';
+----
+2
+
+statement ok
+INSERT INTO u342_lists VALUES (1, []);
+
+statement ok
+PRAGMA refresh('u342_list_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u342_list_mv EXCEPT ALL FROM u342_list_expected)),
+       (SELECT count(*) FROM (FROM u342_list_expected EXCEPT ALL FROM u342_list_mv));
+----
+0	0
+
+statement ok
+INSERT INTO u342_lists VALUES (1, [7]), (2, [NULL, 9]), (NULL, []);
+UPDATE u342_lists SET a = [NULL] WHERE k = 2;
+DELETE FROM u342_lists WHERE k = 1 OR k IS NULL;
+
+statement ok
+PRAGMA refresh('u342_list_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u342_list_mv EXCEPT ALL FROM u342_list_expected)),
+       (SELECT count(*) FROM (FROM u342_list_expected EXCEPT ALL FROM u342_list_mv));
+----
+0	0

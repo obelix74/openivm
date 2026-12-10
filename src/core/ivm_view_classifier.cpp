@@ -800,6 +800,9 @@ DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
 	    !has_unsupported_construct && input.distinct_aux_candidate && has_nonredundant_distinct;
 	const bool semi_anti_stateful = !has_unsupported_construct && input.semi_anti_aux_candidate;
 	SelectRefreshType(model, analysis, input, has_nonredundant_distinct, distinct_stateful, semi_anti_stateful);
+	model.has_outer_join_keys =
+	    model.type == RefreshType::SIMPLE_PROJECTION && (analysis.found_left_join || analysis.found_full_outer) &&
+	    std::find(output_names.begin(), output_names.end(), openivm::LEFT_KEY_COL) != output_names.end();
 	if (model.type != RefreshType::FULL_REFRESH) {
 		model.full_refresh_reason.clear();
 	} else if (model.full_refresh_reason.empty()) {
