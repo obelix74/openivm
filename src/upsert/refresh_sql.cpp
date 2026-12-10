@@ -905,7 +905,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    BuildPublishViewSQL(view_name, publication_prefix, publication_source_query, publication_columns,
 		                        publication_types, false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
 		                        delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
-		return snapshot + refresh_sql + publish + "DROP TABLE " + previous + ";\n";
+		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
 		if (publish) {

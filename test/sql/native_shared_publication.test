@@ -338,3 +338,99 @@ SELECT (SELECT count(*) FROM (FROM running_child EXCEPT ALL FROM running_expecte
        (SELECT count(*) FROM (FROM running_expected EXCEPT ALL FROM running_child));
 ----
 0	0
+
+# A newly created full-refresh parent shares its publication with downstream projections.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+SET openivm_cascade_refresh = 'downstream';
+
+statement ok
+CREATE TABLE shared_full_src(g INT, seq INT, label VARCHAR, v DOUBLE);
+
+statement ok
+INSERT INTO shared_full_src VALUES (1, 0, 'alpha', '-0.0'::DOUBLE), (NULL, 0, NULL, 4), (2, 0, NULL, 4);
+
+# Duplicate output names are resolved by the same subquery binding on create and refresh.
+statement ok
+CREATE VIEW shared_full_ref AS
+SELECT any_value(label ORDER BY seq) AS label, any_value(v ORDER BY seq) AS val,
+       len(array_agg(seq)) AS n, count(*) AS n
+FROM shared_full_src GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW shared_full_parent AS
+SELECT any_value(label ORDER BY seq) AS label, any_value(v ORDER BY seq) AS val,
+       len(array_agg(seq)) AS n, count(*) AS n
+FROM shared_full_src GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW shared_full_child AS SELECT label, val, n, n_1 FROM shared_full_parent;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('shared_full_parent', 'shared_full_child') ORDER BY view_sql_name;
+----
+shared_full_child	2
+shared_full_parent	3
+
+query II
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_visible_' || v.view_name),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'openivm_data_' || v.view_name)
+FROM openivm_views v WHERE v.view_sql_name = 'shared_full_parent';
+----
+1	0
+
+statement ok
+INSERT INTO shared_full_src VALUES (3, 0, NULL, 4), (4, 0, NULL, 4), (5, 0, 'temporary', 12);
+UPDATE shared_full_src SET label = 'ALPHA', v = '0.0'::DOUBLE WHERE g = 1;
+UPDATE shared_full_src SET v = 13 WHERE g = 5;
+DELETE FROM shared_full_src WHERE g IN (2, 5);
+
+statement ok
+PRAGMA refresh('shared_full_parent');
+
+foreach view shared_full_parent shared_full_child
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM shared_full_ref)),
+       (SELECT count(*) FROM (FROM shared_full_ref EXCEPT ALL FROM {view})),
+       (SELECT count(*) FROM (SELECT hex(label), signbit(val), val, n, n_1 FROM {view} EXCEPT ALL SELECT hex(label), signbit(val), val, n, n_1 FROM shared_full_ref)),
+       (SELECT count(*) FROM (SELECT hex(label), signbit(val), val, n, n_1 FROM shared_full_ref EXCEPT ALL SELECT hex(label), signbit(val), val, n, n_1 FROM {view}));
+----
+0	0	0	0
+
+endloop
+
+query III
+SELECT count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_previous_%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_next_%'),
+       count(*) FILTER (WHERE sql LIKE 'CREATE TEMP TABLE openivm_publish_changes_%')
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'shared_full_parent');
+----
+1	0	0
+
+# Emptying the input and then refilling it with duplicate NULL groups must propagate through the chain.
+foreach change empty refill
+
+statement ok
+DELETE FROM shared_full_src;
+INSERT INTO shared_full_src SELECT * FROM (VALUES (NULL, 0, NULL, 7.0), (1, 0, NULL, 7.0)) WHERE '{change}' = 'refill';
+PRAGMA refresh('shared_full_parent');
+
+foreach view shared_full_parent shared_full_child
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM shared_full_ref)),
+       (SELECT count(*) FROM (FROM shared_full_ref EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+endloop
