@@ -817,3 +817,82 @@ SELECT COUNT(*) FROM (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
 0
 
 endloop
+
+# ==========================================
+# Aliases inside subquery plans are canonicalized too: they classify exactly like the function they name
+# ==========================================
+
+statement ok
+CREATE TABLE sq_t (g INT, v INT);
+
+statement ok
+INSERT INTO sq_t VALUES (1, 1), (1, 5), (2, 3), (2, NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW sq_avg AS SELECT g, v FROM sq_t WHERE v > (SELECT avg(v) FROM sq_t);
+
+statement ok
+CREATE MATERIALIZED VIEW sq_mean AS SELECT g, v FROM sq_t WHERE v > (SELECT mean(v) FROM sq_t);
+
+statement ok
+CREATE MATERIALIZED VIEW sq_list AS SELECT g, (SELECT list(v ORDER BY v) FROM sq_t t2 WHERE t2.g = sq_t.g) AS l FROM sq_t;
+
+statement ok
+CREATE MATERIALIZED VIEW sq_aagg AS SELECT g, (SELECT array_agg(v ORDER BY v) FROM sq_t t2 WHERE t2.g = sq_t.g) AS l FROM sq_t;
+
+query I
+SELECT count(DISTINCT type) FROM openivm_views WHERE view_sql_name IN ('sq_avg', 'sq_mean');
+----
+1
+
+query I
+SELECT count(DISTINCT type) FROM openivm_views WHERE view_sql_name IN ('sq_list', 'sq_aagg');
+----
+1
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name IN ('sq_mean', 'sq_aagg') AND type = 3;
+----
+0
+
+statement ok
+INSERT INTO sq_t VALUES (2, 10), (3, 0), (3, NULL);
+
+statement ok
+DELETE FROM sq_t WHERE v = 1;
+
+statement ok
+UPDATE sq_t SET v = v + 1 WHERE g = 2;
+
+statement ok
+UPDATE sq_t SET v = 7 WHERE g = 3 AND v IS NULL;
+
+statement ok
+DELETE FROM sq_t WHERE g = 3 AND v = 0;
+
+statement ok
+PRAGMA refresh('sq_mean');
+
+statement ok
+PRAGMA refresh('sq_aagg');
+
+query I
+SELECT count(*) FROM (SELECT * FROM sq_mean EXCEPT ALL SELECT * FROM (SELECT g, v FROM sq_t WHERE v > (SELECT mean(v) FROM sq_t)));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT g, v FROM sq_t WHERE v > (SELECT mean(v) FROM sq_t)) EXCEPT ALL SELECT * FROM sq_mean);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM sq_aagg EXCEPT ALL SELECT * FROM (SELECT g, (SELECT array_agg(v ORDER BY v) FROM sq_t t2 WHERE t2.g = sq_t.g) AS l FROM sq_t));
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM (SELECT g, (SELECT array_agg(v ORDER BY v) FROM sq_t t2 WHERE t2.g = sq_t.g) AS l FROM sq_t) EXCEPT ALL SELECT * FROM sq_aagg);
+----
+0
+

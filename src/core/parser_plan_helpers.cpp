@@ -1140,6 +1140,14 @@ static void CanonicalizeAggregateAliases(ClientContext &context, LogicalOperator
 	for (auto &child : op.children) {
 		CanonicalizeAggregateAliases(context, *child);
 	}
+	// Subqueries not yet planned into joins keep their plans inside expressions.
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		ExpressionIterator::VisitExpression<BoundSubqueryExpression>(**root, [&](const BoundSubqueryExpression &sub) {
+			if (sub.Subquery().plan) {
+				CanonicalizeAggregateAliases(context, *sub.Subquery().plan);
+			}
+		});
+	});
 	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return;
 	}
