@@ -2,7 +2,11 @@
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "delta/delta_helpers.hpp"
 #include "delta/operators/join.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
@@ -22,6 +26,24 @@ DeltaPlanFragment CompileUnnestDelta(DeltaOperatorInput input) {
 	auto *original_unnest = input.plan.get();
 	auto child_mul = input.CompileChild(input.plan->children[0], input.root);
 	input.plan->children[0] = std::move(child_mul.op);
+	if (input.GuardsZeroWeightMarkers()) {
+		// A marker row unnests a list of NULLs instead of its payload: it keeps its key and evaluates nothing.
+		for (auto &expr : input.plan->expressions) {
+			auto &unnest = expr->Cast<BoundUnnestExpression>();
+			auto type = unnest.Child()->GetReturnType();
+			Value nulls(type);
+			if (type.id() == LogicalTypeId::LIST) {
+				nulls = Value::LIST(ListType::GetChildType(type), {Value(ListType::GetChildType(type))});
+			} else if (type.id() == LogicalTypeId::ARRAY) {
+				auto &element_type = ArrayType::GetChildType(type);
+				nulls = Value::ARRAY(element_type, vector<Value>(ArrayType::GetSize(type), Value(element_type)));
+			}
+			auto weighted =
+			    CompareWeightToZero(ExpressionType::COMPARE_NOTEQUAL, input.mul_type, child_mul.mul_binding);
+			unnest.ChildMutable() = make_uniq<BoundCaseExpression>(
+			    std::move(weighted), std::move(unnest.ChildMutable()), make_uniq<BoundConstantExpression>(nulls));
+		}
+	}
 	input.plan->ResolveOperatorTypes();
 	AppendBindingsToJoinProjectionMaps(*input.plan, {child_mul.mul_binding});
 

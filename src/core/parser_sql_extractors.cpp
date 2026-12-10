@@ -1,4 +1,6 @@
 #include "core/parser_sql_extractors.hpp"
+
+#include <algorithm>
 #include "core/openivm_constants.hpp"
 #include "core/sql_utils.hpp"
 #include "core/openivm_debug.hpp"
@@ -1043,9 +1045,21 @@ static bool RewriteUnionAntiExists(QueryNode &node, bool union_all_branch, idx_t
 		inner_scopes.push_back(&node.cte_map);
 	}
 	bool rewritten = false;
+	bool recursive = std::any_of(node.cte_map.map.begin(), node.cte_map.map.end(), [](const auto &entry) {
+		return entry.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE;
+	});
+	// A CTE body sees the definitions before it, not itself or later ones: a name it shares with one of those reads
+	// the enclosing scope or the catalog. Bodies of a recursive WITH see more and are left as they are.
+	CommonTableExpressionMap preceding;
+	auto body_scopes = scopes;
+	body_scopes.push_back(&preceding);
 	for (auto &entry : node.cte_map.map) {
+		if (recursive) {
+			break;
+		}
 		rewritten =
-		    RewriteUnionAntiExists(*entry.second->query_node, false, next_lookup, describe, inner_scopes) || rewritten;
+		    RewriteUnionAntiExists(*entry.second->query_node, false, next_lookup, describe, body_scopes) || rewritten;
+		preceding.map.insert(entry.first, entry.second->Copy());
 	}
 	if (auto select = AsSelect(node)) {
 		if (select->from_table) {

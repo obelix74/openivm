@@ -1499,6 +1499,57 @@ SELECT (SELECT count(*) FROM (FROM u335t_v EXCEPT ALL FROM u335t_v_expected)),
 ----
 0	0
 
+# Inside a CTE body the CTE's own name reads the catalog table, whose STRUCT `s` shadows the outer alias: the probe
+# must not see the CTE being defined.
+statement ok
+CREATE TABLE u335b_l (k INTEGER);
+
+statement ok
+CREATE TABLE u335b_r (k INTEGER, s STRUCT(k INTEGER));
+
+statement ok
+INSERT INTO u335b_l VALUES (2);
+
+statement ok
+INSERT INTO u335b_r VALUES (1, {'k': 1});
+
+statement ok
+CREATE MATERIALIZED VIEW u335b_v AS
+WITH u335b_r AS (
+  SELECT s.k FROM u335b_l s WHERE NOT EXISTS (SELECT 1 FROM u335b_r r WHERE r.k = s.k)
+  UNION ALL SELECT 0
+)
+SELECT * FROM u335b_r;
+
+statement ok
+CREATE VIEW u335b_v_expected AS
+WITH u335b_r AS (
+  SELECT s.k FROM u335b_l s WHERE NOT EXISTS (SELECT 1 FROM u335b_r r WHERE r.k = s.k)
+  UNION ALL SELECT 0
+)
+SELECT * FROM u335b_r;
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335b_v EXCEPT ALL FROM u335b_v_expected)),
+       (SELECT count(*) FROM (FROM u335b_v_expected EXCEPT ALL FROM u335b_v));
+----
+0	0
+
+statement ok
+INSERT INTO u335b_l VALUES (1), (3);
+INSERT INTO u335b_r VALUES (3, {'k': 3}), (2, {'k': 2});
+DELETE FROM u335b_r WHERE k = 1;
+UPDATE u335b_l SET k = 5 WHERE k = 2;
+
+statement ok
+PRAGMA refresh('u335b_v');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u335b_v EXCEPT ALL FROM u335b_v_expected)),
+       (SELECT count(*) FROM (FROM u335b_v_expected EXCEPT ALL FROM u335b_v));
+----
+0	0
+
 # A lookup over a plain view counts the view's join leaves: 15 FROM leaves plus a two-table view exceed the limit,
 # so CREATE keeps the subquery instead of failing at refresh.
 statement ok

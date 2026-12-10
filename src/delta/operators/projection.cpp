@@ -18,7 +18,7 @@ DeltaPlanFragment CompileProjectionDelta(DeltaOperatorInput input) {
 	ColumnBinding child_mul_binding = child_mul.mul_binding;
 
 	auto projection_node = unique_ptr_cast<LogicalOperator, LogicalProjection>(std::move(input.plan));
-	if (child_mul.zero_weight_markers) {
+	if (input.GuardsZeroWeightMarkers()) {
 		// Column references only pass values on; every computed expression runs only on weighted rows.
 		for (auto &expr : projection_node->expressions) {
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF ||
@@ -45,9 +45,7 @@ DeltaPlanFragment CompileProjectionDelta(DeltaOperatorInput input) {
 	OPENIVM_DEBUG_PRINT("[DeltaProjection] Done, %zu expressions (including mul), mul_binding: table=%lu col=%lu\n",
 	                    projection_node->expressions.size(), (unsigned long)new_mul_binding.table_index.index,
 	                    (unsigned long)new_mul_binding.column_index.GetIndex());
-	DeltaPlanFragment result(std::move(projection_node), new_mul_binding);
-	result.zero_weight_markers = child_mul.zero_weight_markers;
-	return result;
+	return {std::move(projection_node), new_mul_binding};
 }
 
 } // namespace duckdb

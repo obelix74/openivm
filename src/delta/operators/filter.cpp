@@ -155,8 +155,7 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 	if (input.plan->expressions.empty()) {
 		OPENIVM_DEBUG_PRINT("[DeltaFilter] Empty filter, passing through child directly\n");
 		input.plan->children[0]->Verify(input.context.input.context);
-		child_mul.op = std::move(input.plan->children[0]);
-		return child_mul;
+		return {std::move(input.plan->children[0]), child_mul_binding};
 	}
 
 	if (keep_rejected_keys) {
@@ -173,7 +172,7 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 			predicate = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(predicate),
 			                                                  std::move(filter.expressions[i]));
 		}
-		if (child_mul.zero_weight_markers) {
+		if (input.GuardsZeroWeightMarkers()) {
 			// A marker row from a filter below stays a marker without evaluating this predicate.
 			auto marker = CompareWeightToZero(ExpressionType::COMPARE_EQUAL, input.mul_type, child_mul_binding);
 			predicate = make_uniq<BoundCaseExpression>(
@@ -226,13 +225,12 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 		input.plan = std::move(projection);
 		auto mul_binding = ReplaceJoinOutputBindings(*input.root, *input.plan, kept, projection_bindings);
 		OPENIVM_DEBUG_PRINT("[DeltaFilter] Kept outer-join keys rejected by the predicate with weight 0\n");
-		DeltaPlanFragment result(std::move(input.plan), mul_binding);
-		result.zero_weight_markers = true;
-		return result;
+		input.context.zero_weight_markers = true;
+		return {std::move(input.plan), mul_binding};
 	}
 
 	auto plan_as_filter = unique_ptr_cast<LogicalOperator, LogicalFilter>(std::move(input.plan));
-	if (child_mul.zero_weight_markers) {
+	if (input.GuardsZeroWeightMarkers()) {
 		// Marker rows pass unevaluated: they carry keys, not output rows.
 		for (auto &expr : plan_as_filter->expressions) {
 			auto marker = CompareWeightToZero(ExpressionType::COMPARE_EQUAL, input.mul_type, child_mul_binding);
@@ -249,9 +247,7 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 	OPENIVM_DEBUG_PRINT("[DeltaFilter] Done, mul_binding: table=%lu col=%lu\n",
 	                    (unsigned long)child_mul_binding.table_index.index,
 	                    (unsigned long)child_mul_binding.column_index.GetIndex());
-	DeltaPlanFragment result(std::move(plan_as_filter), child_mul_binding);
-	result.zero_weight_markers = child_mul.zero_weight_markers;
-	return result;
+	return {std::move(plan_as_filter), child_mul_binding};
 }
 
 } // namespace duckdb
