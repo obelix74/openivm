@@ -246,3 +246,201 @@ SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * 
 0
 
 endloop
+
+# Issue #317: zeros nested in LIST, ARRAY and STRUCT keys. A nested key counts the rows holding any -0.0 leaf and any
+# +0.0 leaf; once one of the counts reaches zero, every zero leaf of the stored key takes the other sign. Every zero
+# row shares one sign before each check, and the signs are compared through ::VARCHAR, where they are visible.
+statement ok
+CREATE TABLE z317(id INT, g INT, k DOUBLE);
+
+statement ok
+INSERT INTO z317 VALUES (1,1,'-0.0'),(2,2,'-0.0'),(3,3,1.5),(4,4,NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW z317_list AS SELECT DISTINCT [k] AS lk FROM z317;
+
+statement ok
+CREATE VIEW z317_list_expected AS SELECT DISTINCT [k] AS lk FROM z317;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_struct AS SELECT DISTINCT {'x': k} AS st FROM z317;
+
+statement ok
+CREATE VIEW z317_struct_expected AS SELECT DISTINCT {'x': k} AS st FROM z317;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_array AS SELECT DISTINCT [k, k, 2.0]::DOUBLE[3] AS ak, g % 2 AS p FROM z317;
+
+statement ok
+CREATE VIEW z317_array_expected AS SELECT DISTINCT [k, k, 2.0]::DOUBLE[3] AS ak, g % 2 AS p FROM z317;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_group AS SELECT {'x': k, 'y': [k::FLOAT, NULL], 'n': 'a'} AS nk, COUNT(*) c, SUM(id) s FROM z317 GROUP BY nk;
+
+statement ok
+CREATE VIEW z317_group_expected AS SELECT {'x': k, 'y': [k::FLOAT, NULL], 'n': 'a'} AS nk, COUNT(*) c, SUM(id) s FROM z317 GROUP BY nk;
+
+# The aux-state DISTINCT path (type 8) feeds the same nested-key sign counts from its tuple transitions.
+statement ok
+SET openivm_distinct_aux_state=true;
+
+statement ok
+CREATE MATERIALIZED VIEW z317_aux AS SELECT lk, SUM(id) s FROM (SELECT DISTINCT [k] AS lk, id FROM z317) d GROUP BY lk;
+
+statement ok
+SET openivm_distinct_aux_state=false;
+
+statement ok
+CREATE VIEW z317_aux_expected AS SELECT lk, SUM(id) s FROM (SELECT DISTINCT [k] AS lk, id FROM z317) d GROUP BY lk;
+
+foreach variant list struct array group aux
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+# Round 1 (the issue's repro plus batched conflicting DML): every -0.0 row is replaced by +0.0, a NULL and a 2.0 become
+# +0.0, and a transient -0.0 row is inserted, updated and deleted in the same batch. (An UPDATE between SQL-equal zeros
+# keeps the stored sign, so signs change through other values or delete and insert.)
+statement ok
+DELETE FROM z317 WHERE id IN (1, 2);
+
+statement ok
+INSERT INTO z317 VALUES (5,1,0.0),(6,2,2.0),(7,5,2.0),(8,3,'-0.0');
+
+statement ok
+UPDATE z317 SET k = 0.0 WHERE id = 6;
+
+statement ok
+UPDATE z317 SET k = 0.0 WHERE id = 4;
+
+statement ok
+UPDATE z317 SET g = 6 WHERE id = 8;
+
+statement ok
+DELETE FROM z317 WHERE id IN (7, 8);
+
+foreach variant list struct array group aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT lk::VARCHAR FROM z317_list WHERE lk = [0.0::DOUBLE];
+----
+[0.0]
+
+query I
+SELECT st::VARCHAR FROM z317_struct WHERE st.x = 0;
+----
+{'x': 0.0}
+
+# Round 2: every zero turns back to -0.0, a 3.0 updated into it, alongside a new NULL key and a non-zero key that
+# changes.
+statement ok
+INSERT INTO z317 VALUES (9,1,'-0.0'),(10,6,NULL),(12,2,3.0);
+
+statement ok
+UPDATE z317 SET k = '-0.0' WHERE id = 12;
+
+statement ok
+DELETE FROM z317 WHERE id IN (4, 5, 6);
+
+statement ok
+UPDATE z317 SET k = -1.5 WHERE id = 3;
+
+foreach variant list struct array group aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT lk::VARCHAR FROM z317_list WHERE lk = [0.0::DOUBLE];
+----
+[-0.0]
+
+# Round 3: the issue's exact repro, every row deleted and a single +0.0 row inserted.
+statement ok
+DELETE FROM z317;
+
+statement ok
+INSERT INTO z317 VALUES (11, 1, 0.0);
+
+foreach variant list struct array group aux
+
+statement ok
+PRAGMA refresh('z317_${variant}');
+
+query I
+SELECT type = CASE WHEN '${variant}' = 'aux' THEN 8 ELSE 0 END FROM openivm_views WHERE view_sql_name='z317_${variant}';
+----
+true
+
+query I
+SELECT count(*) FROM ((SELECT * FROM z317_${variant} EXCEPT ALL SELECT * FROM z317_${variant}_expected) UNION ALL (SELECT * FROM z317_${variant}_expected EXCEPT ALL SELECT * FROM z317_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317_${variant} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317_${variant}));
+----
+0
+
+endloop
+
+query I
+SELECT lk::VARCHAR FROM z317_list;
+----
+[0.0]
+
+query I
+SELECT st::VARCHAR FROM z317_struct;
+----
+{'x': 0.0}

@@ -1679,14 +1679,36 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 // flip it once its last supporting row disappears. Only groups in the delta can lose support, which
 // also keeps every flipped key inside the publication scope. Assigning the complete row lets the
 // insert rule turn this into delete-and-insert, since an in-place update drops SQL-equal assignments.
+// A nested key flips all its zeros to +0.0 once no row holds a -0.0 leaf, and to -0.0 once none holds a +0.0 one.
+// Then every row agrees on the sign of every zero leaf; keys whose rows mix signs keep their representative.
 static string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys,
                                      const vector<string> &aggregates,
                                      const unordered_map<string, string> &group_sign_counts,
+                                     const unordered_map<string, string> &negative_zero_counts,
+                                     const unordered_map<string, string> &positive_zero_counts,
+                                     const std::function<LogicalType(const string &)> &key_type,
                                      const string &group_count_column, const string &delta_rows, SqlDialect dialect) {
 	vector<string> flips;
 	vector<string> assignments;
 	for (auto &key : keys) {
 		auto quoted_key = SqlUtils::QuoteIdentifier(key);
+		auto negative_zeros = negative_zero_counts.find(quoted_key);
+		auto positive_zeros = positive_zero_counts.find(quoted_key);
+		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
+		    dialect == SqlDialect::DUCKDB) {
+			auto type = key_type(key);
+			auto to_positive = "(" + negative_zeros->second + " = 0 AND " +
+			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, true) + ")";
+			auto to_negative = "(" + positive_zeros->second + " = 0 AND " +
+			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, false) + ")";
+			assignments.push_back(quoted_key + " = CASE WHEN " + to_positive + " THEN " +
+			                      SqlUtils::NestedZeroSignSQL(quoted_key, type, false) + " WHEN " + to_negative +
+			                      " THEN " + SqlUtils::NestedZeroSignSQL(quoted_key, type, true) + " ELSE " +
+			                      quoted_key + " END");
+			flips.push_back(to_positive);
+			flips.push_back(to_negative);
+			continue;
+		}
 		auto count = group_sign_counts.find(quoted_key);
 		if (count == group_sign_counts.end()) {
 			assignments.push_back(quoted_key + " = " + quoted_key);
@@ -2037,12 +2059,23 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		}
 	}
 	auto group_sign_counts = DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
+	auto negative_zero_counts = DetectIndexedStateColumns(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
+	auto positive_zero_counts = DetectIndexedStateColumns(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
+	auto key_type = [&](const string &key) {
+		auto column = std::find(column_names.begin(), column_names.end(), key);
+		auto index = NumericCast<idx_t>(column - column_names.begin());
+		if (column == column_names.end() || index >= options.column_types.size()) {
+			throw InternalException("Nested group key %s has no stored type", key);
+		}
+		return options.column_types[index];
+	};
 	// Insertions only add support, so an insert-only refresh never flips a stored zero key.
 	string sign_fixup;
 	if (!insert_only) {
 		auto delta_rows = delta_view + " openivm_touched WHERE " + (delta_ts_filter.empty() ? "TRUE" : delta_ts_filter);
-		sign_fixup = BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, group_count_column,
-		                                    delta_rows, options.dialect);
+		sign_fixup =
+		    BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, negative_zero_counts,
+		                           positive_zero_counts, key_type, group_count_column, delta_rows, options.dialect);
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {

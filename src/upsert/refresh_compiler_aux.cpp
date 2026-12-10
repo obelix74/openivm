@@ -1121,6 +1121,17 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			auto &key = IndexedStateColumn(column_names, column, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
 			expression =
 			    "CASE WHEN " + SqlUtils::NegativeZeroSQL(group_input(key), options.dialect) + " THEN 1 ELSE 0 END";
+		} else if (StringUtil::StartsWith(column, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) ||
+		           StringUtil::StartsWith(column, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX)) {
+			const bool negative = StringUtil::StartsWith(column, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
+			auto &key = IndexedStateColumn(column_names, column,
+			                               negative ? openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX
+			                                        : openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
+			auto key_index =
+			    NumericCast<idx_t>(std::find(column_names.begin(), column_names.end(), key) - column_names.begin());
+			expression = "CASE WHEN " +
+			             SqlUtils::NestedSignedZeroSQL(group_input(key), options.column_types.at(key_index), negative) +
+			             " THEN 1 ELSE 0 END";
 		} else if (StringUtil::StartsWith(column, openivm::NAN_COUNT_COL_PREFIX)) {
 			expression = "CASE WHEN isnan(" + sum_input + ") THEN 1 ELSE 0 END";
 		} else if (StringUtil::StartsWith(column, openivm::POS_INF_COUNT_COL_PREFIX) ||

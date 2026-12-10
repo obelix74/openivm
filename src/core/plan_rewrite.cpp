@@ -14,6 +14,7 @@
 #include "duckdb/optimizer/filter_pushdown.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -1937,6 +1938,31 @@ static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
 	return current;
 }
 
+static constexpr const char *NESTED_VALUE_COLUMN = "openivm_value";
+
+// Binds a DuckDB SQL predicate over the column NESTED_VALUE_COLUMN, then substitutes `value` for that column.
+static unique_ptr<Expression> BindValuePredicate(ClientContext &context, const string &predicate,
+                                                 const Expression &value) {
+	auto statement =
+	    SqlUtils::TryParseSelect("SELECT " + predicate + " FROM (SELECT CAST(NULL AS " +
+	                             value.GetReturnType().ToString() + ") AS " + NESTED_VALUE_COLUMN + ") openivm_input");
+	if (!statement) {
+		throw InternalException("OpenIVM could not parse the nested zero-sign predicate %s", predicate);
+	}
+	Planner planner(context);
+	planner.CreatePlan(std::move(statement));
+	auto result = std::move(planner.plan->expressions[0]);
+	std::function<void(unique_ptr<Expression> &)> substitute = [&](unique_ptr<Expression> &expression) {
+		if (expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			expression = value.Copy();
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*expression, substitute);
+	};
+	substitute(result);
+	return result;
+}
+
 void InjectGroupSignCounts(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
 	auto spine = FindAggregateOutputSpine(plan.get());
 	auto *aggregate = SpineAggregate(spine);
@@ -1963,17 +1989,30 @@ void InjectGroupSignCounts(ClientContext &context, Binder &binder, unique_ptr<Lo
 			continue;
 		}
 		auto &group = aggregate->groups[binding.column_index];
-		if (!group->GetReturnType().IsFloating()) {
+		auto add_count = [&](unique_ptr<Expression> predicate, const char *prefix) {
+			auto argument = make_uniq<BoundCaseExpression>(
+			    std::move(predicate), make_uniq<BoundConstantExpression>(Value::INTEGER(1)),
+			    make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER)));
+			auto alias = string(prefix) + to_string(index);
+			ColumnBinding count_binding(aggregate->aggregate_index, ProjectionIndex(aggregate->expressions.size()));
+			aggregate->expressions.push_back(MakeAggregate(context, "count", std::move(argument), alias));
+			aggregate->ResolveOperatorTypes();
+			PropagateHiddenBindingThroughProjectionPath(spine.projections, count_binding, LogicalType::BIGINT, alias);
+		};
+		if (group->GetReturnType().IsFloating()) {
+			add_count(MakeNegativeZeroExpression(context, optimizer, group->Copy()),
+			          openivm::GROUP_SIGN_COUNT_COL_PREFIX);
+			injected++;
 			continue;
 		}
-		auto argument = make_uniq<BoundCaseExpression>(MakeNegativeZeroExpression(context, optimizer, group->Copy()),
-		                                               make_uniq<BoundConstantExpression>(Value::INTEGER(1)),
-		                                               make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER)));
-		auto alias = string(openivm::GROUP_SIGN_COUNT_COL_PREFIX) + to_string(index);
-		ColumnBinding count_binding(aggregate->aggregate_index, ProjectionIndex(aggregate->expressions.size()));
-		aggregate->expressions.push_back(MakeAggregate(context, "count", std::move(argument), alias));
-		aggregate->ResolveOperatorTypes();
-		PropagateHiddenBindingThroughProjectionPath(spine.projections, count_binding, LogicalType::BIGINT, alias);
+		// A nested key can hold zeros of both signs; count the rows holding each.
+		auto negative = SqlUtils::NestedSignedZeroSQL(NESTED_VALUE_COLUMN, group->GetReturnType(), true);
+		if (negative.empty()) {
+			continue;
+		}
+		auto positive = SqlUtils::NestedSignedZeroSQL(NESTED_VALUE_COLUMN, group->GetReturnType(), false);
+		add_count(BindValuePredicate(context, negative, *group), openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
+		add_count(BindValuePredicate(context, positive, *group), openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
 		injected++;
 	}
 	if (injected) {

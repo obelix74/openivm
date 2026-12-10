@@ -58,6 +58,94 @@ string SqlUtils::FloatingRepresentativeSQL(const string &value, const string &ne
 	       " END";
 }
 
+static bool HasFloatingLeaf(const LogicalType &type) {
+	return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
+}
+
+// Lists, arrays and structs reach their leaves without MAP, UNION or VARIANT.
+static bool ReachesFloatingLeaves(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		return true;
+	case LogicalTypeId::LIST:
+		return ReachesFloatingLeaves(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ReachesFloatingLeaves(ArrayType::GetChildType(type));
+	case LogicalTypeId::STRUCT:
+		for (auto &field : StructType::GetChildTypes(type)) {
+			if (HasFloatingLeaf(field.second) && !ReachesFloatingLeaves(field.second)) {
+				return false;
+			}
+		}
+		return HasFloatingLeaf(type);
+	default:
+		return false;
+	}
+}
+
+static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
+	if (type.IsFloating()) {
+		return "(" + value + " = 0 AND " + (negative ? "" : "NOT ") + "signbit(" + value + "))";
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_zero_" + to_string(depth);
+		return "COALESCE(list_bool_or(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
+		       NestedSignedZero(element, child, negative, depth + 1) + ", false))), false)";
+	}
+	vector<string> fields;
+	auto &children = StructType::GetChildTypes(type);
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (HasFloatingLeaf(children[i].second)) {
+			auto field = "struct_extract_at(" + value + ", " + to_string(i + 1) + ")";
+			fields.push_back("COALESCE(" + NestedSignedZero(field, children[i].second, negative, depth) + ", false)");
+		}
+	}
+	return "(" + StringUtil::Join(fields, " OR ") + ")";
+}
+
+static string NestedZeroSign(const string &value, const LogicalType &type, bool negative, idx_t depth) {
+	if (!HasFloatingLeaf(type)) {
+		return value;
+	}
+	if (type.IsFloating()) {
+		return "CASE WHEN " + value + " = 0 THEN " + (negative ? "-" : "") + "abs(" + value + ") ELSE " + value +
+		       " END";
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_zero_" + to_string(depth);
+		auto list = "list_transform(" + value + ", lambda " + element + ": " +
+		            NestedZeroSign(element, child, negative, depth + 1) + ")";
+		return type.id() == LogicalTypeId::LIST ? list : "CAST(" + list + " AS " + type.ToString() + ")";
+	}
+	vector<string> fields;
+	auto &children = StructType::GetChildTypes(type);
+	const bool unnamed = StructType::IsUnnamed(type);
+	for (idx_t i = 0; i < children.size(); i++) {
+		auto field = NestedZeroSign("struct_extract_at(" + value + ", " + to_string(i + 1) + ")", children[i].second,
+		                            negative, depth);
+		fields.push_back(unnamed ? field : SqlUtils::QuoteIdentifier(children[i].first) + " := " + field);
+	}
+	return "CASE WHEN " + value + " IS NULL THEN NULL ELSE " + (unnamed ? "row(" : "struct_pack(") +
+	       StringUtil::Join(fields, ", ") + ") END";
+}
+
+string SqlUtils::NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return "";
+	}
+	return NestedSignedZero(value, type, negative, 0);
+}
+
+string SqlUtils::NestedZeroSignSQL(const string &value, const LogicalType &type, bool negative) {
+	if (!type.IsNested() || !ReachesFloatingLeaves(type)) {
+		return value;
+	}
+	return NestedZeroSign(value, type, negative, 0);
+}
+
 static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {
 	if (type.IsFloating()) {
 		auto target_type = decode ? (type.id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE") : "STRING";

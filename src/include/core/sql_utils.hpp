@@ -34,6 +34,11 @@ public:
 	static string NegativeZeroSQL(const string &value, SqlDialect dialect);
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
+	// DuckDB SQL testing whether a nested value holds a zero of the given sign at any floating leaf. Empty when
+	// the type is not nested or reaches a floating leaf only through a MAP, UNION or VARIANT.
+	static string NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative);
+	// The nested value with every floating zero leaf given the sign; pairs with NestedSignedZeroSQL.
+	static string NestedZeroSignSQL(const string &value, const LogicalType &type, bool negative);
 	// Encode floating values for Spark set operations, or restore their original types.
 	static string SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode = false);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
