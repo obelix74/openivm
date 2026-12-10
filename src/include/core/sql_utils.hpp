@@ -83,6 +83,9 @@ public:
 	// and QUALIFY of a SELECT, then the node's modifiers.
 	static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback);
 	static vector<string> SplitSQLStatements(const string &sql);
+	// Rewrite DuckDB string literals ('it''s') into Spark's backslash-escaped form ('it\'s').
+	// Apply exactly once, after statement splitting: the result is no longer DuckDB-lexable.
+	static string SparkStringLiteralsSQL(const string &sql);
 	static string SQLStatementPreview(const string &statement);
 	static string DeltaName(const string &name);
 	static string LastIdentifierPart(string name);

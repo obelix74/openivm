@@ -2756,7 +2756,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	if (write_query_file && !files_path.empty()) {
 		string refresh_file_path = files_path + "/openivm_upsert_queries_" + view_name + ".sql";
-		duckdb::SqlUtils::WriteFile(refresh_file_path, false, clean_query);
+		duckdb::SqlUtils::WriteFile(refresh_file_path, false,
+		                            target_dialect == SqlDialect::SPARK ? SqlUtils::SparkStringLiteralsSQL(clean_query)
+		                                                                : clean_query);
 	}
 
 	OPENIVM_DEBUG_PRINT("[UPSERT] Generated query:\n%s\n", clean_query.c_str());

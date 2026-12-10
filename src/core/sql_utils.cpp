@@ -906,6 +906,44 @@ vector<string> SqlUtils::SplitSQLStatements(const string &sql) {
 	return statements;
 }
 
+string SqlUtils::SparkStringLiteralsSQL(const string &sql) {
+	// Spark lexes '' inside a literal as two adjacent literals and treats backslash as an escape character.
+	auto tokens = Parser::Tokenize(sql);
+	string result;
+	result.reserve(sql.size());
+	idx_t cursor = 0;
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		if (tokens[i].type != SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT || sql[tokens[i].start] != '\'') {
+			continue;
+		}
+		auto start = tokens[i].start;
+		auto end = i + 1 < tokens.size() ? tokens[i + 1].start : sql.size();
+		while (end > start + 1 && sql[end - 1] != '\'') {
+			end--;
+		}
+		if (end <= start + 1) {
+			continue;
+		}
+		result.append(sql, cursor, start - cursor);
+		result += '\'';
+		for (idx_t pos = start + 1; pos + 1 < end; pos++) {
+			if (sql[pos] == '\'') {
+				// DuckDB doubles an embedded quote; the lexer guarantees its partner follows.
+				result += "\\'";
+				pos++;
+			} else if (sql[pos] == '\\') {
+				result += "\\\\";
+			} else {
+				result += sql[pos];
+			}
+		}
+		result += '\'';
+		cursor = end;
+	}
+	result.append(sql, cursor, sql.size() - cursor);
+	return result;
+}
+
 string SqlUtils::SQLStatementPreview(const string &statement) {
 	auto trimmed = TrimSQLFragment(statement);
 	string preview;

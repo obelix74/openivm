@@ -59,6 +59,95 @@ WHERE stmt_kind = 'data';
 ----
 1
 
+# Spark string literals escape with backslashes: '' is two adjacent literals in Spark, so an embedded
+# quote must render as \' and an embedded backslash as \\. This covers literals in WHERE, CASE, function
+# arguments, and the literals OpenIVM writes itself (delta metadata keyed by a quoted source table name).
+statement ok
+CREATE TABLE "sph it's \ src"(id INT, grp INT, note VARCHAR);
+
+statement ok
+INSERT INTO "sph it's \ src" VALUES (1, 1, 'it''s a \ path'), (2, 1, 'its'), (3, 2, 'plain'), (4, 2, 'x\y');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_quote_mv AS
+    SELECT grp,
+           COUNT(*) AS n,
+           SUM(CASE WHEN note = 'x\y' THEN 1 ELSE 0 END) AS backslash_hits,
+           MAX(concat(note, '-''\')) AS tagged
+    FROM "sph it's \ src"
+    WHERE note <> 'it''s a \ path'
+    GROUP BY grp;
+
+statement ok
+INSERT INTO "sph it's \ src" VALUES (5, 3, 'z');
+
+# Exact Spark literals: 'it\'s a \\ path' (WHERE), 'x\\y' (CASE), '-\'\\' (function argument) and
+# 'openivm_delta_sph it\'s \\ src' (OpenIVM-written metadata predicate).
+query IIII
+SELECT bool_or(contains(sql, '!= (''it\''s a \\ path'')')),
+       bool_or(contains(sql, '= (''x\\y'')')),
+       bool_or(contains(sql, ', ''-\''\\'')')),
+       bool_or(contains(sql, '= ''openivm_delta_sph it\''s \\ src'''))
+FROM openivm_compile_with_facts('sph_quote_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true	true	true	true
+
+# No DuckDB-style doubled quote survives in Spark output.
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE contains(sql, 'it''''s') OR contains(sql, '''-''''\'''))
+FROM openivm_compile_with_facts('sph_quote_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true	0
+
+# The reference file written for a Spark compile carries the same literals.
+query I
+SELECT contains(content, '!= (''it\''s a \\ path'')') AND NOT contains(content, 'it''''s')
+FROM read_text('__TEST_DIR__/openivm_upsert_queries_*.sql')
+WHERE contains(filename, lower(hex('sph_quote_mv')));
+----
+true
+
+# DuckDB output keeps SQL-standard doubling and leaves backslashes alone.
+query IIIII
+SELECT bool_or(contains(sql, '!= (''it''''s a \ path'')')),
+       bool_or(contains(sql, '(''x\y'')')),
+       bool_or(contains(sql, ', ''-''''\'')')),
+       bool_or(contains(sql, '''openivm_delta_sph it''''s \ src''')),
+       bool_or(contains(sql, '\\') OR contains(sql, 'it\''s'))
+FROM openivm_compile_with_facts('sph_quote_mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	true	true	true	false
+
+statement ok
+INSERT INTO "sph it's \ src" VALUES (6, 1, 'it''s a \ path'), (7, 2, 'x\y'), (8, 4, 'new\''one');
+
+statement ok
+DELETE FROM "sph it's \ src" WHERE id IN (2, 5);
+
+statement ok
+UPDATE "sph it's \ src" SET note = 'it''s a \ path' WHERE id = 3;
+
+statement ok
+UPDATE "sph it's \ src" SET note = 'x\y', grp = 1 WHERE id = 1;
+
+statement ok
+PRAGMA refresh('sph_quote_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT grp, n, backslash_hits, tagged FROM sph_quote_mv
+     EXCEPT ALL
+     SELECT grp, COUNT(*), SUM(CASE WHEN note = 'x\y' THEN 1 ELSE 0 END), MAX(concat(note, '-''\'))
+     FROM "sph it's \ src" WHERE note <> 'it''s a \ path' GROUP BY grp)
+    UNION ALL
+    (SELECT grp, COUNT(*), SUM(CASE WHEN note = 'x\y' THEN 1 ELSE 0 END), MAX(concat(note, '-''\'))
+     FROM "sph it's \ src" WHERE note <> 'it''s a \ path' GROUP BY grp
+     EXCEPT ALL
+     SELECT grp, n, backslash_hits, tagged FROM sph_quote_mv)
+);
+----
+0
+
 # Spark null-safe join conditions should use <=> rather than IS NOT DISTINCT FROM.
 statement ok
 CREATE TABLE sph_null_l(id INT, k INT);
