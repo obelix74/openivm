@@ -717,6 +717,46 @@ SELECT count(*) FROM (SELECT * FROM wide_ref EXCEPT ALL SELECT * FROM wide);
 ----
 0
 
+# The same with a DOUBLE cast of the closure column and an empty delta on the other source: that source's
+# seed term still contributes its DOUBLE output type to the seed UNION.
+statement ok
+CREATE TABLE big_s (n BIGINT);
+
+statement ok
+CREATE TABLE big_g (n BIGINT);
+
+statement ok
+INSERT INTO big_s VALUES (1);
+
+statement ok
+INSERT INTO big_g VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW wide_self AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM big_s
+    UNION
+    SELECT c.n::DOUBLE FROM c JOIN big_g ON c.n = big_g.n
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'wide_self';
+----
+12
+
+statement ok
+INSERT INTO big_s VALUES (9007199254740993);
+
+statement ok
+PRAGMA refresh('wide_self');
+
+query I
+SELECT n FROM wide_self ORDER BY n;
+----
+1
+9007199254740993
+
 # ============================================================
 # Columns qualified by schema stay FULL_REFRESH
 # ============================================================
