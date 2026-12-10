@@ -1253,9 +1253,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 
 	// Insert-only batches extend the stored closure semi-naively. Any delete or update, a downstream view
 	// that reads this view's delta, or a non-DuckDB target recomputes instead.
-	if (recursive_semi_naive && !force_full_refresh && !metadata_requires_full_refresh && !adaptive_recompute &&
-	    !full_recompute_needs_cascade_delta && duckdb_target && !shared_storage && !cross_system &&
-	    !active_facts.compile_only && view_time_travel_pins.Empty() && refresh_delta_activity &&
+	// The stored closure is only extended while the query still binds as it did at CREATE. A macro, view or user
+	// function defined since then can shadow a built-in the query calls, and the new facts would mix both
+	// bindings. Recheck eligibility on every refresh; a full recompute rebinds the whole closure.
+	bool recursive_binding_valid = false;
+	if (recursive_semi_naive) {
+		con.context->RunFunctionInTransaction(
+		    [&]() { recursive_binding_valid = IsSemiNaiveRecursiveView(*con.context, view_query_sql); });
+	}
+	if (recursive_semi_naive && !recursive_binding_valid) {
+		OPENIVM_DEBUG_PRINT("[UPSERT] Recursive view '%s' no longer qualifies for semi-naive refresh\n",
+		                    view_name.c_str());
+	}
+	if (recursive_semi_naive && recursive_binding_valid && !force_full_refresh && !metadata_requires_full_refresh &&
+	    !adaptive_recompute && !full_recompute_needs_cascade_delta && duckdb_target && !shared_storage &&
+	    !cross_system && !active_facts.compile_only && view_time_travel_pins.Empty() && refresh_delta_activity &&
 	    !refresh_delta_activity->any_has_deletes) {
 		auto semi_naive_start = profile_now();
 		auto specs = BuildGroupRecomputeDeltaSpecs(metadata, view_name, con, delta_table_names, view_catalog_name,

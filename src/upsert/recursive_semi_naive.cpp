@@ -270,6 +270,18 @@ bool IsSemiNaiveRecursiveView(ClientContext &context, const string &sql) {
 			    "[RECURSIVE] Recursive CTE has a non-monotone operator or a volatile function; keeping FULL_REFRESH\n");
 			return false;
 		}
+		// Semi-naive evaluation drops a derived fact when an equal one is already stored, so the result must not
+		// depend on which of several SQL-equal representations (0.0 and -0.0, say) a fact carries. A step such as
+		// signbit(n) can tell them apart, and a fresh evaluation seeds the new representation and derives from it,
+		// which the membership check against the stored one would miss. A closure column whose type can hide a
+		// value's identity therefore stays on full refresh. Columns of other types are compared exactly.
+		for (auto &type : planner.types) {
+			if (SqlUtils::EqualityCanHideValueIdentity(type)) {
+				OPENIVM_DEBUG_PRINT("[RECURSIVE] Closure column type %s can hide value identity; keeping FULL_REFRESH\n",
+				                    type.ToString().c_str());
+				return false;
+			}
+		}
 	} catch (std::exception &) {
 		return false;
 	}

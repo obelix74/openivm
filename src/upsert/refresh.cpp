@@ -16,6 +16,7 @@
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "upsert/refresh_compiler.hpp"
+#include "upsert/recursive_semi_naive.hpp"
 #include "upsert/refresh_cost_model.hpp"
 #include "upsert/refresh_internal.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -1117,7 +1118,20 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
-	const bool full_refresh = metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH;
+	const auto skip_view_type = metadata.GetViewType(view_name);
+	const bool full_refresh = skip_view_type == RefreshType::FULL_REFRESH;
+	if (skip_view_type == RefreshType::RECURSIVE_SEMI_NAIVE) {
+		// A recursive view cannot carry a plan-signature proof: DuckDB does not treat a recursive CTE as a
+		// repeatable plan. Its stored closure is reused only while the query still binds the way it did at CREATE,
+		// which the CREATE-time eligibility check establishes. A macro, view or user function defined since then
+		// can shadow a built-in the query calls and change the result without writing a source delta.
+		bool still_eligible = false;
+		con.context->RunFunctionInTransaction(
+		    [&]() { still_eligible = IsSemiNaiveRecursiveView(*con.context, metadata.GetViewQuery(view_name)); });
+		if (!still_eligible) {
+			return false;
+		}
+	}
 	if (full_refresh) {
 		if (!full_refresh_plan) {
 			return false;

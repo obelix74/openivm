@@ -910,3 +910,230 @@ query I
 SELECT type FROM openivm_views WHERE view_sql_name = 'through_view';
 ----
 3
+
+# ============================================================
+# Review of #347: gating, binding revalidation, reclassification
+# ============================================================
+
+# A closure column whose type can hide a value's identity stays on full refresh. The step below can tell
+# +0.0 from -0.0 with signbit, and a fresh evaluation seeds -0.0 and derives 2 from it. The membership check
+# of a semi-naive refresh would discard -0.0 against the stored +0.0 and miss that fact.
+statement ok
+CREATE TABLE zs (n DOUBLE);
+
+statement ok
+INSERT INTO zs VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW zero_closure AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM zs
+    UNION
+    SELECT CASE WHEN n = 1 THEN 0::DOUBLE ELSE 2::DOUBLE END FROM c WHERE n = 1 OR signbit(n)
+)
+SELECT * FROM c;
+
+statement ok
+CREATE VIEW zero_closure_ref AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM zs
+    UNION
+    SELECT CASE WHEN n = 1 THEN 0::DOUBLE ELSE 2::DOUBLE END FROM c WHERE n = 1 OR signbit(n)
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'zero_closure';
+----
+3
+
+statement ok
+INSERT INTO zs VALUES ('-0.0'::DOUBLE);
+
+statement ok
+PRAGMA refresh('zero_closure');
+
+query I
+SELECT count(*) FROM zero_closure WHERE n = 2;
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT * FROM zero_closure EXCEPT ALL SELECT * FROM zero_closure_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM zero_closure_ref EXCEPT ALL SELECT * FROM zero_closure);
+----
+0
+
+# An INT closure has no representation to hide, so it still takes the semi-naive path.
+statement ok
+CREATE TABLE zi (n INT);
+
+statement ok
+INSERT INTO zi VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW int_closure AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM zi
+    UNION
+    SELECT n + 1 FROM c WHERE n < 4
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'int_closure';
+----
+12
+
+# A macro defined after CREATE shadows a built-in the closure calls. The stored closure was computed with the
+# built-in, so neither an empty refresh nor an insert batch may reuse it.
+statement ok
+CREATE TABLE ab (n INT);
+
+statement ok
+INSERT INTO ab VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW abs_closure AS
+WITH RECURSIVE c(n) AS (
+    SELECT abs(n) FROM ab
+    UNION
+    SELECT n + 1 FROM c WHERE n < 3
+)
+SELECT * FROM c;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'abs_closure';
+----
+12
+
+query I
+SELECT n FROM abs_closure ORDER BY n;
+----
+1
+2
+3
+
+statement ok
+CREATE MACRO abs(x) AS x + 10;
+
+# No source delta: the empty refresh must rebind and recompute, not skip.
+statement ok
+PRAGMA refresh('abs_closure');
+
+query I
+SELECT n FROM abs_closure ORDER BY n;
+----
+11
+
+# Several operations on the same rows before one refresh.
+statement ok
+INSERT INTO ab VALUES (2), (5);
+
+statement ok
+DELETE FROM ab WHERE n = 5;
+
+statement ok
+INSERT INTO ab VALUES (5), (2);
+
+statement ok
+PRAGMA refresh('abs_closure');
+
+query I
+SELECT n FROM abs_closure ORDER BY n;
+----
+11
+12
+15
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM abs_closure EXCEPT ALL
+    (WITH RECURSIVE c(n) AS (SELECT abs(n) FROM ab UNION SELECT n + 1 FROM c WHERE n < 3) SELECT * FROM c));
+----
+0
+
+statement ok
+DROP MACRO abs;
+
+# A recursive view created by an earlier version is stored as FULL_REFRESH with an older classification version.
+# Refreshing it reclassifies it, and an eligible recursive view becomes RECURSIVE_SEMI_NAIVE.
+statement ok
+CREATE TABLE ru (n INT);
+
+statement ok
+INSERT INTO ru VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW upgraded AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM ru
+    UNION
+    SELECT n + 1 FROM c WHERE n < 4
+)
+SELECT * FROM c;
+
+statement ok
+CREATE VIEW upgraded_ref AS
+WITH RECURSIVE c(n) AS (
+    SELECT n FROM ru
+    UNION
+    SELECT n + 1 FROM c WHERE n < 4
+)
+SELECT * FROM c;
+
+statement ok
+UPDATE openivm_views SET type = 3, classification_version = 'previous' WHERE view_sql_name = 'upgraded';
+
+statement ok
+INSERT INTO ru VALUES (3), (7);
+
+statement ok
+DELETE FROM ru WHERE n = 7;
+
+statement ok
+INSERT INTO ru VALUES (7), (2);
+
+statement ok
+PRAGMA refresh('upgraded');
+
+query II
+SELECT type, classification_version IS NULL FROM openivm_views WHERE view_sql_name = 'upgraded';
+----
+12	true
+
+query I
+SELECT count(*) FROM (SELECT * FROM upgraded EXCEPT ALL SELECT * FROM upgraded_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM upgraded_ref EXCEPT ALL SELECT * FROM upgraded);
+----
+0
+
+# The upgraded view takes the semi-naive path on its next insert batch.
+statement ok
+INSERT INTO ru VALUES (20), (3);
+
+statement ok
+PRAGMA refresh('upgraded');
+
+query I
+SELECT count(*) FROM (SELECT * FROM upgraded EXCEPT ALL SELECT * FROM upgraded_ref);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM upgraded_ref EXCEPT ALL SELECT * FROM upgraded);
+----
+0
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'upgraded';
+----
+12

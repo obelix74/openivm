@@ -1302,6 +1302,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	idx_t lineage_entry_count = 0;
 	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
+	// A linear recursive CTE keeps the full-refresh storage and SQL, with semi-naive refresh for inserts.
+	// Query-dependent bindings stay on full refresh, as they do for every other refresh type. Decided before
+	// the reclassification branch below, so an existing recursive view that is now eligible is upgraded too.
+	const bool recursive_semi_naive = refresh_type == RefreshType::FULL_REFRESH && !has_query_dependent_binding &&
+	                                  view_query == original_view_query && !target_is_ducklake &&
+	                                  facts.ducklake_table_info.empty() && metadata_location.IsNative() &&
+	                                  IsSemiNaiveRecursiveView(context, view_query);
 	if (parse_data_ref.reclassify) {
 		// A state-free projection can keep its data and the exact watermark at which it was built.
 		bool reuse_storage = false;
@@ -1338,6 +1345,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
+			if (recursive_semi_naive) {
+				// Same storage as a full-refresh view; only the type changes. Like a freshly created recursive
+				// view it carries no classification version, so it is not reclassified again.
+				OPENIVM_DEBUG_PRINT("[CREATE MV] Reclassified %s as a semi-naive recursive view\n", view_name.c_str());
+				return finish_reclassification(", type = " + to_string(int(RefreshType::RECURSIVE_SEMI_NAIVE)));
+			}
 			return finish_reclassification();
 		}
 	}
@@ -1666,12 +1679,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
-	// A linear recursive CTE keeps the full-refresh storage and SQL, with semi-naive refresh for inserts.
-	// Query-dependent bindings stay on full refresh, as they do for every other refresh type.
-	const bool recursive_semi_naive = refresh_type == RefreshType::FULL_REFRESH && !has_query_dependent_binding &&
-	                                  view_query == original_view_query && !target_is_ducklake &&
-	                                  facts.ducklake_table_info.empty() && metadata_location.IsNative() &&
-	                                  IsSemiNaiveRecursiveView(context, view_query);
 	const auto stored_refresh_type = recursive_semi_naive ? RefreshType::RECURSIVE_SEMI_NAIVE : refresh_type;
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && !recursive_semi_naive && view_query == original_view_query &&
