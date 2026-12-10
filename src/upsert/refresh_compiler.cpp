@@ -1330,13 +1330,12 @@ static string BuildAffectedGroupCascadeSQL(const string &view_name, const string
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp = SqlUtils::QuoteIdentifier("openivm_new_" + view_name);
-	auto affected = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 	old_temp = QualifySparkRefreshStage(old_temp, data_table, dialect);
 	new_temp = QualifySparkRefreshStage(new_temp, data_table, dialect);
-	return BuildRefreshStageSQL(affected, affected_subquery, dialect) +
+	return BuildRefreshStageSQL(affected_temp, affected_subquery, dialect) +
 	       BuildSnapshotDeltaRefreshSQL(data_table, recompute_query, delta_table, old_temp, new_temp,
-	                                    AffectedGroupFilter(affected, group_columns), false, dialect) +
-	       "DROP TABLE IF EXISTS " + affected + ";\n";
+	                                    AffectedGroupFilter(affected_temp, group_columns), false, dialect) +
+	       "DROP TABLE IF EXISTS " + affected_temp + ";\n";
 }
 
 static string BuildAffectedGroupRecomputeSQL(const string &view_name, const string &data_table,
@@ -1403,6 +1402,7 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
 	current_temp = QualifySparkRefreshStage(current_temp, data_table, dialect);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
+	affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 	// A group whose stored row differs only by case under the view's collation has still changed.
 	string rows = identity.DiffSelect(group_columns) + witnesses + " FROM ";
 	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + "\nFROM (\n  (" + rows +
@@ -1414,7 +1414,6 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 		sql += BuildAffectedGroupCascadeSQL(view_name, data_table, current_rows, affected_temp, changed_groups,
 		                                    group_columns, catalog_prefix, dialect);
 	} else {
-		affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 		sql += BuildAffectedGroupRecomputeSQL(view_name, data_table, current_rows, changed_groups, affected_temp,
 		                                      group_columns, output, dialect);
 	}
@@ -2945,8 +2944,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			auto affected_keys = BuildUnionDeltaAffectedKeys(view_query_sql, group_csv, delta_table_specs);
 			if (!affected_keys.empty()) {
 				if (emit_cascade_delta) {
-					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table,
-					                                    affected_keys, group_columns, catalog_prefix);
+					auto affected = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
+					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected, affected_keys,
+					                                    group_columns, catalog_prefix, dialect);
 				}
 				// Spark lowers the UNION affected-key table to a session-local view.
 				auto match = SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_tgt");
@@ -2957,9 +2957,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
 	}
 	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
-	if (!emit_cascade_delta) {
-		affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
-	}
+	affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys for large affected query\n");

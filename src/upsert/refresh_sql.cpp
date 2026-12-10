@@ -2269,23 +2269,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string post_companion;
 	string compact_delta_view_query;
 	string delete_from_view_query;
-	// force_view_delta_cascade biases has_downstream=true for recompute paths
-	// that can emit their own view-delta rows even when no downstream MV is
-	// currently registered in openivm_delta_tables.
-	//
-	// Scope: AGGREGATE_GROUP, AGGREGATE_HAVING, and FULL_REFRESH. The SIMPLE_AGGREGATE
-	// snapshot companion relies on CREATE TEMP TABLE / DROP TABLE pre/post
-	// pairs that not all dialects can carry across statement boundaries.
-	// Spark FULL_REFRESH uses a split-safe signed old/new companion below.
-	// WINDOW_PARTITION and GROUP_RECOMPUTE go through the
-	// emit_cascade_delta_for_recompute path below.
-	//
-	// emit_cascade_delta_for_recompute: WINDOW_PARTITION / GROUP_RECOMPUTE
-	// compile their own signed-multiset view-delta into openivm_delta_<view>.
-	// Treat the MV as cascade-capable so cleanup retains the emitted rows even
-	// in compile-for-cascade sessions with no registered downstream metadata.
+	// Forced cascade compilation supplies signed rows even when downstream views
+	// are not registered locally. Window and group recompute supply their own rows.
 	if ((active_facts.force_view_delta_cascade && (dispatch_refresh_type == RefreshType::AGGREGATE_GROUP ||
 	                                               dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
+	                                               dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE ||
 	                                               dispatch_refresh_type == RefreshType::FULL_REFRESH)) ||
 	    emit_cascade_delta_for_recompute) {
 		has_downstream = true;

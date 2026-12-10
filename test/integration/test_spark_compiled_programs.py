@@ -261,6 +261,58 @@ SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
     print("signed_zero_snapshot_companion: ok")
 
 
+def run_scalar_recompute_cascade(binary: Path, root: Path) -> None:
+    database = root / "scalar_recompute_cascade.db"
+    query = "SELECT any_value(v) AS a FROM src"
+    run_duckdb(
+        binary,
+        database,
+        f"""
+CREATE TABLE src(id INT, v INT);
+INSERT INTO src VALUES (1, 10), (2, 10);
+CREATE MATERIALIZED VIEW mv AS {query};
+""",
+    )
+    raw_table, view_type = run_duckdb(
+        binary, database, "SELECT 'openivm_delta_' || view_name, type FROM openivm_views;"
+    ).split(",")
+    if view_type != "1":
+        raise AssertionError(f"Scalar ANY_VALUE must stay SIMPLE_AGGREGATE, got {view_type}")
+    program = compile_program(binary, database, "mv", "spark", {}, force_view_delta_cascade=True)
+    writes = [
+        i
+        for i, sql in enumerate(program)
+        if re.search(rf"^\s*INSERT\s+INTO\s+[^\s(]*{re.escape(raw_table)}\b", sql, re.IGNORECASE | re.MULTILINE)
+    ]
+    if not writes:
+        raise AssertionError("Scalar Spark cascade did not write the raw delta")
+    program.insert(writes[-1] + 1, f"CREATE TABLE emitted AS SELECT a, openivm_multiplicity FROM {raw_table};")
+    run_duckdb(
+        binary,
+        database,
+        """
+INSERT INTO src VALUES (3, 30), (4, 40);
+UPDATE src SET v = 20 WHERE id IN (2, 3);
+DELETE FROM src WHERE id IN (1, 4);
+""",
+    )
+    run_duckdb(binary, database, "\n".join(spark_to_duckdb(sql) for sql in program))
+    mismatches = run_duckdb(
+        binary,
+        database,
+        f"""
+WITH expected AS ({query}), expected_delta AS (SELECT * FROM (VALUES (10, -1), (20, 1)))
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM mv)),
+       (SELECT count(*) FROM (FROM emitted EXCEPT ALL FROM expected_delta)),
+       (SELECT count(*) FROM (FROM expected_delta EXCEPT ALL FROM emitted));
+""",
+    )
+    if mismatches != "0,0,0,0":
+        raise AssertionError(f"Scalar Spark cascade differs in visible rows or signed raw delta: {mismatches}")
+    print("scalar_recompute_cascade: ok")
+
+
 def run_nested_zero_snapshot_companion(binary: Path, root: Path) -> None:
     database = root / "nested_zero_snapshot.db"
     query = "SELECT a.id, d.payload FROM a LEFT JOIN d ON (CASE WHEN a.id < 0 THEN 0 ELSE a.id END) = d.id"
@@ -561,6 +613,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="openivm_spark_compiled_") as temp_dir:
         root = Path(temp_dir)
         run_signed_zero_snapshot_companion(binary, root)
+        run_scalar_recompute_cascade(binary, root)
         run_nested_zero_snapshot_companion(binary, root)
         run_scenario(
             binary,
