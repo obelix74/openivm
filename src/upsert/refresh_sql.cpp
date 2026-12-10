@@ -1581,9 +1581,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	AggregateGroupsOutcome aggregate_outcome;
 	vector<GroupRecomputeDeltaSpec> aggregate_recompute_delta_specs;
-	if (duckdb_target && active_facts.force_view_delta_cascade &&
-	    dispatch_refresh_type == RefreshType::AGGREGATE_GROUP && !source_has_full_outer && !group_cols.empty() &&
-	    !group_recompute_sources.empty()) {
+	if (active_facts.force_view_delta_cascade && dispatch_refresh_type == RefreshType::AGGREGATE_GROUP &&
+	    !source_has_full_outer && !group_cols.empty() && !group_recompute_sources.empty()) {
 		aggregate_recompute_delta_specs = build_group_recompute_specs();
 	}
 	auto repair_guard = NonFiniteRepairGuard::NONE;

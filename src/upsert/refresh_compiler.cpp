@@ -2069,10 +2069,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				outcome->handled_cascade_delta = true;
 			}
 			D_ASSERT(options.cascade_context);
-			return CompileGroupRecompute(
-			    *options.cascade_context, view_name, options.view_query_sql, options.group_column_names,
-			    *options.cascade_delta_specs, options.catalog_prefix,
-			    /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", true, options.row_identity);
+			GroupRecomputeOutputOptions output;
+			if (options.render_recompute_query) {
+				output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
+				output.render_query = options.render_recompute_query;
+			}
+			return CompileGroupRecompute(*options.cascade_context, view_name, options.view_query_sql,
+			                             options.group_column_names, *options.cascade_delta_specs,
+			                             options.catalog_prefix,
+			                             /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "",
+			                             true, options.row_identity, output);
 		}
 		// Group-recompute strategy: delete affected groups, re-insert from original query.
 		// Always triggered by non-summable columns (LIST aggregates, VARCHAR literals,
