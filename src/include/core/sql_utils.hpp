@@ -70,6 +70,7 @@ public:
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql);
 	static bool HasRowLimit(SQLStatement &statement);
+	static bool HasRowLimitOrSetOperation(const string &query_sql);
 	// Projection programs can carry row retractions from windows or DISTINCT ON as well as row limits.
 	static bool CanRetractOnInsert(const string &query_sql, bool projection);
 	static void WriteFile(const string &filename, bool append, const string &compiled_query);
