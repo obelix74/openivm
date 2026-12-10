@@ -2920,8 +2920,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than
 	// silently producing a program with no `openivm_delta_<view>` rows.
 	if (group_columns.empty() || delta_table_specs.empty()) {
-		auto query = output.render_query ? output.render_query(view_query_sql, output.data_columns) : view_query_sql;
-		return CompileFullRecompute(view_name, query, catalog_prefix, emit_cascade_delta);
+		return CompileFullRecompute(view_name, view_query_sql, catalog_prefix, emit_cascade_delta);
 	}
 
 	string group_csv = SqlUtils::JoinQuotedColumns(group_columns);
@@ -2949,8 +2948,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		if (affected_query_sql.empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
 			auto affected_keys = BuildUnionDeltaAffectedKeys(view_query_sql, group_csv, delta_table_specs);
 			if (!affected_keys.empty()) {
-				render_queries(affected_keys);
 				if (emit_cascade_delta) {
+					render_queries(affected_keys);
 					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table,
 					                                    affected_keys, group_columns, catalog_prefix, dialect);
 				}
