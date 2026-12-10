@@ -1211,9 +1211,9 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
                                               const string &affected_source, const string &affected_alias,
                                               const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source,
                                               bool require_complete_scope) {
-	// A limit can promote rows. Set-operation arms can bypass the filtered scan and need an output filter.
-	if (require_complete_scope ? SqlUtils::HasRowLimitOrSetOperation(view_query_sql)
-	                           : SqlUtils::HasRowLimit(view_query_sql)) {
+	// Filtering a source below a global limit can promote rows the view never selected.
+	bool has_set_operation = false;
+	if (SqlUtils::HasRowLimit(view_query_sql, require_complete_scope ? &has_set_operation : nullptr)) {
 		return "";
 	}
 	// Lineage stores either a raw table name or a qualified SQL identity. Use
@@ -1237,6 +1237,12 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	                                                                replacement, replaced);
 	if (!replaced || pushed_query == view_query_sql) {
 		return "";
+	}
+	if (has_set_operation) {
+		// An arm can bypass the filtered scan. Keep the pushdown and scope its output as well.
+		return "SELECT openivm_lj_scoped.* FROM (" + pushed_query + ") openivm_lj_scoped WHERE EXISTS (SELECT 1 FROM " +
+		       affected_source + " " + affected_alias + " WHERE " + affected_alias + "." + lk +
+		       " IS NOT DISTINCT FROM openivm_lj_scoped." + lk + ")";
 	}
 	return pushed_query;
 }
@@ -1305,7 +1311,7 @@ static string BuildLeftJoinHybridProjectionRefresh(
 			return "";
 		}
 		pushed_query = BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql,
-		                                               affected_table, "openivm_lj_aff", lk, key_source, true);
+		                                               affected_table, "openivm_lj_aff", lk, key_source, false);
 		if (pushed_query.empty() || !key_source.cardinality_transition_check_safe) {
 			return "";
 		}
