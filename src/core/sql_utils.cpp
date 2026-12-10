@@ -1109,7 +1109,11 @@ string SqlUtils::JoinQuotedColumns(const vector<string> &columns, SqlDialect dia
 }
 
 string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias) {
-	return JoinEach(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c); });
+	return JoinQualifiedQuotedColumns(columns, alias, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c, dialect); });
 }
 
 string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias) {
@@ -1128,7 +1132,12 @@ string SqlUtils::BuildAllNullPredicate(const vector<string> &columns) {
 }
 
 string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix) {
-	return JoinEach(columns, " OR ", [&](const string &c) { return prefix + QuoteIdentifier(c) + " IS NULL"; });
+	return BuildAnyNullPredicate(columns, prefix, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix, SqlDialect dialect) {
+	return JoinEach(columns, " OR ",
+	                [&](const string &c) { return prefix + QuoteIdentifier(c, dialect) + " IS NULL"; });
 }
 
 string SqlUtils::BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect) {
@@ -1200,17 +1209,17 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 	for (auto &column : columns) {
 		key_match_only |= StringUtil::CIEquals(column, "rowid") || StringUtil::CIEquals(column, rowid_column);
 		if (std::find(keys.begin(), keys.end(), column) == keys.end()) {
-			auto quoted = QuoteIdentifier(column);
+			auto quoted = QuoteIdentifier(column, dialect);
 			updates.push_back(quoted + " = d." + quoted);
 		}
 	}
-	auto not_matched = "\nWHEN NOT MATCHED THEN INSERT (" + JoinQuotedColumns(columns) + ") VALUES (" +
-	                   JoinQualifiedQuotedColumns(columns, "d") + ");\n";
+	auto not_matched = "\nWHEN NOT MATCHED THEN INSERT (" + JoinQuotedColumns(columns, dialect) + ") VALUES (" +
+	                   JoinQualifiedQuotedColumns(columns, "d", dialect) + ");\n";
 	if (updates.empty() || key_match_only) {
 		// Nothing is updated, or the row-id form is unavailable: match on the key directly.
 		auto matched = updates.empty() ? "" : "\nWHEN MATCHED THEN UPDATE SET " + StringUtil::Join(updates, ", ");
 		return "MERGE INTO " + data_table + " v USING " + source + " d ON " +
-		       BuildNullSafeKeyPredicate(keys, "v.", "d.") + matched + not_matched;
+		       BuildNullSafeKeyPredicate(keys, "v.", "d.", dialect) + matched + not_matched;
 	}
 	// DuckDB applies matched updates in the order the join emits them. INSERT OR REPLACE and a key
 	// MERGE each pick the probe side by cardinality estimate, and when the source probes, an order

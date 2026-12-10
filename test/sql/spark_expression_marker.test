@@ -157,6 +157,55 @@ WHERE contains(sql, '"k$id"');
 0
 
 statement ok
+CREATE MATERIALIZED VIEW spark_quoted_derived_group AS
+SELECT k AS `k$id`, COUNT(*) AS n, COUNT(*) + 1 AS next_n FROM spark_key_input GROUP BY k;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_derived_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE refresh_type_name = 'AGGREGATE_GROUP'
+  AND contains(sql, 'SELECT DISTINCT `k$id`')
+  AND contains(sql, 'openivm_old_affected_');
+----
+1
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_derived_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, '"k$id"');
+----
+0
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_derived_group',
+    '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+WHERE contains(sql, 'SELECT openivm_new.`k$id`')
+  AND regexp_matches(sql, 'openivm_aff\.`k\$id` +<=> +openivm_new\.`k\$id`');
+----
+1
+
+statement ok
+CREATE MATERIALIZED VIEW spark_quoted_min AS
+SELECT k AS `k$id`, MIN(id) AS `n$id` FROM spark_key_input GROUP BY k;
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'MERGE INTO')
+  AND contains(sql, 'INSERT (`k$id`, `n$id`')
+  AND contains(sql, '`n$id` = d.`n$id`')
+  AND regexp_matches(sql, 'v\.`k\$id` +<=> +d\.`k\$id`');
+----
+1
+
+query I
+SELECT COUNT(*) FROM openivm_compile_with_facts('spark_quoted_min',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
+----
+0
+
+statement ok
 CREATE MATERIALIZED VIEW spark_window_key AS
 SELECT k AS `k$id`, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
 FROM (SELECT * FROM spark_key_input ORDER BY id LIMIT 2) s;

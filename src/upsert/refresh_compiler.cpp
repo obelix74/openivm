@@ -1343,7 +1343,7 @@ static string BuildAffectedGroupRecomputeSQL(const string &view_name, const stri
 	if (output.publication_scope) {
 		output.publication_scope->columns = keys;
 	}
-	auto match = SqlUtils::BuildNullSafeMatch(keys, "openivm_aff", "openivm_tgt");
+	auto match = SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_tgt.", dialect);
 	const vector<string> no_keys;
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_subquery, "openivm_tgt", "AS openivm_tgt",
 	                                  "openivm_aff", match, match, affected_temp, output.indexed ? keys : no_keys,
@@ -2113,7 +2113,10 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// The keyed upsert never rewrites a matched key, so it adopts the recomputed key sign; the
 		// delta-driven sign fix-up would keep the stored sign while the derived outputs change. Other
 		// dialects keep the delta-driven fix-up.
-		return BuildAffectedKeyRefreshSQL(data_table, options.view_query_sql, "  " + affected, "openivm_tgt",
+		auto recompute_query = options.dialect == SqlDialect::SPARK && options.render_repair_query
+		                           ? options.render_repair_query(options.view_query_sql, "")
+		                           : options.view_query_sql;
+		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
 		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
@@ -2521,8 +2524,9 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		for (auto &column : aggregates) {
 			marker_predicate += " AND " + column + " IS NULL";
 		}
-		auto signed_delta = BuildAffectedGroupSignedDelta(data_table, delta_view, keys, column_names, delta_ts_filter,
-		                                                  view_name + "_merge", /*persistent_scratch=*/true);
+		auto signed_delta =
+		    BuildAffectedGroupSignedDelta(data_table, delta_view, keys, column_names, delta_ts_filter,
+		                                  view_name + "_merge", /*persistent_scratch=*/true, options.dialect);
 		upsert_query = "DELETE FROM " + delta_view + " WHERE " + marker_predicate +
 		               (delta_ts_filter.empty() ? "" : " AND " + delta_ts_filter) + ";\n" + signed_delta.snapshot +
 		               merge_query + "\n" + repair + signed_delta.publish;

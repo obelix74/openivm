@@ -203,7 +203,7 @@ struct AffectedGroupSignedDelta {
 AffectedGroupSignedDelta BuildAffectedGroupSignedDelta(const string &data_table, const string &delta_table,
                                                        const vector<string> &keys, const vector<string> &columns,
                                                        const string &delta_ts_filter, const string &scratch_name,
-                                                       bool persistent_scratch);
+                                                       bool persistent_scratch, SqlDialect dialect);
 string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &query, const string &delta_table,
                                     const string &old_table, const string &new_table, const string &filter,
                                     bool use_data_modifying_ctes = false);

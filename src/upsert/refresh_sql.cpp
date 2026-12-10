@@ -2322,7 +2322,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto signed_delta = BuildAffectedGroupSignedDelta(
 		    data_table, delta_view_name, keys, column_names, delta_ts_filter, view_name,
 		    active_facts.force_view_delta_cascade && !derived_output_expressions.empty() &&
-		        target_dialect == SqlDialect::SPARK);
+		        target_dialect == SqlDialect::SPARK,
+		    target_dialect);
 		companion_query = std::move(signed_delta.snapshot);
 		post_companion = std::move(signed_delta.publish);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Affected companion query:\n%s\n", companion_query.c_str());
