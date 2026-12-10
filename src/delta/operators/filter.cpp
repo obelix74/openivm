@@ -13,6 +13,7 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_unnest.hpp"
 
 namespace duckdb {
 
@@ -25,7 +26,7 @@ bool ReferencesAny(const Expression &expr, const column_binding_set_t &bindings)
 	return found;
 }
 
-// Bindings that an outer join below `op` can NULL-pad, followed through projections that read them.
+// Follow nullable-side bindings through expressions that read them.
 void CollectNullPaddedBindings(LogicalOperator &op, column_binding_set_t &bindings) {
 	for (auto &child : op.children) {
 		CollectNullPaddedBindings(*child, bindings);
@@ -44,6 +45,15 @@ void CollectNullPaddedBindings(LogicalOperator &op, column_binding_set_t &bindin
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
 			if (ReferencesAny(*projection.expressions[i], bindings)) {
 				bindings.insert(ColumnBinding(projection.table_index, ProjectionIndex(i)));
+			}
+		}
+	} else if (op.type == LogicalOperatorType::LOGICAL_UNNEST) {
+		auto &unnest = op.Cast<LogicalUnnest>();
+		// Side-by-side lists are NULL-padded to the longest list, so one input can affect every output.
+		if (std::any_of(unnest.expressions.begin(), unnest.expressions.end(),
+		                [&](const unique_ptr<Expression> &expr) { return ReferencesAny(*expr, bindings); })) {
+			for (auto index : ProjectionIndex::GetIndexes(unnest.expressions.size())) {
+				bindings.insert(ColumnBinding(unnest.unnest_index, index));
 			}
 		}
 	}

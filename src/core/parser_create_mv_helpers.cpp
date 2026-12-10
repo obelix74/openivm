@@ -347,7 +347,7 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 		return SqlUtils::FullName(catalog, schema, name);
 	};
 	string probe =
-	    "SELECT v.view_sql_name, v.pending_after_hook, v.internal_schema, d.source_table_id, "
+	    "SELECT v.view_sql_name, v.pending_after_hook, v.internal_schema, v.full_refresh_reason, d.source_table_id, "
 	    "d.delta_schema, d.delta_table_name, h.mode, r.strategy, p.step_order, dep.edge_kind, "
 	    "cp.last_outcome, cs.sql" +
 	    string(remote ? ", v.refresh_epoch, l.owner" : ", m.query_hash") + " FROM " + table(openivm::VIEWS_TABLE) +

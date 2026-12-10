@@ -456,6 +456,45 @@ SELECT (SELECT count(*) FROM (SELECT a FROM why_random EXCEPT ALL SELECT a FROM 
 ----
 0	0
 
+# A catalog attached after LOAD can still have the prior metadata schema.
+statement ok
+ATTACH '{TEST_DIR}/full_refresh_reason_old.db' AS reason_old;
+
+statement ok
+CREATE TABLE reason_old.src(a INT);
+INSERT INTO reason_old.src VALUES (1);
+
+statement ok
+CREATE MATERIALIZED VIEW reason_old.mv AS SELECT a, random() AS r FROM reason_old.src;
+
+statement ok
+UPDATE reason_old.openivm_views SET classification_version = 'previous';
+ALTER TABLE reason_old.openivm_views DROP COLUMN full_refresh_reason;
+DETACH reason_old;
+
+statement ok
+ATTACH '{TEST_DIR}/full_refresh_reason_old.db' AS reason_old;
+
+statement ok
+INSERT INTO reason_old.src VALUES (2);
+
+statement ok
+PRAGMA refresh('reason_old.mv');
+
+query IIT
+SELECT type, classification_version != 'previous', full_refresh_reason FROM reason_old.openivm_views;
+----
+3	true	non-deterministic expression random()
+
+query II
+SELECT (SELECT count(*) FROM (SELECT a FROM reason_old.mv EXCEPT ALL SELECT a FROM reason_old.src)),
+       (SELECT count(*) FROM (SELECT a FROM reason_old.src EXCEPT ALL SELECT a FROM reason_old.mv));
+----
+0	0
+
+statement ok
+DETACH reason_old;
+
 # A direct refresh knows the publication has consumers. They can still advance
 # independently, so the first consumer must leave the delta for the second.
 statement ok

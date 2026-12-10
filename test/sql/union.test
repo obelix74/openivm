@@ -1690,3 +1690,59 @@ SELECT (SELECT count(*) FROM (FROM u335x_v EXCEPT ALL FROM u335x_v_expected)),
        (SELECT count(*) FROM (FROM u335x_v_expected EXCEPT ALL FROM u335x_v));
 ----
 0	0
+
+# A filter on an unnested nullable-side value must keep the outer join's recompute key.
+statement ok
+CREATE TABLE u342_l(k INT);
+CREATE TABLE u342_r(k INT, x INT);
+CREATE TABLE u342_blocked(k INT);
+INSERT INTO u342_l VALUES (1), (2), (NULL);
+
+statement ok
+CREATE VIEW u342_expected AS
+SELECT k, x FROM (
+    SELECT l.k, unnest([r.x, r.x]) AS x
+    FROM u342_l l LEFT JOIN u342_r r ON l.k = r.k
+    WHERE NOT EXISTS (SELECT 1 FROM u342_blocked b WHERE b.k = l.k)
+    UNION ALL SELECT 0, NULL
+) q WHERE x IS NULL OR x > 5;
+
+statement ok
+CREATE MATERIALIZED VIEW u342_mv AS
+SELECT k, x FROM (
+    SELECT l.k, unnest([r.x, r.x]) AS x
+    FROM u342_l l LEFT JOIN u342_r r ON l.k = r.k
+    WHERE NOT EXISTS (SELECT 1 FROM u342_blocked b WHERE b.k = l.k)
+    UNION ALL SELECT 0, NULL
+) q WHERE x IS NULL OR x > 5;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'u342_mv';
+----
+2
+
+statement ok
+INSERT INTO u342_r VALUES (1, 1);
+
+statement ok
+PRAGMA refresh('u342_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u342_mv EXCEPT ALL FROM u342_expected)),
+       (SELECT count(*) FROM (FROM u342_expected EXCEPT ALL FROM u342_mv));
+----
+0	0
+
+statement ok
+INSERT INTO u342_r VALUES (1, 9), (2, 1), (NULL, 9);
+UPDATE u342_r SET x = 8 WHERE k = 2;
+DELETE FROM u342_r WHERE k = 1 OR k IS NULL;
+
+statement ok
+PRAGMA refresh('u342_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM u342_mv EXCEPT ALL FROM u342_expected)),
+       (SELECT count(*) FROM (FROM u342_expected EXCEPT ALL FROM u342_mv));
+----
+0	0
