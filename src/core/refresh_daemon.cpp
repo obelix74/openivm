@@ -298,6 +298,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 
 			OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Refreshing '%s'\n", sv.view_name.c_str());
+			auto started_at = Timestamp::GetCurrentTimestamp();
 			auto before = std::chrono::steady_clock::now();
 
 			string error;
@@ -332,7 +333,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 			{
 				std::lock_guard<std::mutex> guard(state.backoff_mutex);
-				state.last_scheduled_refresh[view_key] = {now, sv.last_update};
+				state.last_scheduled_refresh[view_key] = {started_at, sv.last_update};
 			}
 			auto duration_seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - before).count();
