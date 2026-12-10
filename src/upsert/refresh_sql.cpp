@@ -2353,7 +2353,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
 		string raw_refresh_sql;
 		// The delta rows are written by position; name the internal delta table and its columns.
-		string delta_insert_target = delta_view_name + " (" + SqlUtils::JoinQuotedColumns(column_names) + ")";
+		auto insert_columns = StringUtil::Join(column_names, column_names.size(), ", ", [&](const string &column) {
+			auto name = SqlUtils::QuoteIdentifier(column);
+			return name != column && target_dialect == SqlDialect::SPARK ? DialectQuoteIdent(column, target_dialect)
+			                                                             : name;
+		});
+		string delta_insert_target = delta_view_name + " (" + insert_columns + ")";
 		if (IsEmptyDeltaPlan(plan.get())) {
 			raw_refresh_sql = BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, target_dialect);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",

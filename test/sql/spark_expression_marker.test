@@ -85,7 +85,7 @@ query I
 SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_projection', '{"target_dialect":"spark","compile_only":true}')
 WHERE refresh_type_name = 'SIMPLE_PROJECTION'
   AND contains(sql, 'INSERT INTO memory.main.openivm_delta_')
-  AND contains(sql, '("payload__entry$id_", openivm_multiplicity)');
+  AND contains(sql, '(`payload__entry$id_`, openivm_multiplicity)');
 ----
 true
 
@@ -99,7 +99,48 @@ WHERE table_name = 'spark_quoted_aggregate' AND column_name = 'sum_amount$usd';
 1
 
 statement ok
+CREATE TABLE spark_key_input (id INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO spark_key_input VALUES (1, 10), (2, 20), (3, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW spark_window_key AS
+SELECT k AS `k$id`, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+FROM (SELECT * FROM spark_key_input ORDER BY id LIMIT 2) s;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name = 'spark_window_key' AND type = 5;
+----
+1
+
+statement ok
 RESET openivm_input_dialect;
+
+statement ok
+DELETE FROM spark_key_input WHERE id = 1;
+
+statement ok
+UPDATE spark_key_input SET k = 10 WHERE id = 2;
+
+statement ok
+INSERT INTO spark_key_input VALUES (0, 10);
+
+statement ok
+PRAGMA refresh('spark_window_key');
+
+query I
+WITH expected AS (
+    SELECT k AS "k$id", ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+    FROM (SELECT * FROM spark_key_input ORDER BY id LIMIT 2) s
+)
+SELECT COUNT(*) FROM (
+    (SELECT * FROM spark_window_key EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM spark_window_key)
+) difference;
+----
+0
 
 statement ok
 SET SESSION openivm_spark_expression_markers = true;
