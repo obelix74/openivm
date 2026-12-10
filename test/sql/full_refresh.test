@@ -363,3 +363,87 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# A direct refresh knows the publication has consumers. They can still advance
+# independently, so the first consumer must leave the delta for the second.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE fr_source(id INT, seq INT, label VARCHAR, val DOUBLE);
+
+statement ok
+INSERT INTO fr_source VALUES (1, 1, 'Alpha', '-0.0'::DOUBLE), (2, 1, NULL, 4), (3, 1, NULL, 4);
+
+statement ok
+CREATE VIEW fr_expected AS SELECT label, any_value(val ORDER BY seq) AS val, len(array_agg(seq)) AS n FROM fr_source GROUP BY id, label;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_parent AS SELECT * FROM fr_expected;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_first AS SELECT * FROM fr_parent;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_second AS SELECT * FROM fr_parent;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('fr_parent', 'fr_first', 'fr_second') ORDER BY view_sql_name;
+----
+fr_first	2
+fr_parent	3
+fr_second	2
+
+statement ok
+INSERT INTO fr_source VALUES (4, 1, NULL, 4), (5, 1, NULL, 4), (6, 1, NULL, 4), (7, 1, 'temporary', 12);
+
+statement ok
+UPDATE fr_source SET label = 'ALPHA', val = '0.0'::DOUBLE WHERE id = 1;
+
+statement ok
+UPDATE fr_source SET val = 13 WHERE id = 7;
+
+statement ok
+DELETE FROM fr_source WHERE id IN (2, 7);
+
+foreach view fr_parent fr_first fr_second
+
+statement ok
+PRAGMA refresh('{view}');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM fr_expected)),
+       (SELECT count(*) FROM (FROM fr_expected EXCEPT ALL FROM {view})),
+       (SELECT count(*) FROM (SELECT hex(label), signbit(val), val, n FROM {view} EXCEPT ALL SELECT hex(label), signbit(val), val, n FROM fr_expected)),
+       (SELECT count(*) FROM (SELECT hex(label), signbit(val), val, n FROM fr_expected EXCEPT ALL SELECT hex(label), signbit(val), val, n FROM {view}));
+----
+0	0	0	0
+
+endloop
+
+query I
+SELECT count(*) FROM openivm_delta_fr_source;
+----
+0
+
+# The executed native program omits the redundant consumer lookup. A reusable
+# Spark program still reads live metadata when it is executed.
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'INSERT INTO %openivm_delta_openivm_visible_%'
+                         AND NOT contains(sql, 'WHERE EXISTS (SELECT last_update')),
+       count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_delta_fr_source% USING (SELECT COUNT(*) AS n, MIN(last_update)%')
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'fr_parent');
+----
+1	1
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('fr_parent', '{"target_dialect":"spark","compile_only":true}')
+WHERE sql LIKE 'INSERT INTO %openivm_delta_openivm_visible_%'
+  AND contains(sql, 'WHERE EXISTS (SELECT last_update');
+----
+1

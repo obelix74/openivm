@@ -890,7 +890,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 		auto source_schema = source.schema_name.empty() ? string(DEFAULT_SCHEMA) : source.schema_name;
 		delta_cleanup += RefreshMetadata::BuildDeltaCleanupSQL(
 		    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, source.catalog_name,
-		    source.catalog_name.empty() ? string() : source_schema, data_catalog);
+		    source.catalog_name.empty() ? string() : source_schema, data_catalog, duckdb);
 	}
 
 	update_ts_sql += ducklake_checkpoints;
