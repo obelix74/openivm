@@ -1823,6 +1823,64 @@ SELECT count(*) FROM ((SELECT * FROM résumé$final EXCEPT ALL SELECT id,SUM(v) 
 ----
 0
 
+# Metadata lookups pre-filter identifiers with lower(), which also folds non-ASCII case (#336).
+# Names that differ only in non-ASCII case stay distinct: each refresh must touch only its own view.
+statement ok
+CREATE TABLE "Äsrc"(id INTEGER, v INTEGER);
+
+statement ok
+CREATE TABLE "äsrc"(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO "Äsrc" VALUES (1,10),(2,20);
+
+statement ok
+INSERT INTO "äsrc" VALUES (1,100),(3,300);
+
+statement ok
+CREATE MATERIALIZED VIEW "Äsum" AS SELECT id, SUM(v) total FROM "Äsrc" GROUP BY id;
+
+statement ok
+CREATE MATERIALIZED VIEW "äsum" AS SELECT id, SUM(v) total FROM "äsrc" GROUP BY id;
+
+statement ok
+INSERT INTO "Äsrc" VALUES (1,5),(4,40);
+
+statement ok
+DELETE FROM "Äsrc" WHERE id=2;
+
+statement ok
+UPDATE "Äsrc" SET v=v+1 WHERE id=1;
+
+statement ok
+INSERT INTO "äsrc" VALUES (3,7),(5,50);
+
+statement ok
+DELETE FROM "äsrc" WHERE id=1;
+
+statement ok
+PRAGMA refresh('Äsum');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM "Äsum" EXCEPT ALL SELECT id, SUM(v) total FROM "Äsrc" GROUP BY id) UNION ALL (SELECT id, SUM(v) total FROM "Äsrc" GROUP BY id EXCEPT ALL SELECT * FROM "Äsum"));
+----
+0
+
+# "äsum" still holds its pre-DML rows.
+query II rowsort
+SELECT id, total FROM "äsum";
+----
+1	100
+3	300
+
+statement ok
+PRAGMA refresh('äsum');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM "äsum" EXCEPT ALL SELECT id, SUM(v) total FROM "äsrc" GROUP BY id) UNION ALL (SELECT id, SUM(v) total FROM "äsrc" GROUP BY id EXCEPT ALL SELECT * FROM "äsum"));
+----
+0
+
 
 # CREATE profiles follow the metadata owner even after the caller search path is restored.
 load __TEST_DIR__/profile_creation_host.db

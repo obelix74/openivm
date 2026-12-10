@@ -28,7 +28,6 @@
 #include "core/sql_utils.hpp"
 #include "core/time_travel_pins.hpp"
 #include "rules/column_hider.hpp"
-#include "upsert/recursive_semi_naive.hpp"
 #include "upsert/refresh_compiler.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -1666,17 +1665,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
-	// A linear recursive CTE keeps the full-refresh storage and SQL, with semi-naive refresh for inserts.
-	// Query-dependent bindings stay on full refresh, as they do for every other refresh type.
-	const bool recursive_semi_naive = refresh_type == RefreshType::FULL_REFRESH && !has_query_dependent_binding &&
-	                                  view_query == original_view_query && !target_is_ducklake &&
-	                                  facts.ducklake_table_info.empty() && metadata_location.IsNative() &&
-	                                  IsSemiNaiveRecursiveView(context, view_query);
-	const auto stored_refresh_type = recursive_semi_naive ? RefreshType::RECURSIVE_SEMI_NAIVE : refresh_type;
 	string full_refresh_plan;
-	if (refresh_type == RefreshType::FULL_REFRESH && !recursive_semi_naive && view_query == original_view_query &&
-	    !target_is_ducklake && metadata_location.IsNative() &&
-	    StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
+	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
+	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
 		case_insensitive_set_t sources;
 		for (auto &entry : facts.source_table_info) {
 			auto &source = entry.second;
@@ -1706,7 +1697,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
-	    "', '" + SqlUtils::EscapeSingleQuotes(view_query) + "', " + to_string((int)stored_refresh_type) + ", " +
+	    "', '" + SqlUtils::EscapeSingleQuotes(view_query) + "', " + to_string((int)refresh_type) + ", " +
 	    (has_minmax_metadata ? "true" : "false") + ", " + (analysis.found_left_join ? "true" : "false") + ", " +
 	    (analysis.found_join ? "true" : "false") + ", " + string(openivm::UTC_NOW_SQL) + ", " + refresh_val +
 	    ", false, " + group_cols_val + ", " + window_order_cols_val + ", " + agg_types_val + ", " + having_val + ", " +
@@ -1718,8 +1709,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	         ? Value(original_view_query).ToSQLString()
 	         : "null") +
 	    ", " +
-	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString()
-	                                                      : "null") +
+	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
@@ -2015,17 +2005,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// TABLE AS so those unqualified names resolve in the MV's catalog.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
-	// A linear projection can publish its already-computed signed maintenance
-	// delta. Use the existing publication table as its only physical storage.
+	// The original query has no OpenIVM helper columns, even when the normalized plan does.
 	bool share_native_storage =
-	    refresh_type == RefreshType::SIMPLE_PROJECTION &&
-	    SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !parse_data_ref.is_replace &&
-	    !metadata_spans_databases &&
-	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
-	    facts.ducklake_table_info.empty() && !analysis.found_left_join && !analysis.found_full_outer &&
+	    !parse_data_ref.is_replace && !metadata_spans_databases && facts.ducklake_table_info.empty() &&
+	    !stored_order_ordinal && Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
 	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
-	    std::none_of(output_names.begin(), output_names.end(), IncrementalTableNames::IsInternalColumn) &&
-	    (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false));
+	    (lpts_fallback || std::none_of(physical_output_names.begin(), physical_output_names.end(),
+	                                   IncrementalTableNames::IsInternalColumn)) &&
+	    (refresh_type == RefreshType::FULL_REFRESH ||
+	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
+	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !analysis.found_left_join &&
+	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {
 		// Keep the initial data and publication in one DuckLake commit. Native

@@ -390,6 +390,78 @@ SELECT {differences};
     print("nested_zero_snapshot_companion: ok")
 
 
+def run_shared_full_refresh(binary: Path, root: Path) -> None:
+    database = root / "shared full refresh.db"
+    query = "SELECT g, median(v) AS m FROM t GROUP BY g"
+    run_duckdb(
+        binary,
+        database,
+        f"""
+CREATE TABLE t(g INT, v DOUBLE);
+INSERT INTO t VALUES (1, 2), (1, 4), (NULL, '-0.0'::DOUBLE), (2, 4);
+CREATE MATERIALIZED VIEW mv AS {query};
+CREATE MATERIALIZED VIEW child AS SELECT m, signbit(m) AS negative FROM mv;
+""",
+    )
+    key, view_type = run_duckdb(
+        binary, database, "SELECT view_name, type FROM openivm_views WHERE view_sql_name = 'mv';"
+    ).split(",")
+    child_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'child';")
+    if (view_type, child_type) != ("3", "2"):
+        raise AssertionError(f"shared_full_refresh: expected types 3 and 2, got {view_type}, {child_type}")
+    backing = f"openivm_data_{key}"
+    published = f"openivm_visible_{key}"
+    program = compile_program(binary, database, "mv", "spark", {})
+    forbidden = (
+        r"\b(?:TRY|openivm_internal_value_key|list_transform|make_timestamp)\s*\(|UNNEST\s*\(\s*range\s*\(|\bCOLLATE\s+"
+    )
+    if re.search(forbidden, "\n".join(program), re.IGNORECASE):
+        raise AssertionError("shared_full_refresh: the Spark program contains DuckDB-only expressions")
+    stage = next(sql for sql in program if sql.startswith("CREATE TABLE") and "openivm_publish_next_" in sql)
+    if backing not in stage or published in stage:
+        raise AssertionError("shared_full_refresh: Spark publication must read from the separate backing table")
+    # The local backing relation is a view. Give the replay database the separate physical table Spark expects.
+    run_duckdb(
+        binary,
+        database,
+        f"DROP VIEW {backing}; CREATE TABLE {backing} AS SELECT * EXCLUDE (openivm_ordinal) FROM {published};",
+    )
+    batches = [
+        """
+UPDATE t SET v = '0.0'::DOUBLE WHERE g IS NULL;
+INSERT INTO t VALUES (1, 8), (2, 4), (3, 10), (6, 12);
+UPDATE t SET v = 11 WHERE g = 3;
+DELETE FROM t WHERE g = 6 OR (g = 1 AND v = 2);
+""",
+        "DELETE FROM t;",
+        "INSERT INTO t VALUES (NULL, '-0.0'::DOUBLE), (1, 7), (2, 7), (3, NULL);",
+    ]
+    for batch in batches:
+        run_duckdb(binary, database, batch)
+        for sql in program:
+            run_duckdb(binary, database, spark_to_duckdb(sql))
+        run_duckdb(binary, database, "PRAGMA refresh('child');")
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"""
+WITH expected AS (SELECT g, m, signbit(m) FROM ({query})),
+     visible AS (SELECT g, m, signbit(m) FROM mv),
+     maintained AS (SELECT g, m, signbit(m) FROM {backing}),
+     expected_child AS (SELECT m, signbit(m) FROM expected)
+SELECT (SELECT count(*) FROM (FROM visible EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM visible)),
+       (SELECT count(*) FROM (FROM maintained EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM maintained)),
+       (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+""",
+        )
+        if mismatches != "0,0,0,0,0,0":
+            raise AssertionError(f"shared_full_refresh: replay differs from recompute: {mismatches}")
+    print("shared_full_refresh: ok")
+
+
 def run_distinct_repair(binary: Path, database: Path) -> None:
     query = """
         SELECT SUM(y) AS s FROM (
@@ -837,6 +909,7 @@ INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
 """,
             expected_view_type=2,
         )
+        run_shared_full_refresh(binary, root)
         run_wide_projected_exists(binary, root)
         run_projected_exists_join_limit(binary, root)
         run_projected_exists_unchanged_sources(binary, root)

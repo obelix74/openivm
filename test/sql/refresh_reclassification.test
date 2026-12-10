@@ -24,7 +24,7 @@ WHERE view_sql_name = 'parent';
 statement ok
 CREATE TEMP TABLE original_parent AS
 SELECT table_oid FROM duckdb_tables()
-WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'parent');
+WHERE table_name = (SELECT 'openivm_visible_' || view_name FROM openivm_views WHERE view_sql_name = 'parent');
 
 statement ok
 SET openivm_refresh_mode = 'full';
@@ -56,12 +56,15 @@ UPDATE s SET k = 20 WHERE id IN (1, 8);
 DELETE FROM s WHERE id IN (3, 8);
 PRAGMA refresh('parent');
 
-query II
-SELECT type, (d.table_oid <> (SELECT table_oid FROM original_parent))::INT
-FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+query III
+SELECT type, (d.table_oid <> p.table_oid)::INT,
+       (p.table_oid = (SELECT table_oid FROM original_parent))::INT
+FROM openivm_views v
+JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+JOIN duckdb_tables() p ON p.table_name = 'openivm_visible_' || v.view_name
 WHERE view_sql_name = 'parent';
 ----
-0	1
+0	1	1
 
 query II
 SELECT SUM(type)::INT, COUNT(*)::INT FROM openivm_views WHERE view_sql_name IN ('child', 'leaf');
