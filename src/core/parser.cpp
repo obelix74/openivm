@@ -1380,13 +1380,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
 
-	if (refresh_type == RefreshType::FULL_REFRESH) {
-		D_ASSERT(!view_model.full_refresh_reason.empty());
-		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' uses constructs not supported for incremental maintenance (" +
-		               view_model.full_refresh_reason + "). Full refresh will be used.");
-	}
-
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
 	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
@@ -1681,6 +1674,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	                                  facts.ducklake_table_info.empty() && metadata_location.IsNative() &&
 	                                  IsSemiNaiveRecursiveView(context, view_query);
 	const auto stored_refresh_type = recursive_semi_naive ? RefreshType::RECURSIVE_SEMI_NAIVE : refresh_type;
+	// A semi-naive recursive view is not a full-refresh view: it gets neither the warning nor a reason.
+	if (stored_refresh_type == RefreshType::FULL_REFRESH) {
+		D_ASSERT(!view_model.full_refresh_reason.empty());
+		Printer::Print("Warning: materialized view '" + sql_view_name +
+		               "' uses constructs not supported for incremental maintenance (" +
+		               view_model.full_refresh_reason + "). Full refresh will be used.");
+	}
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && !recursive_semi_naive && view_query == original_view_query &&
 	    !target_is_ducklake && metadata_location.IsNative() &&
@@ -1726,9 +1726,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	         ? Value(original_view_query).ToSQLString()
 	         : "null") +
 	    ", " +
-	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
+	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString()
+	                                                      : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
-	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
+	    (stored_refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString()
+	                                                      : "null") +
 	    ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {

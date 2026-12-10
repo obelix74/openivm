@@ -35,10 +35,11 @@ WITH RECURSIVE c(src, dst) AS (
 )
 SELECT * FROM c;
 
-query I
-SELECT type FROM openivm_views WHERE view_sql_name = 'tc';
+# Semi-naive maintenance is not full refresh, so the view records no full-refresh reason.
+query II
+SELECT type, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'tc';
 ----
-12
+12	true
 
 query I
 SELECT count(*) FROM (SELECT * FROM tc EXCEPT ALL SELECT * FROM tc_ref);

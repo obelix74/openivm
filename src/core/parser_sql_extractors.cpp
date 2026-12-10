@@ -924,17 +924,23 @@ static bool RewriteAntiExistsConjuncts(SelectNode &select, idx_t &next_lookup, c
 		auto taken = [&](const string &candidate) {
 			return referenced_names.count(candidate) || outer_columns.count(candidate);
 		};
-		string name;
-		do {
-			name = "openivm_anti_lookup_" + to_string(next_lookup++);
-		} while (taken(name) || [&] {
+		auto available = [&](const string &candidate) {
+			if (taken(candidate)) {
+				return false;
+			}
 			for (idx_t i = 0; i < lookup.keys.size(); i++) {
-				if (taken(name + "_" + to_string(i))) {
-					return true;
+				if (taken(candidate + "_" + to_string(i))) {
+					return false;
 				}
 			}
-			return false;
-		}());
+			return true;
+		};
+		string name = "openivm_anti_lookup_" + to_string(next_lookup);
+		next_lookup++;
+		while (!available(name)) {
+			name = "openivm_anti_lookup_" + to_string(next_lookup);
+			next_lookup++;
+		}
 		Identifier alias(name);
 		auto keys = make_uniq<SelectNode>();
 		keys->from_table = lookup.right->from_table->Copy();
