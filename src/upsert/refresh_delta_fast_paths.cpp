@@ -20,9 +20,13 @@ static string BuildDuckLakeSnapshotActivitySQL(const string &catalog_name, int64
 	    DuckLakeChangeContains("tables_deleted_from", id) + " OR " + DuckLakeChangeContains("inlined_delete", id);
 	string structural_expr =
 	    DuckLakeChangeContains("tables_altered", id) + " OR " + DuckLakeChangeContains("tables_dropped", id);
-	return "SELECT COALESCE(bool_or(" + insert_expr + "), false), COALESCE(bool_or(" + delete_expr +
-	       "), false), COALESCE(bool_or(" + structural_expr + "), false) FROM ducklake_snapshots('" +
-	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id > " + to_string(last_snapshot_id) +
+	// Expiring a snapshot removes its activity record. Joins can also need the watermark as their old input.
+	auto watermark = to_string(last_snapshot_id);
+	auto pending = " FILTER (WHERE snapshot_id > " + watermark + "), false)";
+	return "SELECT COALESCE(bool_or(" + insert_expr + ")" + pending + ", COALESCE(bool_or(" + delete_expr + ")" +
+	       pending + ", COALESCE(bool_or(" + structural_expr + ")" + pending +
+	       ", COUNT(*) - 1 = " + to_string(current_snapshot_id - last_snapshot_id) + " FROM ducklake_snapshots('" +
+	       SqlUtils::EscapeValue(catalog_name) + "') WHERE snapshot_id >= " + watermark +
 	       " AND snapshot_id <= " + to_string(current_snapshot_id);
 }
 
@@ -72,11 +76,13 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 	};
 	auto has_inserts = flag(0);
 	auto has_deletes = flag(1);
-	auto has_structural = flag(2);
+	auto snapshot_range_complete = flag(3);
+	auto requires_full_refresh = flag(2) || !snapshot_range_complete;
+	OPENIVM_DEBUG_PRINT("[REFRESH] DuckLake snapshot range complete: %d\n", snapshot_range_complete);
 	activity.ok = true;
-	activity.has_changes = has_inserts || has_deletes || has_structural;
-	activity.has_deletes = has_deletes || has_structural;
-	activity.requires_full_refresh = has_structural;
+	activity.has_changes = has_inserts || has_deletes || requires_full_refresh;
+	activity.has_deletes = has_deletes || requires_full_refresh;
+	activity.requires_full_refresh = requires_full_refresh;
 	return activity;
 }
 
@@ -95,7 +101,7 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
 		auto sql = BuildDuckLakeSnapshotActivitySQL(loc.catalog_name, table_id, after_snapshot_id, through_snapshot_id);
 		auto result = con.Query(sql);
 		if (!result->HasError() && result->RowCount() == 1) {
-			activity.ok = true;
+			activity.ok = result->Collection().GetValue(3, 0).GetValue<bool>();
 			for (idx_t col = 0; col < 3; col++) {
 				auto changed = result->Collection().GetValue(col, 0);
 				activity.has_changes = activity.has_changes || (!changed.IsNull() && changed.GetValue<bool>());

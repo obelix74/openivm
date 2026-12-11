@@ -194,9 +194,8 @@ public:
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context, bool disable_row_group_pruner = false);
-	//! Such a program brackets each view's statements with SET openivm_internal_refresh_collation = id: ToggleCollation
-	//! first records the session's collation and pins `collation`, then restores it; transaction end closes leftovers.
-	idx_t AddCollationSwitch(string collation);
+	//! Bracket a view's refresh statements with a switch that pins its creation-time binding settings.
+	idx_t AddCollationSwitch(string collation, Value search_path = Value());
 	//! False when `id` is unknown or already switched back.
 	bool ToggleCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
@@ -253,6 +252,8 @@ private:
 		string collation;
 		bool switched = false;
 		SessionCollation caller;
+		Value search_path;
+		unique_ptr<ScopedViewSearchPath> bound_path;
 	};
 	vector<CollationSwitch> collation_switches;
 	idx_t next_collation_switch = 0;

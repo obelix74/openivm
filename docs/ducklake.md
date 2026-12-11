@@ -210,6 +210,9 @@ is backed by a DuckLake catalog, its entry in `openivm_delta_tables` is stored w
 `catalog_type = 'ducklake'`. No user configuration is needed — DuckLake-specific
 optimizations activate automatically.
 
+When a full-refresh view calls a table macro, OpenIVM uses the view's creation
+search path to resolve names inside the macro during refresh.
+
 ### Source delta detection (snapshot-based)
 
 Standard DuckDB tables use separate delta tables (`openivm_delta_<table>`) with a multiplicity
@@ -222,7 +225,8 @@ the same delta format as standard delta tables but without maintaining a separat
 
 The last-refreshed snapshot ID is stored in `openivm_delta_tables` and updated
 after each refresh. The next refresh reads changes between the stored snapshot and the
-current one.
+current one. If the stored snapshot or a later snapshot in that range has expired,
+OpenIVM recomputes the view once and resumes incremental maintenance from the new checkpoint.
 
 ### N-term telescoping join rule
 

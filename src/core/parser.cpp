@@ -461,7 +461,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// best-effort pretty-printer and has segfaulted on set-operation query nodes with
 	// incomplete CTE/query internals. LPTS remains the normalized serializer below
 	// for supported logical plans; this string is only the safe fallback input.
-	auto original_view_query = openivm::TimeTravelPins::QualifySources(context, parse_data_ref.view_query);
+	bool original_has_table_function = false;
+	auto original_view_query =
+	    openivm::TimeTravelPins::QualifySources(context, parse_data_ref.view_query, original_has_table_function);
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Internal objects for %s use %s.%s\n", view_name.c_str(),
 	                    internal_target_catalog.c_str(), internal_target_schema.c_str());
 	string data_table = IncrementalTableNames::DataTableName(view_name);
@@ -584,6 +586,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		return columns;
 	};
+	// The query as the user wrote it: the lookup rewrites below alias the outputs they replace, so the public names'
+	// provenance comes from this copy (#313).
+	auto user_query = select_statement.node->Copy();
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
 		rewritten_exists = RewriteProjectedExistsLookups(select_statement, projected_exists_exceeds_join_limit,
 		                                                 describe_lookup_source);
@@ -609,6 +614,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<Identifier> fallback_output_names;
 	vector<string> original_output_names;
 	vector<LogicalType> original_output_types;
+	vector<string> public_output_names; // the user-facing view's names for the visible outputs (#313)
+	vector<LogicalType> fallback_output_types;
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
 	string group_recompute_affected_query;
@@ -673,11 +680,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		InjectHiddenWindowPartitionKeys(*select_plan);
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names, preserve_spark_names);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
+		public_output_names = PreparePublicOutputNames(context, *user_query, select_output_names, visible_output_count,
+		                                               preserve_spark_names);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
 		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
+		fallback_output_types = select_planner.types;
 		if (target_is_ducklake || !top_k_order_suffix.empty() ||
 		    (window_reads_top_k && !post_rewrite_facts.ducklake_table_info.empty())) {
 			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
@@ -797,9 +807,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                    "using original SQL: %s\n",
 			                    view_query.c_str());
 		}
-		if (lpts_fallback) {
-			fallback_output_names = std::move(select_planner.names);
-		}
+		// Kept even when LPTS succeeds here: a later decision can still store the original SQL.
+		fallback_output_names = select_planner.names;
 		add_create_profile_step("create_compile_lpts", lpts_start,
 		                        "fallback=" + string(lpts_fallback ? "true" : "false") +
 		                            "; query_bytes=" + to_string(view_query.size()));
@@ -1440,9 +1449,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Stored order ordinal for %s\n", view_name.c_str());
 	}
 	auto aggregate_columns = std::move(view_model.group_columns);
-	if (refresh_type == RefreshType::GROUP_RECOMPUTE && !fallback_output_names.empty()) {
-		// The original query supplies the physical column names when LPTS could not render the plan.
-		auto names = BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
+	// The original query supplies the physical column names when LPTS could not render the plan: DuckDB's own
+	// deduplicated labels.
+	auto fallback_column_names =
+	    BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
+	if (refresh_type == RefreshType::GROUP_RECOMPUTE && lpts_fallback && !fallback_output_names.empty()) {
+		auto &names = fallback_column_names;
 		const auto visible_end =
 		    output_names.begin() + static_cast<vector<string>::difference_type>(visible_output_count);
 		for (auto &key : aggregate_columns) {
@@ -1465,9 +1477,21 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
-	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
-	const auto &physical_output_types = use_original_output_layout ? original_output_types : output_types;
+	// Original-SQL storage (LPTS fallback) holds the query's own names, not the sanitized ones; a replacement
+	// publishes and remaps against those real columns.
+	const bool fallback_output_layout = lpts_fallback && !use_original_output_layout && !view_model.HasSemiAntiAux();
+	const auto fallback_physical_names = IdentifiersToStrings(fallback_column_names);
+	const auto &physical_output_names = use_original_output_layout ? original_output_names
+	                                    : fallback_output_layout   ? fallback_physical_names
+	                                                               : output_names;
+	const auto &physical_output_types = use_original_output_layout ? original_output_types
+	                                    : fallback_output_layout   ? fallback_output_types
+	                                                               : output_types;
 	const bool restore_public_window_names = ducklake_backed_window && window_reads_top_k && !lpts_fallback;
+	// When the stored layout uses the sanitized output names (incremental storage, and semi/anti auxiliary state even
+	// under the LPTS fallback), the user-facing view restores the query's own names (#313). Original-SQL layouts
+	// already store DuckDB's names, so they need no renaming.
+	const bool restore_public_output_names = !use_original_output_layout && !fallback_output_layout;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());
@@ -1628,6 +1652,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				old_visible.push_back(name);
 			}
 		}
+		// A view stored from the original SQL exposes DuckDB's deduplicated labels (`X x`, `X x_1`).
+		auto replacement_names = IdentifiersToStrings(
+		    BindContext::AliasColumnNames(Identifier("openivm_initial"), replacement_planner.names, {}));
 		for (idx_t i = 0; i < replacement_planner.names.size(); i++) {
 			auto &name = replacement_planner.names[i].GetIdentifierName();
 			auto old_name = name;
@@ -1635,7 +1662,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				if (restore_public_window_names && new_visible.size() < old_visible.size()) {
 					old_name = old_visible[new_visible.size()];
 				}
-				new_visible.push_back(name);
+				new_visible.push_back(replacement_names[i]);
 				new_visible_types.push_back(replacement_planner.types[i]);
 			}
 			auto column = SqlUtils::QuoteIdentifier(name);
@@ -1660,9 +1687,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			old_public.BindView(context);
 			auto columns = old_public.GetColumnInfo();
 			old_public_names = IdentifiersToStrings(columns->names);
+			// The view's column alias list renames its leading columns (#313).
+			for (idx_t i = 0; i < old_public.aliases.size() && i < old_public_names.size(); i++) {
+				old_public_names[i] = old_public.aliases[i].GetIdentifierName();
+			}
 			old_public_types = columns->types;
 		}
-		const auto &public_names = restore_public_window_names ? original_output_names : new_visible;
+		if (parse_data_ref.reclassify && restore_public_output_names && old_public_names == new_visible) {
+			// Reclassification keeps the names of a view published before #313 with its stored names.
+			public_output_names = old_public_names;
+		}
+		const auto &public_names = restore_public_window_names   ? original_output_names
+		                           : restore_public_output_names ? public_output_names
+		                                                         : new_visible;
 		const auto &public_types = restore_public_window_names ? original_output_types : new_visible_types;
 		if (old_public_names != public_names || old_public_types != public_types) {
 			if (parse_data_ref.reclassify) {
@@ -1672,7 +1709,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    "Cannot change the visible schema of materialized view '%s' while dependent views exist",
 			    sql_view_name);
 		}
-		if (new_visible != old_visible || old_public_names != old_visible) {
+		// Dependents bind the retained publication, whose names can differ from the old maintenance table's.
+		if (has_downstream_views || new_visible != old_visible || old_public_names != old_visible) {
 			replacement_public_names = std::move(old_public_names);
 			for (auto &name : internal_columns(PublishedViewName(view_name), PublishedViewName(view_name),
 			                                   "Missing publication table for materialized view '%s'")) {
@@ -1757,6 +1795,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		               "' uses constructs not supported for incremental maintenance (" +
 		               view_model.full_refresh_reason + "). Full refresh will be used.");
 	}
+	// An unexpanded table macro or query_table can resolve names inside its body.
+	auto creation_search_path = original_has_table_function && refresh_type == RefreshType::FULL_REFRESH
+	                                ? SearchPathSetting::GetSetting(context)
+	                                : Value();
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -1785,7 +1827,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan, full_refresh_reason) "
+	    "full_refresh_plan, full_refresh_reason, creation_search_path) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1804,7 +1846,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
-	    ")";
+	    ", " + creation_search_path.ToSQLString() + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -2102,10 +2144,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// OpenIVM metadata in the physical default catalog. CREATE/REFRESH split metadata
 	// writes from DuckLake data writes because DuckDB cannot commit one transaction
 	// across both catalogs.
-	// The view_query may contain unqualified base-table references (e.g. `FROM WAREHOUSE`
-	// when the user wrote the MV under `USE dl.main`). The DDL executor's fresh
-	// Connection starts in the physical-default catalog, so apply USE before CREATE
-	// TABLE AS so those unqualified names resolve in the MV's catalog.
+	// Staged initialization uses a helper connection. Reproduce the caller's full search
+	// path when the stored definition can resolve names inside a table function.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
 	// The original query has no OpenIVM helper columns, even when the normalized plan does.
@@ -2127,7 +2167,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// metadata remains outside this transaction, as required across catalogs.
 		ddl.push_back("BEGIN TRANSACTION");
 	}
-	if (caller_location_differs) {
+	if (!creation_search_path.IsNull()) {
+		ddl.push_back("SET search_path = " + creation_search_path.ToSQLString());
+	} else if (caller_location_differs) {
 		ddl.push_back("use " + current_catalog_schema);
 	}
 	if (staged_cross_catalog_replace) {
@@ -2185,7 +2227,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			}
 		}
 	}
-	if (!view_catalog_prefix.empty()) {
+	if (!view_catalog_prefix.empty() || !creation_search_path.IsNull()) {
 		// Keep the same connection after a DuckLake CTAS. Reopening here can force
 		// connection teardown while DuckLake still owns the transaction used by the
 		// CTAS, which surfaces as a self-inflicted SQLite metadata "database is
@@ -2335,8 +2377,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// while refresh keeps reading the stored bytes directly.
 		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
 		string public_aliases;
-		const auto &public_names = restore_public_window_names ? original_output_names : replacement_public_names;
-		if (!public_names.empty() &&
+		const auto &public_names = restore_public_window_names         ? original_output_names
+		                           : !replacement_public_names.empty() ? replacement_public_names
+		                           : restore_public_output_names       ? public_output_names
+		                                                               : replacement_public_names;
+		if (!public_names.empty() && public_names.size() + 1 == visible_columns.size() &&
 		    !std::equal(public_names.begin(), public_names.end(), visible_columns.begin(), visible_columns.end() - 1)) {
 			// Publication can retain normalized names when the replacement uses the original ones.
 			public_aliases = " (" + SqlUtils::JoinQuotedColumns(public_names) + ")";
