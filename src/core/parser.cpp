@@ -584,6 +584,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 		return columns;
 	};
+	// The query as the user wrote it: the lookup rewrites below alias the outputs they replace, so the public names'
+	// provenance comes from this copy (#313).
+	auto user_query = select_statement.node->Copy();
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
 		rewritten_exists = RewriteProjectedExistsLookups(select_statement, projected_exists_exceeds_join_limit,
 		                                                 describe_lookup_source);
@@ -675,8 +678,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		InjectHiddenWindowPartitionKeys(*select_plan);
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names, preserve_spark_names);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
-		public_output_names = PreparePublicOutputNames(context, *select_statement.node, select_output_names,
-		                                               visible_output_count, preserve_spark_names);
+		public_output_names = PreparePublicOutputNames(context, *user_query, select_output_names, visible_output_count,
+		                                               preserve_spark_names);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;

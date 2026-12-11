@@ -2318,3 +2318,83 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# Provenance comes from the query as written, before the EXISTS lookup rewrites alias the outputs they replace.
+statement ok
+CREATE TABLE on_ex (v INTEGER);
+
+statement ok
+CREATE TABLE on_ex_r (v INTEGER);
+
+statement ok
+INSERT INTO on_ex VALUES (1), (2), (3), (3);
+
+statement ok
+INSERT INTO on_ex_r VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW on_ex_mv_projexists AS SELECT CASE WHEN EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) THEN 1 ELSE 0 END FROM on_ex;
+
+statement ok
+CREATE VIEW on_ex_pv_projexists AS SELECT CASE WHEN EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) THEN 1 ELSE 0 END AS CASE_WHEN_EXISTS_SELECT_1_FROM_on_ex_r_WHERE_on_ex_r_v_on_ex_v_THEN_1_ELSE_0_END FROM on_ex;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ex_mv_unionanti AS SELECT v + 1 FROM on_ex WHERE NOT EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) UNION ALL SELECT v + 1 FROM on_ex;
+
+statement ok
+CREATE VIEW on_ex_pv_unionanti AS SELECT v + 1 AS v_1 FROM on_ex WHERE NOT EXISTS (SELECT 1 FROM on_ex_r WHERE on_ex_r.v = on_ex.v) UNION ALL SELECT v + 1 FROM on_ex;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_ex_mv_%' ORDER BY view_sql_name;
+----
+on_ex_mv_projexists	2
+on_ex_mv_unionanti	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ex_mv_projexists';
+----
+CASE_WHEN_EXISTS_SELECT_1_FROM_on_ex_r_WHERE_on_ex_r_v_on_ex_v_THEN_1_ELSE_0_END
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ex_mv_unionanti';
+----
+v_1
+
+statement ok
+INSERT INTO on_ex VALUES (4), (2), (5);
+
+statement ok
+UPDATE on_ex SET v = v + 10 WHERE v IN (1, 4);
+
+statement ok
+DELETE FROM on_ex WHERE v = 3;
+
+statement ok
+INSERT INTO on_ex_r VALUES (5), (14);
+
+statement ok
+DELETE FROM on_ex_r WHERE v = 2;
+
+statement ok
+PRAGMA refresh('on_ex_mv_projexists');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ex_mv_projexists EXCEPT ALL SELECT * FROM on_ex_pv_projexists)
+    UNION ALL
+    (SELECT * FROM on_ex_pv_projexists EXCEPT ALL SELECT * FROM on_ex_mv_projexists)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ex_mv_unionanti');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ex_mv_unionanti EXCEPT ALL SELECT * FROM on_ex_pv_unionanti)
+    UNION ALL
+    (SELECT * FROM on_ex_pv_unionanti EXCEPT ALL SELECT * FROM on_ex_mv_unionanti)
+);
+----
+0
