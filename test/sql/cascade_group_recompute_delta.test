@@ -891,3 +891,88 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# The original SQL for a join with a MARK filter keeps its quoted output names.
+statement ok
+CREATE TABLE cgr351_t(id BIGINT, v BIGINT, a VARCHAR);
+CREATE TABLE cgr351_s(id BIGINT);
+INSERT INTO cgr351_t VALUES (1, 1, 'x'), (2, 2, 'y'), (NULL, 3, 'ignored');
+INSERT INTO cgr351_s VALUES (1), (2), (NULL);
+
+statement ok
+CREATE VIEW cgr351_expected AS
+SELECT t.id AS "l1.id", t.a AS "l1,a" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr351_mv AS
+SELECT t.id AS "l1.id", t.a AS "l1,a" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+query IT
+SELECT type, group_columns FROM openivm_views WHERE view_sql_name = 'cgr351_mv';
+----
+6	json:["l1.id","l1,a"]
+
+statement ok
+INSERT INTO cgr351_t VALUES (1, 3, 'z'), (2, 5, 'temporary');
+UPDATE cgr351_t SET a = 'new' WHERE id = 1 AND v = 3;
+DELETE FROM cgr351_t WHERE id = 2 AND v = 5;
+DELETE FROM cgr351_s WHERE id = 2;
+
+statement ok
+PRAGMA refresh('cgr351_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT "l1.id", "l1,a" FROM cgr351_mv EXCEPT ALL FROM cgr351_expected)),
+       (SELECT count(*) FROM (FROM cgr351_expected EXCEPT ALL SELECT "l1.id", "l1,a" FROM cgr351_mv));
+----
+0	0
+
+# Older views can already have the normalized group names in metadata.
+statement ok
+UPDATE openivm_views SET group_columns = 'l1_id,l1_a' WHERE view_sql_name = 'cgr351_mv';
+INSERT INTO cgr351_s VALUES (2);
+DELETE FROM cgr351_t WHERE id = 1 AND v = 3;
+
+statement ok
+PRAGMA refresh('cgr351_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cgr351_mv EXCEPT ALL FROM cgr351_expected)),
+       (SELECT count(*) FROM (FROM cgr351_expected EXCEPT ALL FROM cgr351_mv));
+----
+0	0
+
+# CTAS deduplicates raw aliases, but the old metadata deduplicated after sanitizing them.
+statement ok
+CREATE VIEW cgr351_duplicate_expected AS
+SELECT t.id AS "a.b", t.v AS a_b, t.a AS "a.b" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+statement ok
+CREATE MATERIALIZED VIEW cgr351_duplicate_mv AS
+SELECT t.id AS "a.b", t.v AS a_b, t.a AS "a.b" FROM cgr351_t t
+JOIN (SELECT id, max(v) AS mv FROM cgr351_t GROUP BY id) l ON t.id = l.id AND t.v = l.mv
+WHERE t.id IN (SELECT id FROM cgr351_s);
+
+query IT
+SELECT type, group_columns FROM openivm_views WHERE view_sql_name = 'cgr351_duplicate_mv';
+----
+6	a.b,a_b,a.b_1
+
+statement ok
+UPDATE openivm_views SET group_columns = 'a_b,a_b_1,a_b_2' WHERE view_sql_name = 'cgr351_duplicate_mv';
+INSERT INTO cgr351_t VALUES (1, 4, 'later');
+
+statement ok
+PRAGMA refresh('cgr351_duplicate_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cgr351_duplicate_mv EXCEPT ALL FROM cgr351_duplicate_expected)),
+       (SELECT count(*) FROM (FROM cgr351_duplicate_expected EXCEPT ALL FROM cgr351_duplicate_mv));
+----
+0	0

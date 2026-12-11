@@ -461,7 +461,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// best-effort pretty-printer and has segfaulted on set-operation query nodes with
 	// incomplete CTE/query internals. LPTS remains the normalized serializer below
 	// for supported logical plans; this string is only the safe fallback input.
-	auto original_view_query = openivm::TimeTravelPins::QualifySources(context, parse_data_ref.view_query);
+	bool original_has_table_function = false;
+	auto original_view_query =
+	    openivm::TimeTravelPins::QualifySources(context, parse_data_ref.view_query, original_has_table_function);
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Internal objects for %s use %s.%s\n", view_name.c_str(),
 	                    internal_target_catalog.c_str(), internal_target_schema.c_str());
 	string data_table = IncrementalTableNames::DataTableName(view_name);
@@ -606,6 +608,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Plan the raw SELECT query separately for IVM plan rewrite + LPTS conversion
 	vector<string> output_names;
 	vector<LogicalType> output_types;
+	vector<Identifier> fallback_output_names;
 	vector<string> original_output_names;
 	vector<LogicalType> original_output_types;
 	unique_ptr<AstNode> initial_load_ast;
@@ -795,6 +798,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			OPENIVM_DEBUG_PRINT("[CREATE MV] LPTS can't round-trip this construct — "
 			                    "using original SQL: %s\n",
 			                    view_query.c_str());
+		}
+		if (lpts_fallback) {
+			fallback_output_names = std::move(select_planner.names);
 		}
 		add_create_profile_step("create_compile_lpts", lpts_start,
 		                        "fallback=" + string(lpts_fallback ? "true" : "false") +
@@ -1436,6 +1442,18 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Stored order ordinal for %s\n", view_name.c_str());
 	}
 	auto aggregate_columns = std::move(view_model.group_columns);
+	if (refresh_type == RefreshType::GROUP_RECOMPUTE && !fallback_output_names.empty()) {
+		// The original query supplies the physical column names when LPTS could not render the plan.
+		auto names = BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
+		const auto visible_end =
+		    output_names.begin() + static_cast<vector<string>::difference_type>(visible_output_count);
+		for (auto &key : aggregate_columns) {
+			auto output = std::find(output_names.begin(), visible_end, key);
+			if (output != visible_end) {
+				key = names[output - output_names.begin()].GetIdentifierName();
+			}
+		}
+	}
 	auto aggregate_types = std::move(view_model.aggregate_types);
 	auto window_partition_columns = std::move(view_model.window_partition_columns);
 	auto window_order_columns = std::move(view_model.window_order_columns);
@@ -1741,6 +1759,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		               "' uses constructs not supported for incremental maintenance (" +
 		               view_model.full_refresh_reason + "). Full refresh will be used.");
 	}
+	// An unexpanded table macro or query_table can resolve names inside its body.
+	auto creation_search_path = original_has_table_function && refresh_type == RefreshType::FULL_REFRESH
+	                                ? SearchPathSetting::GetSetting(context)
+	                                : Value();
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -1769,7 +1791,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan, full_refresh_reason) "
+	    "full_refresh_plan, full_refresh_reason, creation_search_path) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1788,7 +1810,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
-	    ")";
+	    ", " + creation_search_path.ToSQLString() + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -2086,10 +2108,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// OpenIVM metadata in the physical default catalog. CREATE/REFRESH split metadata
 	// writes from DuckLake data writes because DuckDB cannot commit one transaction
 	// across both catalogs.
-	// The view_query may contain unqualified base-table references (e.g. `FROM WAREHOUSE`
-	// when the user wrote the MV under `USE dl.main`). The DDL executor's fresh
-	// Connection starts in the physical-default catalog, so apply USE before CREATE
-	// TABLE AS so those unqualified names resolve in the MV's catalog.
+	// Staged initialization uses a helper connection. Reproduce the caller's full search
+	// path when the stored definition can resolve names inside a table function.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
 	// The original query has no OpenIVM helper columns, even when the normalized plan does.
@@ -2111,7 +2131,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// metadata remains outside this transaction, as required across catalogs.
 		ddl.push_back("BEGIN TRANSACTION");
 	}
-	if (caller_location_differs) {
+	if (!creation_search_path.IsNull()) {
+		ddl.push_back("SET search_path = " + creation_search_path.ToSQLString());
+	} else if (caller_location_differs) {
 		ddl.push_back("use " + current_catalog_schema);
 	}
 	if (staged_cross_catalog_replace) {
@@ -2169,7 +2191,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			}
 		}
 	}
-	if (!view_catalog_prefix.empty()) {
+	if (!view_catalog_prefix.empty() || !creation_search_path.IsNull()) {
 		// Keep the same connection after a DuckLake CTAS. Reopening here can force
 		// connection teardown while DuckLake still owns the transaction used by the
 		// CTAS, which surfaces as a self-inflicted SQLite metadata "database is

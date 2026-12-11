@@ -1508,3 +1508,101 @@ DROP MACRO decode;
 
 statement ok
 DROP MACRO cast_to_type;
+
+# Restricting one LEFT JOIN scan must never reinsert untouched UNION ALL rows.
+statement ok
+CREATE TABLE dl.lj299_l(id INT);
+CREATE TABLE dl.lj299_r(id INT, v INT);
+CREATE TABLE dl.lj299_other(id INT, v INT);
+INSERT INTO dl.lj299_l VALUES (1), (2), (NULL);
+INSERT INTO dl.lj299_r VALUES (2, 7);
+INSERT INTO dl.lj299_other VALUES (1, 8), (3, 10), (NULL, 11);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.lj299_mv AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN dl.lj299_r r USING (id)
+UNION ALL SELECT id, v FROM dl.lj299_other;
+
+statement ok
+CREATE VIEW lj299_expected AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN dl.lj299_r r USING (id)
+UNION ALL SELECT id, v FROM dl.lj299_other;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'lj299_mv';
+----
+2
+
+statement ok
+INSERT INTO dl.lj299_r VALUES (1, 8);
+
+statement ok
+SET VARIABLE lj299_snapshot = (SELECT id FROM dl.current_snapshot());
+
+statement ok
+PRAGMA refresh('dl.lj299_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lj299_mv EXCEPT ALL FROM lj299_expected)),
+       (SELECT count(*) FROM (FROM lj299_expected EXCEPT ALL FROM dl.lj299_mv));
+----
+0	0
+
+statement ok
+SET VARIABLE lj299_latest = (SELECT id FROM dl.current_snapshot());
+
+query II
+SELECT (SELECT count(*) FROM ducklake_table_insertions('dl', 'main',
+            'openivm_data___openivm_mv_646c_6d61696e_6c6a3239395f6d76_', getvariable('lj299_snapshot'),
+            getvariable('lj299_latest')) WHERE id = 3),
+       (SELECT count(*) FROM ducklake_table_deletions('dl', 'main',
+            'openivm_data___openivm_mv_646c_6d61696e_6c6a3239395f6d76_', getvariable('lj299_snapshot'),
+            getvariable('lj299_latest')) WHERE id = 3);
+----
+0	0
+
+statement ok
+INSERT INTO dl.lj299_r VALUES (1, 12), (NULL, 13);
+UPDATE dl.lj299_r SET v = 14 WHERE id = 1;
+DELETE FROM dl.lj299_r WHERE id = 1 OR id IS NULL;
+
+statement ok
+PRAGMA refresh('dl.lj299_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.lj299_mv EXCEPT ALL FROM lj299_expected)),
+       (SELECT count(*) FROM (FROM lj299_expected EXCEPT ALL FROM dl.lj299_mv));
+----
+0	0
+
+# A UNION on the nullable side can still use the preserved-side key pushdown.
+statement ok
+CREATE MATERIALIZED VIEW dl.lj299_rhs AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN
+    (SELECT id, v FROM dl.lj299_r UNION ALL SELECT id, v FROM dl.lj299_other WHERE id <> 1) r USING (id);
+
+statement ok
+CREATE VIEW lj299_rhs_expected AS
+SELECT l.id, r.v FROM dl.lj299_l l LEFT JOIN
+    (SELECT id, v FROM dl.lj299_r UNION ALL SELECT id, v FROM dl.lj299_other WHERE id <> 1) r USING (id);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'lj299_rhs';
+----
+2
+
+statement ok
+INSERT INTO dl.lj299_r VALUES (1, 9);
+
+statement ok
+PRAGMA refresh('dl.lj299_rhs');
+
+query III
+SELECT (SELECT count(*) FROM (FROM dl.lj299_rhs EXCEPT ALL FROM lj299_rhs_expected)),
+       (SELECT count(*) FROM (FROM lj299_rhs_expected EXCEPT ALL FROM dl.lj299_rhs)),
+       (SELECT count(*) FROM openivm_compiled_statements
+        WHERE operation = 'refresh'
+          AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'lj299_rhs')
+          AND contains(sql, 'openivm_lj_src')) > 0;
+----
+0	0	true

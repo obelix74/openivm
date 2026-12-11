@@ -1213,9 +1213,11 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
 static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &view_query_sql,
                                               const string &affected_source, const string &affected_alias,
-                                              const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source) {
+                                              const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source,
+                                              bool require_complete_scope) {
 	// Filtering a source below a global limit can promote rows the view never selected.
-	if (SqlUtils::HasRowLimit(view_query_sql)) {
+	bool has_set_operation = false;
+	if (SqlUtils::HasRowLimit(view_query_sql, require_complete_scope ? &has_set_operation : nullptr)) {
 		return "";
 	}
 	// Lineage stores either a raw table name or a qualified SQL identity. Use
@@ -1240,6 +1242,12 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	if (!replaced || pushed_query == view_query_sql) {
 		return "";
 	}
+	if (has_set_operation) {
+		// An arm can bypass the filtered scan. Keep the pushdown and scope its output as well.
+		return "SELECT openivm_lj_scoped.* FROM (" + pushed_query + ") openivm_lj_scoped WHERE EXISTS (SELECT 1 FROM " +
+		       affected_source + " " + affected_alias + " WHERE " + affected_alias + "." + lk +
+		       " IS NOT DISTINCT FROM openivm_lj_scoped." + lk + ")";
+	}
 	return pushed_query;
 }
 
@@ -1263,8 +1271,9 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	if (!metadata.GetLeftJoinKeySource(view_name, key_source)) {
 		return "";
 	}
-	string pushed_query = BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql,
-	                                                      "openivm_affected", "openivm_lj_aff", lk, key_source);
+	string pushed_query =
+	    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, "openivm_affected",
+	                                    "openivm_lj_aff", lk, key_source, all_ducklake);
 	if (pushed_query.empty()) {
 		return "";
 	}
@@ -1306,7 +1315,7 @@ static string BuildLeftJoinHybridProjectionRefresh(
 			return "";
 		}
 		pushed_query = BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql,
-		                                               affected_table, "openivm_lj_aff", lk, key_source);
+		                                               affected_table, "openivm_lj_aff", lk, key_source, false);
 		if (pushed_query.empty() || !key_source.cardinality_transition_check_safe) {
 			return "";
 		}
@@ -1328,8 +1337,9 @@ static string BuildLeftJoinHybridProjectionRefresh(
 	string transition_query;
 	if (!nullable_side_quiet) {
 		string transition_source = "(SELECT " + lk + " FROM " + stats_table + " WHERE NOT openivm_safe)";
-		transition_query = BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql,
-		                                                   transition_source, "openivm_lj_transition", lk, key_source);
+		transition_query =
+		    BuildLeftJoinLineagePushedQuery(metadata, view_name, delta_table_names, view_query_sql, transition_source,
+		                                    "openivm_lj_transition", lk, key_source, true);
 		if (transition_query.empty()) {
 			return "";
 		}

@@ -203,6 +203,7 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	                                                                     : query->second.GetValue<string>();
 	ErrorData failure;
 	try {
+		ScopedViewSearchPath search_path(*replacement.context, metadata.GetCreationSearchPath(record.view_name));
 		Parser parser(SqlUtils::BuiltinParserOptions(context));
 		parser.ParseQuery("CREATE TABLE IF NOT EXISTS " + target + " AS " + original);
 		if (parser.statements.size() != 1 || parser.statements.front()->type != StatementType::CREATE_STATEMENT) {
@@ -396,6 +397,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
 	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
 	RefreshMetadata::UseCatalog(context, exec_con, view_catalog_name);
+	ScopedViewSearchPath search_path(*exec_con.context, probe_meta.GetCreationSearchPath(vn));
 	bool tx_open = false;
 	// Failing to roll back is benign (the Connection destructor still cleans up); never mask the original error.
 	auto rollback_open_transaction = [&]() {
@@ -1146,6 +1148,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 		}
 		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
+		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
 		if (ReadFullRefreshPlanSignature(con, metadata, view_name, view_catalog_name) != *full_refresh_plan) {
 			return false;
 		}
@@ -1392,11 +1395,16 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
 		for (auto &node : order) {
 			auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
-			for (auto &query : {metadata.GetViewQuery(node),
-			                    "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
-			                                                          metadata.GetViewSQLName(node))}) {
-				BindQueryOrThrow(con, query, DisplayViewName(metadata, location.schema_name, node));
+			Value search_path;
+			auto query = metadata.GetViewQuery(node, search_path);
+			auto public_query = "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
+			                                                          metadata.GetViewSQLName(node));
+			auto display_name = DisplayViewName(metadata, location.schema_name, node);
+			{
+				ScopedViewSearchPath binding_path(*con.context, search_path);
+				BindQueryOrThrow(con, query, display_name);
 			}
+			BindQueryOrThrow(con, public_query, display_name);
 		}
 		for (auto &node : order) {
 			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
@@ -1511,11 +1519,13 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
                                                const string &view_catalog_name, const string &view_schema_name,
                                                const string &view_name, const string &attached_db_catalog_name,
                                                const string &attached_db_schema_name, bool shapes_are_exact,
-                                               MaterializedViewNames &view_names, Value &creation_collation) {
+                                               MaterializedViewNames &view_names, Value &creation_collation,
+                                               Value &creation_search_path) {
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
+	creation_search_path = metadata.GetCreationSearchPath(view_name);
 	auto sources = metadata.GetDeltaSources(view_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
@@ -1808,14 +1818,16 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			Value creation_collation;
+			Value creation_collation, creation_search_path;
 			auto node_program =
 			    BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name, location.schema_name,
 			                                     node, target.attached_db_catalog_name, target.attached_db_schema_name,
-			                                     !hook_before, view_names, creation_collation);
+			                                     !hook_before, view_names, creation_collation, creation_search_path);
 			string toggle;
-			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString()) {
-				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString());
+			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
+			    !creation_search_path.IsNull()) {
+				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString(),
+				                                                                    std::move(creation_search_path));
 				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
 			}
 			program += toggle + node_program + '\n' + toggle;

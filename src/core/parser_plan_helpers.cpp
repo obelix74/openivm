@@ -1607,14 +1607,12 @@ static void CollectCreateMVPlanFacts(LogicalOperator *op, const string &current_
 
 // The aggregate function a column reference reads from one of `aggregates`, if any.
 static optional_ptr<BoundAggregateExpression>
-ReferencedAggregate(const BoundColumnRefExpression &column_ref,
-                    const unordered_map<TableIndex, LogicalAggregate *> &aggregates) {
-	auto aggregate_it = aggregates.find(column_ref.Binding().table_index);
-	if (aggregate_it == aggregates.end() ||
-	    column_ref.Binding().column_index >= aggregate_it->second->expressions.size()) {
+ReferencedAggregate(ColumnBinding binding, const unordered_map<TableIndex, LogicalAggregate *> &aggregates) {
+	auto aggregate_it = aggregates.find(binding.table_index);
+	if (aggregate_it == aggregates.end() || binding.column_index >= aggregate_it->second->expressions.size()) {
 		return nullptr;
 	}
-	auto &aggregate_expr = *aggregate_it->second->expressions[column_ref.Binding().column_index];
+	auto &aggregate_expr = *aggregate_it->second->expressions[binding.column_index];
 	return aggregate_expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE
 	           ? &aggregate_expr.Cast<BoundAggregateExpression>()
 	           : nullptr;
@@ -1622,7 +1620,7 @@ ReferencedAggregate(const BoundColumnRefExpression &column_ref,
 
 static bool IsMinMaxAggregateColumn(const BoundColumnRefExpression &column_ref,
                                     const unordered_map<TableIndex, LogicalAggregate *> &aggregates) {
-	auto aggregate = ReferencedAggregate(column_ref, aggregates);
+	auto aggregate = ReferencedAggregate(column_ref.Binding(), aggregates);
 	return aggregate && (aggregate->Function().GetName().GetIdentifierName() == "min" ||
 	                     aggregate->Function().GetName().GetIdentifierName() == "max");
 }
@@ -1635,34 +1633,55 @@ static bool ExpressionReferencesMinMaxAggregate(Expression &expr,
 	return found;
 }
 
-static bool ExpressionReferencesUserSumAggregate(Expression &expr, const CreateMVPlanFacts &facts,
-                                                 const unordered_map<TableIndex, LogicalAggregate *> &aggregates,
-                                                 idx_t depth = 0) {
+template <class MATCH>
+static bool ExpressionReferencesAggregate(Expression &expr, const CreateMVPlanFacts &facts,
+                                          const unordered_map<TableIndex, LogicalAggregate *> &aggregates,
+                                          MATCH matches, idx_t depth = 0);
+
+template <class MATCH>
+static bool BindingReferencesAggregate(ColumnBinding binding, const CreateMVPlanFacts &facts,
+                                       const unordered_map<TableIndex, LogicalAggregate *> &aggregates, MATCH matches,
+                                       idx_t depth) {
+	if (depth > 16) {
+		return false;
+	}
+	if (auto aggregate = ReferencedAggregate(binding, aggregates)) {
+		return matches(*aggregate);
+	}
+	auto projection = facts.projections_by_index.find(binding.table_index);
+	if (projection != facts.projections_by_index.end() &&
+	    binding.column_index < projection->second->expressions.size()) {
+		return ExpressionReferencesAggregate(*projection->second->expressions[binding.column_index], facts, aggregates,
+		                                     matches, depth + 1);
+	}
+	auto setop = facts.setops_by_index.find(binding.table_index);
+	if (setop != facts.setops_by_index.end()) {
+		for (auto &child : setop->second->children) {
+			auto bindings = child->GetColumnBindings();
+			if (binding.column_index < bindings.size() &&
+			    BindingReferencesAggregate(bindings[binding.column_index], facts, aggregates, matches, depth + 1)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+template <class MATCH>
+static bool ExpressionReferencesAggregate(Expression &expr, const CreateMVPlanFacts &facts,
+                                          const unordered_map<TableIndex, LogicalAggregate *> &aggregates,
+                                          MATCH matches, idx_t depth) {
 	if (depth > 16) {
 		return false;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		auto &column_ref = expr.Cast<BoundColumnRefExpression>();
-		if (aggregates.count(column_ref.Binding().table_index)) {
-			auto aggregate = ReferencedAggregate(column_ref, aggregates);
-			return aggregate && aggregate->Function().GetName().GetIdentifierName() == "sum" &&
-			       !IncrementalTableNames::IsInternalColumn(aggregate->GetAlias().GetIdentifierName());
-		}
-		auto projection_it = facts.projections_by_index.find(column_ref.Binding().table_index);
-		if (projection_it == facts.projections_by_index.end()) {
-			return false;
-		}
-		auto &projection = *projection_it->second;
-		if (column_ref.Binding().column_index >= projection.expressions.size()) {
-			return false;
-		}
-		return ExpressionReferencesUserSumAggregate(*projection.expressions[column_ref.Binding().column_index], facts,
-		                                            aggregates, depth + 1);
+		return BindingReferencesAggregate(expr.Cast<BoundColumnRefExpression>().Binding(), facts, aggregates, matches,
+		                                  depth);
 	}
 
 	bool found = false;
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) {
-		found = found || ExpressionReferencesUserSumAggregate(child, facts, aggregates, depth + 1);
+		found = found || ExpressionReferencesAggregate(child, facts, aggregates, matches, depth + 1);
 	});
 	return found;
 }
@@ -1675,6 +1694,18 @@ static void FinalizeCreateMVPlanFacts(CreateMVPlanFacts &facts) {
 	if (aggregates.empty()) {
 		return;
 	}
+	if (facts.analysis.found_nested_aggregate) {
+		for (auto *aggregate : facts.aggregates) {
+			for (auto &key : aggregate->groups) {
+				facts.has_group_key_from_aggregate |= ExpressionReferencesAggregate(
+				    *key, facts, aggregates, [](BoundAggregateExpression &) { return true; });
+			}
+		}
+	}
+	auto user_sum = [](BoundAggregateExpression &aggregate) {
+		return aggregate.Function().GetName().GetIdentifierName() == "sum" &&
+		       !IncrementalTableNames::IsInternalColumn(aggregate.GetAlias().GetIdentifierName());
+	};
 	for (auto *projection : facts.projections) {
 		for (auto &expr : projection->expressions) {
 			Expression *unwrapped = expr.get();
@@ -1682,7 +1713,7 @@ static void FinalizeCreateMVPlanFacts(CreateMVPlanFacts &facts) {
 				unwrapped = BoundCastExpression::ChildMutable(unwrapped->Cast<BoundFunctionExpression>()).get();
 			}
 			if (unwrapped->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
-			    ExpressionReferencesUserSumAggregate(*unwrapped, facts, aggregates)) {
+			    ExpressionReferencesAggregate(*unwrapped, facts, aggregates, user_sum)) {
 				facts.has_computed_sum_aggregate_projection = true;
 			}
 			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&

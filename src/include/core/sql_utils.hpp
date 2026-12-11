@@ -17,6 +17,7 @@ namespace duckdb {
 // Originally from the compiler extension; inlined here to remove the external dependency.
 
 class BaseTableRef;
+class CatalogSearchPath;
 class SelectStatement;
 class TableCatalogEntry;
 struct MatcherToken;
@@ -61,6 +62,8 @@ public:
 	                                   const string &name);
 	// Visit real relation references, excluding CTE names in their lexical scope.
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
+	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback,
+	                                  bool *has_table_function);
 	static void RewriteSourceReferences(SQLStatement &statement,
 	                                    const std::function<void(unique_ptr<TableRef> &)> &callback);
 	// Add a proven predicate at the base scan of a linear SELECT/CTE chain.
@@ -69,7 +72,7 @@ public:
 	                                                 const optional<QualifiedName> &public_source,
 	                                                 const std::function<string(const string &)> &predicate);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
-	static bool HasRowLimit(const string &query_sql);
+	static bool HasRowLimit(const string &query_sql, bool *has_set_operation = nullptr);
 	static bool HasRowLimit(SQLStatement &statement);
 	// Projection programs can carry row retractions from windows or DISTINCT ON as well as row limits.
 	static bool CanRetractOnInsert(const string &query_sql, bool projection);
@@ -274,6 +277,17 @@ private:
 	string Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
 	            const std::function<string(idx_t, const string &, const string &)> &term,
 	            const Quote &quote = nullptr) const;
+};
+
+// Bind stored original SQL under its creation search path and restore the caller's exact path.
+class ScopedViewSearchPath {
+public:
+	ScopedViewSearchPath(ClientContext &context, const Value &search_path);
+	~ScopedViewSearchPath();
+
+private:
+	ClientContext &context;
+	unique_ptr<CatalogSearchPath> previous;
 };
 
 // A context's own default_collation: a session value, or none (it then follows the database default).

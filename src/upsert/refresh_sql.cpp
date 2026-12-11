@@ -1057,6 +1057,16 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		return query;
 	};
+	auto build_count_distinct_aux = [&](const RefreshMetadata::CountDistinctAuxMeta &meta) {
+		return BuildCountDistinctAuxStateCreateSQL(aux_table_sql(meta.aux_table), aux_source_table(meta.source),
+		                                           meta.group_cols, meta.group_source_exprs, meta.distinct_col,
+		                                           meta.distinct_expr, meta.filter, /*replace=*/true);
+	};
+	auto build_filtered_group_count_aux = [&](const RefreshMetadata::FilteredGroupCountAuxMeta &meta) {
+		return BuildFilteredGroupCountAuxStateCreateSQL(aux_table_sql(meta.aux_table), aux_source_table(meta.source),
+		                                                meta.group_col, meta.sum_col, meta.source_group_expr,
+		                                                meta.source_sum_expr, meta.filter, /*replace=*/true);
+	};
 	// Semi/anti aux state over the current sources. A full recompute rebuilds it too: its watermarks
 	// consume the deltas a later incremental refresh would otherwise apply to the stale state.
 	auto build_semi_anti_aux = [&](const RefreshMetadata::SemiAntiAuxMeta &meta) {
@@ -1087,6 +1097,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool semi_anti_aux_stale = false;
 	auto rebuild_aux_state = [&](string &source_sql) {
 		auto query = rebuild_distinct_aux(source_sql);
+		// The rebuilt result consumes the same deltas as its per-group support state.
+		if (view_query_type == RefreshType::COUNT_DISTINCT_INCREMENTAL) {
+			RefreshMetadata::CountDistinctAuxMeta meta;
+			if (metadata.GetCountDistinctAuxMeta(view_name, meta)) {
+				query += build_count_distinct_aux(meta) + ";\n";
+			}
+		} else if (view_query_type == RefreshType::SIMPLE_AGGREGATE) {
+			RefreshMetadata::FilteredGroupCountAuxMeta meta;
+			if (metadata.GetFilteredGroupCountAuxMeta(view_name, meta)) {
+				query += build_filtered_group_count_aux(meta) + ";\n";
+			}
+		}
 		RefreshMetadata::SemiAntiAuxMeta semi_anti;
 		if (view_query_type != RefreshType::SEMI_ANTI_RECOMPUTE || !metadata.GetSemiAntiAuxMeta(view_name, semi_anti)) {
 			return query;
@@ -1418,6 +1440,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		column_names.erase(it);
 		if (offset < static_cast<decltype(offset)>(column_types.size())) {
 			column_types.erase(column_types.begin() + offset);
+		}
+	}
+	if (dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE &&
+	    std::any_of(group_cols.begin(), group_cols.end(), [&](const string &key) {
+		    return std::find(column_names.begin(), column_names.end(), key) == column_names.end();
+	    })) {
+		// Legacy metadata sanitized the bound names before CTAS deduplicated the physical names.
+		vector<string> prepared;
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
+			parser.ParseQuery(view_query_sql);
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			prepared = PrepareOutputNames(nullptr, IdentifiersToStrings(planner.names));
+		});
+		for (auto &key : group_cols) {
+			auto alias = std::find(prepared.begin(), prepared.end(), key);
+			if (alias != prepared.end() && idx_t(alias - prepared.begin()) < column_names.size()) {
+				key = column_names[alias - prepared.begin()];
+			}
 		}
 	}
 	auto restore_collations = [&](const vector<string> &names, vector<LogicalType> &types) {
@@ -1941,12 +1983,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RefreshMetadata::FilteredGroupCountAuxMeta aux_meta;
 		if (metadata.GetFilteredGroupCountAuxMeta(view_name, aux_meta)) {
 			ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedFilteredGroupCountAuxColumns(aux_meta),
-			                 {aux_meta.source}, [&]() {
-				                 return BuildFilteredGroupCountAuxStateCreateSQL(
-				                     aux_table_sql(aux_meta.aux_table), aux_source_table(aux_meta.source),
-				                     aux_meta.group_col, aux_meta.sum_col, aux_meta.source_group_expr,
-				                     aux_meta.source_sum_expr, aux_meta.filter, /*replace=*/true);
-			                 });
+			                 {aux_meta.source}, [&]() { return build_filtered_group_count_aux(aux_meta); });
 			auto source_input = resolve_tracked_source(aux_meta.source);
 			upsert_query = CompileFilteredGroupCount(
 			    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_col,
@@ -1988,13 +2025,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			throw InvalidInputException("COUNT_DISTINCT_INCREMENTAL view '%s' has no aux metadata",
 			                            RefreshMetadata::KeyDisplayName(view_name));
 		}
-		ensure_aux_state(
-		    aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta), {aux_meta.source}, [&]() {
-			    return BuildCountDistinctAuxStateCreateSQL(aux_table_sql(aux_meta.aux_table),
-			                                               aux_source_table(aux_meta.source), aux_meta.group_cols,
-			                                               aux_meta.group_source_exprs, aux_meta.distinct_col,
-			                                               aux_meta.distinct_expr, aux_meta.filter, /*replace=*/true);
-		    });
+		ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta),
+		                 {aux_meta.source}, [&]() { return build_count_distinct_aux(aux_meta); });
 		auto source_input = resolve_tracked_source(aux_meta.source);
 		string count_star_col =
 		    std::find(column_names.begin(), column_names.end(), string(openivm::COUNT_STAR_COL)) != column_names.end()
@@ -2262,7 +2294,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		GroupRecomputeOutputOptions output;
 		if (target_dialect == SqlDialect::SPARK &&
 		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
-		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
+		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER ||
+		     affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF)) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}
