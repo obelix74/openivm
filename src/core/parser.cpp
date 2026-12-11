@@ -1631,6 +1631,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				old_visible.push_back(name);
 			}
 		}
+		// A view stored from the original SQL exposes DuckDB's deduplicated labels (`X x`, `X x_1`).
+		auto replacement_names = IdentifiersToStrings(
+		    BindContext::AliasColumnNames(Identifier("openivm_initial"), replacement_planner.names, {}));
 		for (idx_t i = 0; i < replacement_planner.names.size(); i++) {
 			auto &name = replacement_planner.names[i].GetIdentifierName();
 			auto old_name = name;
@@ -1638,7 +1641,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				if (restore_public_window_names && new_visible.size() < old_visible.size()) {
 					old_name = old_visible[new_visible.size()];
 				}
-				new_visible.push_back(name);
+				new_visible.push_back(replacement_names[i]);
 				new_visible_types.push_back(replacement_planner.types[i]);
 			}
 			auto column = SqlUtils::QuoteIdentifier(name);
@@ -1685,7 +1688,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			    "Cannot change the visible schema of materialized view '%s' while dependent views exist",
 			    sql_view_name);
 		}
-		if (new_visible != old_visible || old_public_names != old_visible) {
+		// Dependents bind the retained publication, whose names can differ from the old maintenance table's.
+		if (has_downstream_views || new_visible != old_visible || old_public_names != old_visible) {
 			replacement_public_names = std::move(old_public_names);
 			for (auto &name : internal_columns(PublishedViewName(view_name), PublishedViewName(view_name),
 			                                   "Missing publication table for materialized view '%s'")) {
