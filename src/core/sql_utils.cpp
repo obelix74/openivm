@@ -31,6 +31,8 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/peg/keyword_helper/duckdb_keyword_helper.hpp"
+#include "duckdb/parser/peg/tokenizer/highlight_tokenizer.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "lpts_sql_scanner.hpp"
 
@@ -988,20 +990,43 @@ unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 	return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 }
 
-vector<string> SqlUtils::SplitSQLStatements(const string &sql) {
+namespace {
+
+class SQLDialectTokenizer : public Tokenizer {
+public:
+	explicit SQLDialectTokenizer(SqlDialect dialect) : Tokenizer(DuckDBKeywordHelper::Instance()), dialect(dialect) {
+	}
+
+protected:
+	bool BackslashEscapesStringLiterals() const override {
+		return DialectUsesBackslashStringEscapes(dialect);
+	}
+
+private:
+	SqlDialect dialect;
+};
+
+} // namespace
+
+vector<MatcherToken> SqlUtils::TokenizeSQL(const string &sql, SqlDialect dialect) {
+	HighlightTokenizerBehavior behavior(sql);
+	SQLDialectTokenizer(dialect).TokenizeInput(behavior);
+	behavior.tokens.pop_back(); // End of input.
+	return std::move(behavior.tokens);
+}
+
+vector<string> SqlUtils::SplitSQLStatements(const string &sql, SqlDialect dialect) {
 	vector<string> statements;
 	idx_t start = 0;
-	// Match DuckDB's own statement splitting, including dollar-quoted strings
-	// and nested comments, rather than maintaining a second SQL lexer.
-	for (auto &token : Parser::Tokenize(sql)) {
-		if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR || sql[token.start] != ';') {
+	for (auto &token : TokenizeSQL(sql, dialect)) {
+		if (token.type != TokenType::TERMINATOR) {
 			continue;
 		}
-		auto statement = TrimSQLFragment(sql.substr(start, token.start - start));
+		auto statement = TrimSQLFragment(sql.substr(start, token.offset - start));
 		if (!statement.empty()) {
 			statements.push_back(std::move(statement));
 		}
-		start = token.start + 1;
+		start = token.offset + 1;
 	}
 	auto statement = TrimSQLFragment(sql.substr(start));
 	if (!statement.empty()) {
@@ -1219,17 +1244,34 @@ vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
 	return result;
 }
 
+string SqlUtils::QuoteIdentifier(const string &name, SqlDialect dialect) {
+	auto quoted = QuoteIdentifier(name);
+	return dialect == SqlDialect::SPARK && quoted != name ? DialectQuoteIdent(name, dialect) : quoted;
+}
+
 string SqlUtils::JoinQuotedColumns(const vector<string> &columns) {
-	return JoinEach(columns, ", ", [](const string &column) { return QuoteIdentifier(column); });
+	return JoinQuotedColumns(columns, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &column) { return QuoteIdentifier(column, dialect); });
 }
 
 string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias) {
-	return JoinEach(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c); });
+	return JoinQualifiedQuotedColumns(columns, alias, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
+	return JoinEach(columns, ", ", [&](const string &c) { return alias + "." + QuoteIdentifier(c, dialect); });
 }
 
 string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias) {
+	return JoinQualifiedAliasedColumns(columns, alias, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect) {
 	return JoinEach(columns, ", ", [&](const string &c) {
-		auto column = QuoteIdentifier(c);
+		auto column = QuoteIdentifier(c, dialect);
 		return alias + "." + column + " AS " + column;
 	});
 }
@@ -1239,7 +1281,12 @@ string SqlUtils::BuildAllNullPredicate(const vector<string> &columns) {
 }
 
 string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix) {
-	return JoinEach(columns, " OR ", [&](const string &c) { return prefix + QuoteIdentifier(c) + " IS NULL"; });
+	return BuildAnyNullPredicate(columns, prefix, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const string &prefix, SqlDialect dialect) {
+	return JoinEach(columns, " OR ",
+	                [&](const string &c) { return prefix + QuoteIdentifier(c, dialect) + " IS NULL"; });
 }
 
 string SqlUtils::BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect) {
@@ -1285,8 +1332,13 @@ string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string 
 
 string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
                                            const string &right_prefix) {
+	return BuildNullSafeKeyPredicate(columns, left_prefix, right_prefix, SqlDialect::DUCKDB);
+}
+
+string SqlUtils::BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
+                                           const string &right_prefix, SqlDialect dialect) {
 	return JoinEach(columns, " AND ", [&](const string &c) {
-		auto column = QuoteIdentifier(c);
+		auto column = QuoteIdentifier(c, dialect);
 		return left_prefix + column + " IS NOT DISTINCT FROM " + right_prefix + column;
 	});
 }
@@ -1306,17 +1358,17 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 	for (auto &column : columns) {
 		key_match_only |= StringUtil::CIEquals(column, "rowid") || StringUtil::CIEquals(column, rowid_column);
 		if (std::find(keys.begin(), keys.end(), column) == keys.end()) {
-			auto quoted = QuoteIdentifier(column);
+			auto quoted = QuoteIdentifier(column, dialect);
 			updates.push_back(quoted + " = d." + quoted);
 		}
 	}
-	auto not_matched = "\nWHEN NOT MATCHED THEN INSERT (" + JoinQuotedColumns(columns) + ") VALUES (" +
-	                   JoinQualifiedQuotedColumns(columns, "d") + ");\n";
+	auto not_matched = "\nWHEN NOT MATCHED THEN INSERT (" + JoinQuotedColumns(columns, dialect) + ") VALUES (" +
+	                   JoinQualifiedQuotedColumns(columns, "d", dialect) + ");\n";
 	if (updates.empty() || key_match_only) {
 		// Nothing is updated, or the row-id form is unavailable: match on the key directly.
 		auto matched = updates.empty() ? "" : "\nWHEN MATCHED THEN UPDATE SET " + StringUtil::Join(updates, ", ");
 		return "MERGE INTO " + data_table + " v USING " + source + " d ON " +
-		       BuildNullSafeKeyPredicate(keys, "v.", "d.") + matched + not_matched;
+		       BuildNullSafeKeyPredicate(keys, "v.", "d.", dialect) + matched + not_matched;
 	}
 	// DuckDB applies matched updates in the order the join emits them. INSERT OR REPLACE and a key
 	// MERGE each pick the probe side by cardinality estimate, and when the source probes, an order

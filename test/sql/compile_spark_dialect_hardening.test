@@ -59,6 +59,215 @@ WHERE stmt_kind = 'data';
 ----
 1
 
+# Spark string literals escape with backslashes: '' is two adjacent literals in Spark, so an embedded
+# quote must render as \' and an embedded backslash as \\. This covers literals in WHERE, CASE, function
+# arguments, and the literals OpenIVM writes itself (delta metadata keyed by a quoted source table name).
+statement ok
+CREATE TABLE "sph it's; \ src"(id INT, grp INT, note VARCHAR);
+
+statement ok
+INSERT INTO "sph it's; \ src" VALUES (1, 1, 'it''s; a \ path'), (2, 1, 'its'), (3, 2, 'plain'), (4, 2, 'x\y');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_quote_mv AS
+    SELECT grp,
+           COUNT(*) AS n,
+           SUM(CASE WHEN note = 'x\y' THEN 1 ELSE 0 END) AS backslash_hits,
+           MAX(concat(note, '-''\')) AS tagged
+    FROM "sph it's; \ src"
+    WHERE note <> 'it''s; a \ path'
+    GROUP BY grp;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_quote_mv';
+----
+0
+
+statement ok
+INSERT INTO "sph it's; \ src" VALUES (5, 3, 'z');
+
+# Exact Spark literals: 'it\'s; a \\ path' (WHERE), 'x\\y' (CASE), '-\'\\' (function argument) and
+# 'openivm_delta_sph it\'s; \\ src' (OpenIVM-written metadata predicate).
+query IIII
+SELECT bool_or(contains(sql, '!= (''it\''s; a \\ path'')')),
+       bool_or(contains(sql, '= (''x\\y'')')),
+       bool_or(contains(sql, ', ''-\''\\'')')),
+       bool_or(contains(sql, '= ''openivm_delta_sph it\''s; \\ src'''))
+FROM openivm_compile_with_facts('sph_quote_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true	true	true	true
+
+# The embedded semicolons stay in their statements, and no DuckDB-style doubled quote survives.
+query II
+SELECT count(*) > 0, count(*) FILTER (WHERE contains(sql, 'it''''s') OR contains(sql, '''-''''\'''))
+FROM openivm_compile_with_facts('sph_quote_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true	0
+
+# The reference file written for a Spark compile carries the same literals.
+query I
+SELECT contains(content, '!= (''it\''s; a \\ path'')') AND NOT contains(content, 'it''''s')
+FROM read_text('__TEST_DIR__/openivm_upsert_queries_*.sql')
+WHERE contains(filename, lower(hex('sph_quote_mv')));
+----
+true
+
+# DuckDB output keeps SQL-standard doubling and leaves backslashes alone.
+query IIIII
+SELECT bool_or(contains(sql, '!= (''it''''s; a \ path'')')),
+       bool_or(contains(sql, '(''x\y'')')),
+       bool_or(contains(sql, ', ''-''''\'')')),
+       bool_or(contains(sql, '''openivm_delta_sph it''''s; \ src''')),
+       bool_or(contains(sql, '\\') OR contains(sql, 'it\''s'))
+FROM openivm_compile_with_facts('sph_quote_mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true	true	true	true	false
+
+statement ok
+INSERT INTO "sph it's; \ src" VALUES (6, 1, 'it''s; a \ path'), (7, 2, 'x\y'), (8, 4, 'new\''one');
+
+statement ok
+DELETE FROM "sph it's; \ src" WHERE id IN (2, 5, 8);
+
+statement ok
+UPDATE "sph it's; \ src" SET note = 'it''s; a \ path' WHERE id = 3;
+
+statement ok
+UPDATE "sph it's; \ src" SET note = 'x\y', grp = 1 WHERE id IN (1, 4);
+
+statement ok
+PRAGMA refresh('sph_quote_mv');
+
+query II
+WITH expected AS (
+    SELECT grp, COUNT(*) AS n, SUM(CASE WHEN note = 'x\y' THEN 1 ELSE 0 END) AS backslash_hits,
+           MAX(concat(note, '-''\')) AS tagged
+    FROM "sph it's; \ src" WHERE note <> 'it''s; a \ path' GROUP BY grp
+)
+SELECT (SELECT count(*) FROM (FROM sph_quote_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM sph_quote_mv));
+----
+0	0
+
+# Resolve the grouped LEFT JOIN secondary sources before adding target-dialect literals.
+statement ok
+SET openivm_left_join_merge = true;
+
+statement ok
+CREATE TABLE sph_lj_lhs (k INT, v INT);
+
+statement ok
+CREATE TABLE "sph_lj_rhs's" (k INT, v INT);
+
+statement ok
+INSERT INTO sph_lj_lhs VALUES (1, 10), (2, 20), (NULL, 30);
+
+statement ok
+INSERT INTO "sph_lj_rhs's" VALUES (1, 100);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_quoted_left_mv AS
+    SELECT l.k, COUNT(*) AS n, SUM(r.v) AS right_total
+    FROM sph_lj_lhs l LEFT JOIN "sph_lj_rhs's" r ON l.k = r.k GROUP BY l.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_quoted_left_mv';
+----
+0
+
+statement ok
+INSERT INTO "sph_lj_rhs's" VALUES (2, 200), (2, 210), (NULL, 300);
+
+statement ok
+UPDATE "sph_lj_rhs's" SET v = 220 WHERE k = 2 AND v = 200;
+
+statement ok
+DELETE FROM "sph_lj_rhs's" WHERE k = 1 OR v = 210;
+
+query II
+SELECT count(*) FILTER (WHERE contains(sql, '__OPENIVM_LJSEC_')),
+       count(*) FILTER (WHERE contains(sql, 'WITH __transitions AS')
+                          AND contains(sql, $$'openivm_delta_sph_lj_rhs\'s'$$))
+FROM openivm_compile_with_facts('sph_quoted_left_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+0	1
+
+statement ok
+PRAGMA refresh('sph_quoted_left_mv');
+
+query II
+WITH expected AS (
+    SELECT l.k, COUNT(*) AS n, SUM(r.v) AS right_total
+    FROM sph_lj_lhs l LEFT JOIN "sph_lj_rhs's" r ON l.k = r.k GROUP BY l.k
+)
+SELECT (SELECT count(*) FROM (FROM sph_quoted_left_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM sph_quoted_left_mv));
+----
+0	0
+
+# A data-dependent Spark compile can inline pending keys for a scoped semi/anti input.
+statement ok
+CREATE TABLE sph_scope_lhs (id VARCHAR);
+
+statement ok
+CREATE TABLE sph_scope_joined (id VARCHAR, z INT);
+
+statement ok
+CREATE TABLE sph_scope_excluded (id VARCHAR);
+
+statement ok
+INSERT INTO sph_scope_lhs VALUES ('a''\b'), ('skip'), (NULL);
+
+statement ok
+INSERT INTO sph_scope_joined VALUES ('a''\b', 10);
+
+statement ok
+INSERT INTO sph_scope_excluded VALUES ('skip');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_quoted_scope_mv AS
+    SELECT id, z FROM (SELECT DISTINCT a.id, c.z FROM sph_scope_lhs a LEFT JOIN sph_scope_joined c ON a.id = c.id) s
+    WHERE NOT EXISTS (SELECT 1 FROM sph_scope_excluded b WHERE b.id = s.id);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_quoted_scope_mv';
+----
+9
+
+statement ok
+INSERT INTO sph_scope_joined VALUES ('a''\b', 20), (NULL, 30);
+
+statement ok
+UPDATE sph_scope_joined SET z = 25 WHERE id = 'a''\b' AND z = 20;
+
+statement ok
+DELETE FROM sph_scope_joined WHERE id = 'a''\b' AND z = 10;
+
+query II
+SELECT bool_or(contains(sql, $$'a\'\\b'$$)), bool_or(contains(sql, $$'a''\b'$$))
+FROM openivm_compile_with_facts('sph_quoted_scope_mv', '{"target_dialect":"spark","compile_only":false}');
+----
+true	false
+
+query I
+SELECT bool_or(contains(sql, $$'a\'\\b'$$) OR contains(sql, $$'a''\b'$$))
+FROM openivm_compile_with_facts('sph_quoted_scope_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+false
+
+statement ok
+PRAGMA refresh('sph_quoted_scope_mv');
+
+query II
+WITH expected AS (
+    SELECT id, z FROM (SELECT DISTINCT a.id, c.z FROM sph_scope_lhs a LEFT JOIN sph_scope_joined c ON a.id = c.id) s
+    WHERE NOT EXISTS (SELECT 1 FROM sph_scope_excluded b WHERE b.id = s.id)
+)
+SELECT (SELECT count(*) FROM (FROM sph_quoted_scope_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM sph_quoted_scope_mv));
+----
+0	0
+
 # Spark null-safe join conditions should use <=> rather than IS NOT DISTINCT FROM.
 statement ok
 CREATE TABLE sph_null_l(id INT, k INT);
