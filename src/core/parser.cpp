@@ -802,9 +802,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                    "using original SQL: %s\n",
 			                    view_query.c_str());
 		}
-		if (lpts_fallback) {
-			fallback_output_names = std::move(select_planner.names);
-		}
+		// Kept even when LPTS succeeds here: a later decision can still store the original SQL.
+		fallback_output_names = select_planner.names;
 		add_create_profile_step("create_compile_lpts", lpts_start,
 		                        "fallback=" + string(lpts_fallback ? "true" : "false") +
 		                            "; query_bytes=" + to_string(view_query.size()));
@@ -1449,7 +1448,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// deduplicated labels.
 	auto fallback_column_names =
 	    BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
-	if (refresh_type == RefreshType::GROUP_RECOMPUTE && !fallback_output_names.empty()) {
+	if (refresh_type == RefreshType::GROUP_RECOMPUTE && lpts_fallback && !fallback_output_names.empty()) {
 		auto &names = fallback_column_names;
 		const auto visible_end =
 		    output_names.begin() + static_cast<vector<string>::difference_type>(visible_output_count);

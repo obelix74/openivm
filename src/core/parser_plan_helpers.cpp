@@ -5827,26 +5827,29 @@ private:
 		return !set_operation.children.empty();
 	}
 
-	// Binds a node under the enclosing CTE scopes and returns its output names. The scopes keep their lexical order:
-	// outer definitions come first, so later ones can refer to them, and a definition that an inner scope (or the
-	// node itself) redefines is left out, so the inner one wins.
+	// Binds a node under the CTE scopes that enclose it and returns its output names. Each enclosing WITH becomes a
+	// UNION ALL of the node with a copy of itself that carries that WITH, mirroring the original nesting, so DuckDB
+	// resolves every CTE in its own lexical scope. A positional set operation keeps its first child's labels as they
+	// are. The copies double per level, so deeply nested scopes are not described.
 	vector<string> BindNames(unique_ptr<QueryNode> node) {
-		CommonTableExpressionMap merged;
-		for (idx_t i = 0; i < scopes.size(); i++) {
-			for (auto &cte : scopes[i]->map) {
-				bool redefined = node->cte_map.map.contains(cte.first);
-				for (idx_t inner = i + 1; inner < scopes.size() && !redefined; inner++) {
-					redefined = scopes[inner]->map.contains(cte.first);
-				}
-				if (!redefined) {
-					merged.map.insert(cte.first, cte.second->Copy());
-				}
+		static constexpr idx_t MAX_SCOPE_LEVELS = 8;
+		idx_t levels = 0;
+		for (idx_t i = scopes.size(); i-- > 0;) {
+			if (scopes[i]->map.empty()) {
+				continue;
 			}
+			if (++levels > MAX_SCOPE_LEVELS) {
+				throw BinderException("Too many nested WITH scopes to describe output names");
+			}
+			auto scope = make_uniq<SetOperationNode>();
+			scope->setop_type = SetOperationType::UNION;
+			scope->setop_all = true;
+			scope->cte_map = scopes[i]->Copy();
+			auto copy = node->Copy();
+			scope->children.push_back(std::move(node));
+			scope->children.push_back(std::move(copy));
+			node = std::move(scope);
 		}
-		for (auto &cte : node->cte_map.map) {
-			merged.map.insert(cte.first, cte.second->Copy());
-		}
-		node->cte_map = std::move(merged);
 		auto statement = make_uniq<SelectStatement>();
 		statement->node = std::move(node);
 		Planner planner(context);
