@@ -50,6 +50,10 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> delta_node,
                                    TableIndex output_table_index, ColumnBinding mul_binding);
 
+// `weight <comparison> 0` over a multiplicity column, e.g. to tell zero-weight marker rows from weighted rows.
+unique_ptr<Expression> CompareWeightToZero(ExpressionType comparison, const LogicalType &mul_type,
+                                           ColumnBinding mul_binding);
+
 // Restore the SQL arguments that DuckLake plan serialization omits.
 void PopulateDuckLakeChangeScanParameters(LogicalGet &get);
 

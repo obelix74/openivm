@@ -264,6 +264,116 @@ static void TestDisableAfterLoad(const string &directory) {
 	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "a re-enabled daemon");
 }
 
+// A due view whose refresh finds no source changes keeps its watermark. The daemon must still wait a full
+// interval before refreshing it again, instead of refreshing it on every wake (#310).
+static void TestEmptyRefreshWaitsForInterval(const string &directory) {
+	std::cerr << "CASE an empty scheduled refresh waits a full interval" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	Execute(con, "SET GLOBAL openivm_profile_refresh = true;");
+	CreateScheduledView(con, AGG_QUERY);
+	auto refreshes = [&] {
+		return Scalar(con, "SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile "
+		                   "WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv')")
+		    .GetValue<int64_t>();
+	};
+	auto before = refreshes();
+	// Due by its watermark, with no pending changes.
+	MakeDue(con);
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (refreshes() == before) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The daemon never refreshed the due view");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	// Several one-second wakes pass; the one-minute interval has not.
+	std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+	auto after = refreshes();
+	if (after != before + 1) {
+		throw InvalidInputException("Expected one scheduled refresh within the interval, saw %lld",
+		                            static_cast<long long>(after - before));
+	}
+	// refresh_status agrees: the next refresh is about one interval after the daemon's refresh.
+	auto status = con.Query("PRAGMA refresh_status('mv')");
+	if (status->HasError()) {
+		throw InvalidInputException(status->GetError());
+	}
+	auto next = status->Collection().GetValue(3, 0);
+	if (next.IsNull() || Timestamp::GetEpochSeconds(next.GetValue<timestamp_t>()) <
+	                         Timestamp::GetEpochSeconds(Timestamp::GetCurrentTimestamp()) + 50) {
+		throw InvalidInputException("refresh_status reports the view as overdue: next_refresh %s", next.ToString());
+	}
+	CheckBag(con, "mv", AGG_QUERY);
+	// Changes made now are picked up once the interval passes; make it due again to observe that.
+	ChangeSource(con, 1);
+	MakeDue(con);
+	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "changes after an empty refresh");
+}
+
+// A due parent's cascade also refreshes its due child. When neither has changes, the child keeps its watermark,
+// so the daemon must start the child's interval too instead of refreshing it again alone on the next wake.
+static void TestCascadedEmptyRefreshWaitsForInterval(const string &directory) {
+	std::cerr << "CASE an empty cascaded refresh waits a full interval" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	Execute(con, "SET GLOBAL openivm_profile_refresh = true;");
+	CreateScheduledView(con, PROJ_QUERY);
+	const string child_query = "SELECT id % 7 AS k, COUNT(*) AS n FROM mv GROUP BY ALL";
+	Execute(con, "CREATE MATERIALIZED VIEW child REFRESH EVERY '1 minute' AS " + child_query + ";");
+	CheckBag(con, "child", child_query);
+	auto refreshes = [&](const string &view) {
+		return Scalar(con, "SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile WHERE view_name = "
+		                   "(SELECT view_name FROM openivm_views WHERE view_sql_name = '" +
+		                       view + "')")
+		    .GetValue<int64_t>();
+	};
+	auto parent_before = refreshes("mv");
+	auto child_before = refreshes("child");
+	// Both views are due by their watermarks, with no pending changes.
+	MakeDue(con);
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (refreshes("mv") == parent_before || refreshes("child") == child_before) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The daemon did not refresh both due views");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	// Several one-second wakes pass; the one-minute interval has not.
+	std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+	auto child_count = refreshes("child") - child_before;
+	if (child_count != 1) {
+		throw InvalidInputException("Expected one cascaded child refresh within the interval, saw %lld",
+		                            static_cast<long long>(child_count));
+	}
+	if (refreshes("mv") != parent_before + 1) {
+		throw InvalidInputException("Expected one scheduled parent refresh within the interval");
+	}
+	auto status = con.Query("PRAGMA refresh_status('child')");
+	if (status->HasError()) {
+		throw InvalidInputException(status->GetError());
+	}
+	auto next = status->Collection().GetValue(3, 0);
+	if (next.IsNull() || Timestamp::GetEpochSeconds(next.GetValue<timestamp_t>()) <
+	                         Timestamp::GetEpochSeconds(Timestamp::GetCurrentTimestamp()) + 50) {
+		throw InvalidInputException("refresh_status reports the child as overdue: next_refresh %s", next.ToString());
+	}
+	CheckBag(con, "mv", PROJ_QUERY);
+	CheckBag(con, "child", child_query);
+	// Changes made now still reach both views once they are due.
+	ChangeSource(con, 1);
+	MakeDue(con);
+	deadline = steady_clock::now() + std::chrono::seconds(60);
+	while (!BagEqual(con, "mv", PROJ_QUERY) || !BagEqual(con, "child", child_query)) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("Scheduled refresh never reached changes after an empty cascade");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	}
+}
+
 static void TestScheduledFailureStatus(const string &directory) {
 	std::cerr << "CASE scheduled refresh failure and recovery are visible" << std::endl;
 	DuckDB db(nullptr);
@@ -318,11 +428,66 @@ static void TestScheduledFailureStatus(const string &directory) {
 	}
 }
 
+static void TestCascadeAcrossSchemas(const string &directory, bool child_first) {
+	std::cerr << "CASE a cross-schema cascade runs the child hook once (child sorts first: " << child_first << ")"
+	          << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory, false);
+	const string parent = child_first ? "other.parent" : "main.parent";
+	const string child = child_first ? "main.child" : "other.child";
+	auto sql = R"(
+SET GLOBAL openivm_disable_daemon = true;
+SET GLOBAL openivm_skip_empty_deltas = false;
+CREATE SCHEMA other;
+CREATE TABLE src(id INTEGER, k INTEGER);
+INSERT INTO src VALUES (1,1),(2,NULL);
+CREATE MATERIALIZED VIEW {parent} REFRESH EVERY '1 minute' AS SELECT * FROM src;
+CREATE MATERIALIZED VIEW {child} REFRESH EVERY '1 minute' AS SELECT k, COUNT(*) AS n FROM {parent} GROUP BY k;
+CREATE MATERIALIZED VIEW other.zz_done REFRESH EVERY '1 minute' AS SELECT id FROM src;
+SELECT CASE WHEN (SELECT list(type ORDER BY view_sql_name) FROM openivm_views) = [0,2,2]
+            THEN true ELSE error('Unexpected scheduled view types') END;
+CREATE TABLE hook_log(n INTEGER);
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO hook_log VALUES (1)', 'after'
+FROM openivm_views WHERE view_sql_name = 'child';
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO hook_log VALUES (2)', 'after'
+FROM openivm_views WHERE view_sql_name = 'zz_done';
+BEGIN;
+INSERT INTO src VALUES (3,1),(4,NULL),(5,5);
+UPDATE src SET k=2 WHERE id=1;
+DELETE FROM src WHERE id IN (2,5);
+COMMIT;
+)";
+	Execute(con, StringUtil::Replace(StringUtil::Replace(sql, "{parent}", parent), "{child}", child));
+	MakeDue(con);
+	Execute(con, "PRAGMA refresh_start_daemon");
+	// The daemon visits the independent "zz_done" schedule after the child.
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (!Scalar(con, "SELECT EXISTS (SELECT 1 FROM hook_log WHERE n=2)").GetValue<bool>()) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The scheduler did not finish the cross-schema cascade");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	if (Scalar(con, "SELECT COUNT(*) FROM hook_log WHERE n=1").GetValue<int64_t>() != 1) {
+		throw InvalidInputException("Expected exactly one execution of the cross-schema child hook");
+	}
+	CheckBag(con, parent, "SELECT * FROM src");
+	CheckBag(con, child, "SELECT k, COUNT(*) AS n FROM src GROUP BY k");
+	CheckBag(con, "other.zz_done", "SELECT id FROM src");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		return 2;
 	}
 	try {
+		TestCascadeAcrossSchemas(argv[1], false);
+		TestCascadeAcrossSchemas(argv[1], true);
+		TestEmptyRefreshWaitsForInterval(argv[1]);
+		TestCascadedEmptyRefreshWaitsForInterval(argv[1]);
 		TestScheduledFailureStatus(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);

@@ -74,6 +74,9 @@ public:
 	static bool CanRetractOnInsert(const string &query_sql, bool projection);
 	static void WriteFile(const string &filename, bool append, const string &compiled_query);
 	static string EscapeSingleQuotes(const string &input);
+	// DuckDB's builtin grammar without parser extensions, with the session's max_expression_depth. Internal
+	// parses of a view's SQL use it, so a view the session's settings can create can also be parsed again.
+	static ParserOptions BuiltinParserOptions(ClientContext &context);
 	// Null for a parse error, multiple statements, or a statement other than SELECT.
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql);
 	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING
@@ -133,6 +136,8 @@ public:
 	}
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
+	// Copies max_expression_depth, a built-in setting that CopySessionSetting (extension options only) skips.
+	static void CopyExpressionDepth(ClientContext &from, ClientContext &to);
 	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);
 	/// The connection's current_database(), or empty when it cannot be read.
 	static string CurrentDatabase(Connection &con);
@@ -180,7 +185,7 @@ public:
 	static string BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
 	                                    const vector<string> &unique_keys = {}, const string &temp_table = "",
 	                                    const vector<string> &columns = {},
-	                                    const vector<LogicalType> &column_types = {}, bool insert_by_name = false);
+	                                    const vector<LogicalType> &column_types = {}, bool use_insert_columns = false);
 	// Upserts `source` rows into a data table keyed by a UNIQUE index. Callers delete NULL-containing
 	// keys first. Matched rows are updated in the target's storage order (see the definition).
 	static string BuildKeyedUpsertSQL(const string &data_table, const string &source, const vector<string> &keys,
@@ -207,6 +212,11 @@ public:
 
 	/// Parse a REFRESH EVERY interval string (e.g. "5 minutes", "2 hours") into seconds.
 	/// Returns -1 if no interval clause found. Throws on invalid format or < 60 seconds.
+	//! Rejects NULL positional arguments of an OpenIVM pragma with an invalid-input error.
+	static void RequireNonNullArguments(const vector<Value> &values, const string &pragma_name);
+	//! Longest accepted REFRESH EVERY interval: 100 years.
+	static constexpr int64_t MAX_REFRESH_INTERVAL_SECONDS = 36500LL * 86400;
+	//! Parses a REFRESH EVERY interval into seconds; rejects non-positive and too-large intervals.
 	static int64_t ParseRefreshInterval(const string &interval_str);
 
 	/// Quote an identifier for safe use in generated SQL (handles reserved words and special chars).

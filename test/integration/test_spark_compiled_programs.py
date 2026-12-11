@@ -261,6 +261,58 @@ SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
     print("signed_zero_snapshot_companion: ok")
 
 
+def run_scalar_recompute_cascade(binary: Path, root: Path) -> None:
+    database = root / "scalar_recompute_cascade.db"
+    query = "SELECT any_value(v) AS a FROM src"
+    run_duckdb(
+        binary,
+        database,
+        f"""
+CREATE TABLE src(id INT, v INT);
+INSERT INTO src VALUES (1, 10), (2, 10);
+CREATE MATERIALIZED VIEW mv AS {query};
+""",
+    )
+    raw_table, view_type = run_duckdb(
+        binary, database, "SELECT 'openivm_delta_' || view_name, type FROM openivm_views;"
+    ).split(",")
+    if view_type != "1":
+        raise AssertionError(f"Scalar ANY_VALUE must stay SIMPLE_AGGREGATE, got {view_type}")
+    program = compile_program(binary, database, "mv", "spark", {}, force_view_delta_cascade=True)
+    writes = [
+        i
+        for i, sql in enumerate(program)
+        if re.search(rf"^\s*INSERT\s+INTO\s+[^\s(]*{re.escape(raw_table)}\b", sql, re.IGNORECASE | re.MULTILINE)
+    ]
+    if not writes:
+        raise AssertionError("Scalar Spark cascade did not write the raw delta")
+    program.insert(writes[-1] + 1, f"CREATE TABLE emitted AS SELECT a, openivm_multiplicity FROM {raw_table};")
+    run_duckdb(
+        binary,
+        database,
+        """
+INSERT INTO src VALUES (3, 30), (4, 40);
+UPDATE src SET v = 20 WHERE id IN (2, 3);
+DELETE FROM src WHERE id IN (1, 4);
+""",
+    )
+    run_duckdb(binary, database, "\n".join(spark_to_duckdb(sql) for sql in program))
+    mismatches = run_duckdb(
+        binary,
+        database,
+        f"""
+WITH expected AS ({query}), expected_delta AS (SELECT * FROM (VALUES (10, -1), (20, 1)))
+SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM mv)),
+       (SELECT count(*) FROM (FROM emitted EXCEPT ALL FROM expected_delta)),
+       (SELECT count(*) FROM (FROM expected_delta EXCEPT ALL FROM emitted));
+""",
+    )
+    if mismatches != "0,0,0,0":
+        raise AssertionError(f"Scalar Spark cascade differs in visible rows or signed raw delta: {mismatches}")
+    print("scalar_recompute_cascade: ok")
+
+
 def run_nested_zero_snapshot_companion(binary: Path, root: Path) -> None:
     database = root / "nested_zero_snapshot.db"
     query = "SELECT a.id, d.payload FROM a LEFT JOIN d ON (CASE WHEN a.id < 0 THEN 0 ELSE a.id END) = d.id"
@@ -336,6 +388,78 @@ SELECT {differences};
             f"Spark nested snapshot mismatch in visible, backing, raw or published delta: {mismatches}"
         )
     print("nested_zero_snapshot_companion: ok")
+
+
+def run_shared_full_refresh(binary: Path, root: Path) -> None:
+    database = root / "shared full refresh.db"
+    query = "SELECT g, median(v) AS m FROM t GROUP BY g"
+    run_duckdb(
+        binary,
+        database,
+        f"""
+CREATE TABLE t(g INT, v DOUBLE);
+INSERT INTO t VALUES (1, 2), (1, 4), (NULL, '-0.0'::DOUBLE), (2, 4);
+CREATE MATERIALIZED VIEW mv AS {query};
+CREATE MATERIALIZED VIEW child AS SELECT m, signbit(m) AS negative FROM mv;
+""",
+    )
+    key, view_type = run_duckdb(
+        binary, database, "SELECT view_name, type FROM openivm_views WHERE view_sql_name = 'mv';"
+    ).split(",")
+    child_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'child';")
+    if (view_type, child_type) != ("3", "2"):
+        raise AssertionError(f"shared_full_refresh: expected types 3 and 2, got {view_type}, {child_type}")
+    backing = f"openivm_data_{key}"
+    published = f"openivm_visible_{key}"
+    program = compile_program(binary, database, "mv", "spark", {})
+    forbidden = (
+        r"\b(?:TRY|openivm_internal_value_key|list_transform|make_timestamp)\s*\(|UNNEST\s*\(\s*range\s*\(|\bCOLLATE\s+"
+    )
+    if re.search(forbidden, "\n".join(program), re.IGNORECASE):
+        raise AssertionError("shared_full_refresh: the Spark program contains DuckDB-only expressions")
+    stage = next(sql for sql in program if sql.startswith("CREATE TABLE") and "openivm_publish_next_" in sql)
+    if backing not in stage or published in stage:
+        raise AssertionError("shared_full_refresh: Spark publication must read from the separate backing table")
+    # The local backing relation is a view. Give the replay database the separate physical table Spark expects.
+    run_duckdb(
+        binary,
+        database,
+        f"DROP VIEW {backing}; CREATE TABLE {backing} AS SELECT * EXCLUDE (openivm_ordinal) FROM {published};",
+    )
+    batches = [
+        """
+UPDATE t SET v = '0.0'::DOUBLE WHERE g IS NULL;
+INSERT INTO t VALUES (1, 8), (2, 4), (3, 10), (6, 12);
+UPDATE t SET v = 11 WHERE g = 3;
+DELETE FROM t WHERE g = 6 OR (g = 1 AND v = 2);
+""",
+        "DELETE FROM t;",
+        "INSERT INTO t VALUES (NULL, '-0.0'::DOUBLE), (1, 7), (2, 7), (3, NULL);",
+    ]
+    for batch in batches:
+        run_duckdb(binary, database, batch)
+        for sql in program:
+            run_duckdb(binary, database, spark_to_duckdb(sql))
+        run_duckdb(binary, database, "PRAGMA refresh('child');")
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"""
+WITH expected AS (SELECT g, m, signbit(m) FROM ({query})),
+     visible AS (SELECT g, m, signbit(m) FROM mv),
+     maintained AS (SELECT g, m, signbit(m) FROM {backing}),
+     expected_child AS (SELECT m, signbit(m) FROM expected)
+SELECT (SELECT count(*) FROM (FROM visible EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM visible)),
+       (SELECT count(*) FROM (FROM maintained EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM maintained)),
+       (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+""",
+        )
+        if mismatches != "0,0,0,0,0,0":
+            raise AssertionError(f"shared_full_refresh: replay differs from recompute: {mismatches}")
+    print("shared_full_refresh: ok")
 
 
 def run_distinct_repair(binary: Path, database: Path) -> None:
@@ -561,6 +685,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="openivm_spark_compiled_") as temp_dir:
         root = Path(temp_dir)
         run_signed_zero_snapshot_companion(binary, root)
+        run_scalar_recompute_cascade(binary, root)
         run_nested_zero_snapshot_companion(binary, root)
         run_scenario(
             binary,
@@ -784,6 +909,7 @@ INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
 """,
             expected_view_type=2,
         )
+        run_shared_full_refresh(binary, root)
         run_wide_projected_exists(binary, root)
         run_projected_exists_join_limit(binary, root)
         run_projected_exists_unchanged_sources(binary, root)

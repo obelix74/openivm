@@ -24,7 +24,7 @@ WHERE view_sql_name = 'parent';
 statement ok
 CREATE TEMP TABLE original_parent AS
 SELECT table_oid FROM duckdb_tables()
-WHERE table_name = (SELECT 'openivm_data_' || view_name FROM openivm_views WHERE view_sql_name = 'parent');
+WHERE table_name = (SELECT 'openivm_visible_' || view_name FROM openivm_views WHERE view_sql_name = 'parent');
 
 statement ok
 SET openivm_refresh_mode = 'full';
@@ -56,12 +56,15 @@ UPDATE s SET k = 20 WHERE id IN (1, 8);
 DELETE FROM s WHERE id IN (3, 8);
 PRAGMA refresh('parent');
 
-query II
-SELECT type, (d.table_oid <> (SELECT table_oid FROM original_parent))::INT
-FROM openivm_views v JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+query III
+SELECT type, (d.table_oid <> p.table_oid)::INT,
+       (p.table_oid = (SELECT table_oid FROM original_parent))::INT
+FROM openivm_views v
+JOIN duckdb_tables() d ON d.table_name = 'openivm_data_' || v.view_name
+JOIN duckdb_tables() p ON p.table_name = 'openivm_visible_' || v.view_name
 WHERE view_sql_name = 'parent';
 ----
-0	1
+0	1	1
 
 query II
 SELECT SUM(type)::INT, COUNT(*)::INT FROM openivm_views WHERE view_sql_name IN ('child', 'leaf');
@@ -184,17 +187,17 @@ CREATE SCHEMA cascade_parent;
 CREATE TABLE cascade_src (id INT, k INT, v INT);
 INSERT INTO cascade_src VALUES (1, 10, 4), (2, 10, NULL), (3, NULL, 7);
 CREATE MATERIALIZED VIEW cascade_parent.cascade_first AS
-    SELECT k, MAX(v) AS hi, len(array_agg(id)) AS n FROM cascade_src GROUP BY k;
+    SELECT k, MAX(v) AS hi, len(string_agg(id::VARCHAR, ',')) AS n FROM cascade_src GROUP BY k;
 CREATE MATERIALIZED VIEW cascade_second AS
-    SELECT k, MAX(hi) AS hi, len(array_agg(n)) AS n FROM cascade_parent.cascade_first GROUP BY k;
+    SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_parent.cascade_first GROUP BY k;
 CREATE MATERIALIZED VIEW cascade_third AS
-    SELECT k, any_value(hi ORDER BY hi) AS hi, len(array_agg(n)) AS n FROM cascade_second GROUP BY k;
+    SELECT k, median(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_second GROUP BY k;
 CREATE VIEW cascade_expected_first AS
-    SELECT k, MAX(v) AS hi, len(array_agg(id)) AS n FROM cascade_src GROUP BY k;
+    SELECT k, MAX(v) AS hi, len(string_agg(id::VARCHAR, ',')) AS n FROM cascade_src GROUP BY k;
 CREATE VIEW cascade_expected_second AS
-    SELECT k, MAX(hi) AS hi, len(array_agg(n)) AS n FROM cascade_expected_first GROUP BY k;
+    SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_expected_first GROUP BY k;
 CREATE VIEW cascade_expected_third AS
-    SELECT k, any_value(hi ORDER BY hi) AS hi, len(array_agg(n)) AS n FROM cascade_expected_second GROUP BY k;
+    SELECT k, median(hi) AS hi, len(string_agg(n::VARCHAR, ',')) AS n FROM cascade_expected_second GROUP BY k;
 
 query II
 SELECT COUNT(*), COUNT(*) FILTER (WHERE type = 3)
@@ -232,7 +235,7 @@ SELECT (SELECT COUNT(*) FROM (FROM cascade_parent.cascade_first EXCEPT ALL FROM 
 # A pending delta now reaches the third view, so all three are rebuilt.
 statement ok
 UPDATE openivm_views
-SET sql_string = 'SELECT k, MAX(hi) AS hi, len(array_agg(n)) AS n FROM cascade_first GROUP BY k'
+SET sql_string = 'SELECT k, MAX(hi) AS hi, len(string_agg(n::VARCHAR, '','')) AS n FROM cascade_first GROUP BY k'
 WHERE view_sql_name = 'cascade_second';
 UPDATE cascade_src SET v = 12 WHERE id = 3;
 PRAGMA refresh('cascade_parent.cascade_first');
@@ -258,8 +261,8 @@ SELECT (SELECT COUNT(*) FROM (FROM cascade_parent.cascade_first EXCEPT ALL FROM 
 # A changed binding also requires a refresh, even without source writes.
 statement ok
 CREATE MACRO cascade_shift(x) AS x + 1;
-CREATE MATERIALIZED VIEW cascade_macro AS SELECT any_value(cascade_shift(v) ORDER BY id) AS v FROM cascade_src;
-CREATE VIEW cascade_expected_macro AS SELECT any_value(cascade_shift(v) ORDER BY id) AS v FROM cascade_src;
+CREATE MATERIALIZED VIEW cascade_macro AS SELECT string_agg(cascade_shift(v)::VARCHAR, ',' ORDER BY id) AS v FROM cascade_src;
+CREATE VIEW cascade_expected_macro AS SELECT string_agg(cascade_shift(v)::VARCHAR, ',' ORDER BY id) AS v FROM cascade_src;
 CREATE OR REPLACE MACRO cascade_shift(x) AS x + 2;
 PRAGMA refresh('cascade_macro');
 

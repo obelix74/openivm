@@ -148,6 +148,13 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
+	auto depth = Settings::Get<MaxExpressionDepthSetting>(from);
+	if (depth != Settings::Get<MaxExpressionDepthSetting>(to)) {
+		Settings::Set<MaxExpressionDepthSetting>(to, SetScope::SESSION, Value::UBIGINT(depth));
+	}
+}
+
 void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
 	auto &db_config = DBConfig::GetConfig(to);
 	ExtensionOption option;
@@ -650,7 +657,14 @@ string SqlUtils::IdentifierEqualsSQL(const string &left, const string &right) {
 		return "translate(" + expression + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 	};
 	// An application collation must not widen physical identifier equality either.
-	return "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	auto exact = "(" + fold(left) + " COLLATE \"binary\" = " + fold(right) + " COLLATE \"binary\")";
+	// translate() rebuilds its character map for every row, which made each metadata lookup cost
+	// linear time with a large constant in the number of views (#336). Identifiers that are equal
+	// under A-Z folding are also equal under lower(), so a cheap lower() comparison rejects almost
+	// every row first. CASE keeps that order (the optimizer may reorder AND), and its ELSE branch
+	// returns the same false-or-NULL the exact comparison would.
+	auto prefilter = "(lower(" + left + ") COLLATE \"binary\" = lower(" + right + ") COLLATE \"binary\")";
+	return "(CASE WHEN " + prefilter + " THEN " + exact + " ELSE " + prefilter + " END)";
 }
 
 string SqlUtils::BuildCastSpec(const string &target_type, bool try_cast) {
@@ -849,6 +863,12 @@ TableCatalogEntry &SqlUtils::GetTable(ClientContext &context, const string &cata
                                       const string &name) {
 	return Catalog::GetEntry<TableCatalogEntry>(
 	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)));
+}
+
+ParserOptions SqlUtils::BuiltinParserOptions(ClientContext &context) {
+	auto options = ParserOptions::Builtin();
+	options.max_expression_depth = Settings::Get<MaxExpressionDepthSetting>(context);
+	return options;
 }
 
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
@@ -1237,10 +1257,13 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
                                        const vector<string> &unique_keys, const string &temp_table,
                                        const vector<string> &columns, const vector<LogicalType> &column_types,
-                                       bool insert_by_name) {
+                                       bool use_insert_columns) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + (insert_by_name ? " BY NAME " : " ") +
-		       view_query_sql + ";\n";
+		// Shared publication defaults its ordinal. The explicit target list preserves
+		// the stored column names even when a source rename changes a query alias.
+		auto target_columns = use_insert_columns ? " (" + JoinQuotedColumns(columns) + ")" : "";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + target_columns + " " + view_query_sql +
+		       ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports
@@ -1566,6 +1589,14 @@ vector<string> SqlUtils::ReplaceEachTableReference(const string &sql, const stri
 	return variants;
 }
 
+void SqlUtils::RequireNonNullArguments(const vector<Value> &values, const string &pragma_name) {
+	for (auto &value : values) {
+		if (value.IsNull()) {
+			throw InvalidInputException("PRAGMA %s does not accept NULL arguments", pragma_name);
+		}
+	}
+}
+
 int64_t SqlUtils::ParseRefreshInterval(const string &interval_str) {
 	std::regex interval_re(R"((\d+)\s*(minute|minutes|min|hour|hours|day|days))", std::regex::icase);
 	std::smatch match;
@@ -1573,13 +1604,25 @@ int64_t SqlUtils::ParseRefreshInterval(const string &interval_str) {
 		throw ParserException("Invalid REFRESH EVERY interval: '" + interval_str +
 		                      "'. Expected format: '<N> <minutes|hours|days>'");
 	}
-	int64_t value = std::stoll(match[1].str());
+	// The regex admits only minute, hour and day units.
+	string unit = StringUtil::Lower(match[2].str());
+	const int64_t unit_seconds = StringUtil::StartsWith(unit, "min")    ? 60
+	                             : StringUtil::StartsWith(unit, "hour") ? 3600
+	                                                                    : 86400;
+	// Bound the interval so the daemon and refresh_status can add it to a timestamp. Compare the digit string
+	// before converting: the number may not fit an int64.
+	auto digits = match[1].str();
+	digits.erase(0, MinValue<idx_t>(digits.find_first_not_of('0'), digits.size()));
+	const int64_t max_value = MAX_REFRESH_INTERVAL_SECONDS / unit_seconds;
+	if (digits.size() > to_string(max_value).size() || (!digits.empty() && std::stoll(digits) > max_value)) {
+		throw ParserException("REFRESH EVERY interval is too large: '" + interval_str + "' (maximum " +
+		                      to_string(MAX_REFRESH_INTERVAL_SECONDS / 86400) + " days)");
+	}
+	int64_t value = digits.empty() ? 0 : std::stoll(digits);
 	if (value <= 0) {
 		throw ParserException("REFRESH EVERY interval must be a positive number (got " + to_string(value) + ")");
 	}
-	// The regex admits only minute, hour and day units.
-	string unit = StringUtil::Lower(match[2].str());
-	return value * (StringUtil::StartsWith(unit, "min") ? 60 : StringUtil::StartsWith(unit, "hour") ? 3600 : 86400);
+	return value * unit_seconds;
 }
 
 } // namespace duckdb

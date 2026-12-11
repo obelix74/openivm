@@ -93,6 +93,11 @@ SELECT count(*) FROM ((SELECT * FROM legacy_mv EXCEPT ALL SELECT k, SUM(v), COUN
 ----
 0
 
+statement error
+CREATE MATERIALIZED VIEW legacy_mv AS SELECT k, v FROM legacy_src;
+----
+Catalog Error: materialized view "legacy_mv" already exists
+
 query I
 SELECT count(*) FROM ((SELECT * FROM "Archived Control".openivm_compiled_programs EXCEPT ALL SELECT * FROM archive_before_move) UNION ALL (SELECT * FROM archive_before_move EXCEPT ALL SELECT * FROM "Archived Control".openivm_compiled_programs));
 ----

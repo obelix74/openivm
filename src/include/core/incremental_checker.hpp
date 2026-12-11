@@ -8,6 +8,12 @@ namespace duckdb {
 
 bool IsVolatileExpression(const Expression &expr);
 
+// Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
+// ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.
+inline bool IsRecomputeOnlyAggregate(const string &name) {
+	return name == "arg_min" || name == "arg_max" || name == "any_value";
+}
+
 // A binding proof for repeatable SELECTs reading only the given native scan identities.
 string FullRefreshPlanSignature(ClientContext &context, const string &query,
                                 const case_insensitive_set_t &tracked_sources);
@@ -18,6 +24,20 @@ class QueryNode;
 /// Result of a single-pass plan analysis: IVM compatibility check + metadata extraction.
 struct PlanAnalysis {
 	bool incremental_compatible = true;
+	// The first construct that cleared incremental_compatible, reported when the view falls back to full refresh.
+	string incompatible_reason;
+	void MarkIncompatible(const string &reason) {
+		if (incremental_compatible) {
+			incremental_compatible = false;
+			incompatible_reason = reason;
+		}
+	}
+	// Merge another analysis' compatibility, keeping the first reason.
+	void MergeCompatibility(const PlanAnalysis &other) {
+		if (!other.incremental_compatible) {
+			MarkIncompatible(other.incompatible_reason);
+		}
+	}
 	bool found_aggregation = false;
 	bool found_projection = false;
 	bool found_having = false;

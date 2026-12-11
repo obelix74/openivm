@@ -6,6 +6,8 @@
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -22,6 +24,7 @@
 #include "core/refresh_metadata.hpp"
 #include "core/published_view.hpp"
 #include "core/ivm_delta_model.hpp"
+#include "delta/operators/join.hpp"
 #include "core/ivm_view_classifier.hpp"
 #include "core/incremental_checker.hpp"
 #include "lpts_pipeline.hpp"
@@ -105,6 +108,35 @@ static MaterializedViewTarget ResolveMaterializedViewTarget(ClientContext &conte
 	}
 
 	return {components[0], components[1], components[2], true};
+}
+
+// ALTER targets an existing view, so an unqualified name follows the search path like SELECT and DROP,
+// instead of naming the first schema on the path as CREATE does.
+static MaterializedViewTarget ResolveExistingMaterializedViewTarget(ClientContext &context, const string &target_name) {
+	auto target = ResolveMaterializedViewTarget(context, target_name);
+	if (target.qualified) {
+		return target;
+	}
+	auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, string(), string(), target.view_name);
+	if (entry) {
+		target.catalog_name = entry->ParentCatalog().GetName().GetIdentifierName();
+		target.schema_name = entry->ParentSchema().name.GetIdentifierName();
+	}
+	return target;
+}
+
+static bool IsJoinTreeNode(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
+}
+
+// The largest join tree anywhere in the plan, counted in the inputs the delta join rule rewrites it into.
+static idx_t MaxJoinTreeLeaves(const LogicalOperator &op, bool flatten_ducklake) {
+	idx_t result = IsJoinTreeNode(op) ? CountJoinDeltaInputs(op, flatten_ducklake) : 0;
+	for (auto &child : op.children) {
+		result = MaxValue(result, MaxJoinTreeLeaves(*child, flatten_ducklake));
+	}
+	return result;
 }
 
 static vector<RefreshMetadata::GroupRecomputeSourceOccurrence>
@@ -223,7 +255,7 @@ static ParserExtensionPlanResult PlanAlterMaterializedView(ClientContext &contex
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
-	auto target = ResolveMaterializedViewTarget(context, parse_data_ref.target_name);
+	auto target = ResolveExistingMaterializedViewTarget(context, parse_data_ref.target_name);
 	RefreshMetadata::PrepareMetadataSchema(context, target.catalog_name, false);
 	Connection con(*context.db);
 	auto metadata_location = MetadataLocator::Resolve(context, con, target.catalog_name);
@@ -445,11 +477,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto replaced_sources = parse_data_ref.is_replace
 	                            ? metadata.GetDeltaSources(view_name, view_target_catalog, view_target_schema)
 	                            : vector<RefreshMetadata::DeltaSource>();
-	auto finish_reclassification = [&](const string &assignments = "") {
+	// A view that leaves full refresh needs no version (NULL ends reclassification). One that stays on full refresh
+	// records the current version so later refreshes skip it; `stays_full` keeps that version with `assignments`.
+	auto finish_reclassification = [&](const string &assignments = "", bool stays_full = false) {
 		result.parameters.emplace_back(
 		    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) + " SET classification_version = " +
-		    (assignments.empty() ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") + assignments +
-		    " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
+		    (assignments.empty() || stays_full ? Value(OpenivmExtension().Version()).ToSQLString() : "NULL") +
+		    assignments + " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name));
 		ConfigureDDLExecutorResult(result, DDLExecutionMode::CALLER_TRANSACTION);
 		return std::move(result);
 	};
@@ -470,17 +504,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	add_create_profile_step("create_compile_name_resolution", name_resolution_start,
 	                        "target_ducklake=" + string(target_is_ducklake ? "true" : "false"));
 
-	// Apply the session's active catalog to `con` so unqualified table references in the
-	// MV query resolve in the user's catalog (e.g. `dl.main`) rather than the physical
-	// default. Without this, `CREATE MATERIALIZED VIEW mv AS SELECT * FROM WAREHOUSE`
-	// issued under `USE dl.main` fails during planning with "Table WAREHOUSE does not
-	// exist" because the fresh connection resolves against the physical-default catalog.
-	if (caller_location_differs) {
-		auto use_start = create_profile_now();
-		con.Query("USE " + current_catalog_schema);
-		add_create_profile_step("create_compile_use_context", use_start, current_catalog_schema);
-	}
-
 	if (!parse_data_ref.is_replace) {
 		// Fail before registering cleanup DDL. Otherwise a duplicate CREATE attempt
 		// can fail on the pre-existing backing table and then cleanup would drop the
@@ -496,9 +519,30 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		// write-write conflict that still reaches the physical CREATE is translated by the lifecycle
 		// executor (parser_ddl.cpp).
 		if (already_exists) {
-			throw CatalogException("materialized view \"%s\" already exists in \"%s\".\"%s\"", sql_view_name,
+			// Name what actually holds the name: a table, a plain view, or a materialized view.
+			string kind = "materialized view";
+			// Tables and views share one catalog set, so this lookup also returns a plain view.
+			auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, view_target_catalog,
+			                                   view_target_schema, sql_view_name);
+			if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+				kind = "table";
+			} else if (entry && entry->type == CatalogType::VIEW_ENTRY &&
+			           RefreshMetadata(con)
+			               .FindViewKey(view_target_catalog, view_target_schema, sql_view_name)
+			               .empty()) {
+				kind = "view";
+			}
+			throw CatalogException("%s \"%s\" already exists in \"%s\".\"%s\"", kind, sql_view_name,
 			                       view_target_catalog, view_target_schema);
 		}
+	}
+
+	// Check the registry above before switching from the metadata schema to the
+	// user's catalog and schema for unqualified references in the MV query.
+	if (caller_location_differs) {
+		auto use_start = create_profile_now();
+		con.Query("USE " + current_catalog_schema);
+		add_create_profile_step("create_compile_use_context", use_start, current_catalog_schema);
 	}
 
 	// Plan through the caller context so objects created earlier in the same
@@ -518,29 +562,35 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
 	bool rewritten_exists = false;
 	bool projected_exists_exceeds_join_limit = false;
+	// Binds one source of a lookup rewrite in its SELECT's scope, returning its columns and a bound on its join leaves.
+	DescribeLookupSource describe_lookup_source = [&](SelectNode &scope, TableRef &source,
+	                                                  optional_ptr<idx_t> leaf_bound) {
+		auto probe = make_uniq<SelectStatement>();
+		probe->node = scope.Copy();
+		auto &select = probe->node->Cast<SelectNode>();
+		select.from_table = source.Copy();
+		select.select_list.clear();
+		select.select_list.push_back(make_uniq<StarExpression>());
+		select.where_clause.reset();
+		Planner source_planner(context);
+		PlanWithSourceColumns(source_planner, std::move(probe));
+		if (leaf_bound) {
+			InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
+			*leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
+		}
+		case_insensitive_map_t<LogicalType> columns;
+		for (idx_t i = 0; i < source_planner.names.size(); i++) {
+			columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
+		}
+		return columns;
+	};
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
-		rewritten_exists = RewriteProjectedExistsLookups(
-		    select_statement, projected_exists_exceeds_join_limit,
-		    [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
-			    auto probe = make_uniq<SelectStatement>();
-			    probe->node = scope.Copy();
-			    auto &select = probe->node->Cast<SelectNode>();
-			    select.from_table = source.Copy();
-			    select.select_list.clear();
-			    select.select_list.push_back(make_uniq<StarExpression>());
-			    select.where_clause.reset();
-			    Planner source_planner(context);
-			    PlanWithSourceColumns(source_planner, std::move(probe));
-			    if (leaf_bound) {
-				    InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
-				    *leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
-			    }
-			    case_insensitive_map_t<LogicalType> columns;
-			    for (idx_t i = 0; i < source_planner.names.size(); i++) {
-				    columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
-			    }
-			    return columns;
-		    });
+		rewritten_exists = RewriteProjectedExistsLookups(select_statement, projected_exists_exceeds_join_limit,
+		                                                 describe_lookup_source);
+	}
+	if (time_travel_pins.Empty() && RewriteUnionAntiExistsLookups(select_statement, describe_lookup_source)) {
+		// Like the projected lookups, the original SQL still holds the anti join this rewrite removed.
+		rewritten_exists = true;
 	}
 	// Plan the full CREATE TABLE AS SELECT statement (for plan walking)
 	auto full_plan_start = create_profile_now();
@@ -780,11 +830,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	}
 	auto facts = BuildCreateMVPlanFacts(plan.get(), current_catalog);
 	if (has_query_dependent_binding) {
-		facts.analysis.incremental_compatible = false;
+		facts.analysis.MarkIncompatible("query-dependent value such as CURRENT_TIMESTAMP or a session setting");
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Query-dependent binding requires full refresh\n");
 	}
 	unordered_set<string> table_names;
 	for (const auto &entry : facts.source_table_info) {
+		// Temporary tables live only in one connection; change capture and refresh run on others.
+		if (StringUtil::CIEquals(entry.second.catalog_name, TEMP_CATALOG)) {
+			throw BinderException("Cannot create materialized view '%s': it reads temporary table '%s', and "
+			                      "materialized views cannot read temporary tables",
+			                      sql_view_name, entry.second.table_name);
+		}
 		table_names.insert(entry.second.table_name);
 	}
 	if (remote_metadata && !table_names.empty()) {
@@ -1275,6 +1331,23 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
 	                              topk_window_partitions);
 	RefreshType refresh_type = view_model.type;
+	// These strategies rewrite each join tree into per-input delta terms, which supports at most MAX_JOIN_TABLES
+	// inputs. Reject a larger join here rather than accept a view whose every refresh would fail. Group and
+	// partition recompute derive affected keys without that rewrite and keep working for wider joins.
+	const bool delta_join_refresh =
+	    refresh_type == RefreshType::SIMPLE_PROJECTION || refresh_type == RefreshType::SIMPLE_AGGREGATE ||
+	    refresh_type == RefreshType::AGGREGATE_GROUP || refresh_type == RefreshType::AGGREGATE_HAVING;
+	if (delta_join_refresh && facts.root) {
+		// CompileJoinDelta flattens DuckLake inputs through projection and filter wrappers for SIMPLE_PROJECTION.
+		const bool flatten_ducklake = refresh_type == RefreshType::SIMPLE_PROJECTION &&
+		                              SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
+		auto join_inputs = MaxJoinTreeLeaves(*facts.root, flatten_ducklake);
+		if (join_inputs > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
+			throw NotImplementedException("Cannot create materialized view '%s': it joins %llu tables, and incremental "
+			                              "maintenance supports at most %llu tables per join",
+			                              sql_view_name, join_inputs, openivm::MAX_JOIN_TABLES);
+		}
+	}
 	// A window over a nested top-k keeps the LPTS SQL with its totalized order and hidden keys.
 	const bool ducklake_backed_window =
 	    refresh_type == RefreshType::WINDOW_PARTITION && (target_is_ducklake || !facts.ducklake_table_info.empty());
@@ -1336,11 +1409,14 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			auto clear_full_refresh_plan =
 			    metadata.GetFullRefreshPlan(view_name).IsNull() ? "" : ", full_refresh_plan = NULL";
 			return finish_reclassification(", type = " + to_string(int(refresh_type)) +
-			                               ", reclassification_query = NULL, lineage_json = " +
+			                               ", reclassification_query = NULL, full_refresh_reason = NULL, "
+			                               "lineage_json = " +
 			                               Value(lineage_json).ToSQLString() + clear_full_refresh_plan);
 		}
 		if (refresh_type == RefreshType::FULL_REFRESH) {
-			return finish_reclassification();
+			// A view migrated from before full_refresh_reason existed gets its reason here.
+			return finish_reclassification(
+			    ", full_refresh_reason = " + Value(view_model.full_refresh_reason).ToSQLString(), true);
 		}
 	}
 	int64_t lineage_duration_ms =
@@ -1370,16 +1446,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		source.source_key = view_model.group_recompute_source_key;
 	}
 	string full_outer_join_cols = std::move(view_model.full_outer_join_cols);
-
-	if (view_model.warn_unsupported_incremental) {
-		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' uses constructs not supported for incremental maintenance. "
-		               "Full refresh will be used.");
-	}
-	if (view_model.warn_unrecognized_pattern) {
-		Printer::Print("Warning: materialized view '" + sql_view_name +
-		               "' has an unrecognized query pattern. Full refresh will be used.");
-	}
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
@@ -1509,7 +1575,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	string creation_timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
 	if (has_downstream_views || parse_data_ref.reclassify) {
-		auto replacement_parser = Parser::GetBuiltinParser();
+		Parser replacement_parser(SqlUtils::BuiltinParserOptions(context));
 		replacement_parser.ParseQuery(view_query);
 		Planner replacement_planner(context);
 		replacement_planner.CreatePlan(std::move(replacement_parser.statements[0]));
@@ -1587,7 +1653,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				return finish_reclassification();
 			}
 			throw BinderException(
-			    "Cannot change the visible schema of materialized view '%s' while dependent views exist", view_name);
+			    "Cannot change the visible schema of materialized view '%s' while dependent views exist",
+			    sql_view_name);
 		}
 		if (new_visible != old_visible || old_public_names != old_visible) {
 			replacement_public_names = std::move(old_public_names);
@@ -1668,6 +1735,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		}
 	}
 
+	if (refresh_type == RefreshType::FULL_REFRESH) {
+		D_ASSERT(!view_model.full_refresh_reason.empty());
+		Printer::Print("Warning: materialized view '" + sql_view_name +
+		               "' uses constructs not supported for incremental maintenance (" +
+		               view_model.full_refresh_reason + "). Full refresh will be used.");
+	}
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -1696,7 +1769,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan) "
+	    "full_refresh_plan, full_refresh_reason) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1713,7 +1786,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	         : "null") +
 	    ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
-	    ", " + full_refresh_plan_sql + ")";
+	    ", " + full_refresh_plan_sql + ", " +
+	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
+	    ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -2017,17 +2092,17 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// TABLE AS so those unqualified names resolve in the MV's catalog.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
-	// A linear projection can publish its already-computed signed maintenance
-	// delta. Use the existing publication table as its only physical storage.
+	// The original query has no OpenIVM helper columns, even when the normalized plan does.
 	bool share_native_storage =
-	    refresh_type == RefreshType::SIMPLE_PROJECTION &&
-	    SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !parse_data_ref.is_replace &&
-	    !metadata_spans_databases &&
-	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
-	    facts.ducklake_table_info.empty() && !analysis.found_left_join && !analysis.found_full_outer &&
+	    !parse_data_ref.is_replace && !metadata_spans_databases && facts.ducklake_table_info.empty() &&
+	    !stored_order_ordinal && Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
 	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
-	    std::none_of(output_names.begin(), output_names.end(), IncrementalTableNames::IsInternalColumn) &&
-	    (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false));
+	    (lpts_fallback || std::none_of(physical_output_names.begin(), physical_output_names.end(),
+	                                   IncrementalTableNames::IsInternalColumn)) &&
+	    (refresh_type == RefreshType::FULL_REFRESH ||
+	     (refresh_type == RefreshType::SIMPLE_PROJECTION &&
+	      SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !analysis.found_left_join &&
+	      !analysis.found_full_outer && (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false))));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {
 		// Keep the initial data and publication in one DuckLake commit. Native
@@ -2298,6 +2373,23 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			                SqlUtils::QuoteIdentifier(placement.schema_name) + ";\n";
 		}
 
+		// The delta table appends openivm_multiplicity and openivm_timestamp to the source columns; a source
+		// column of the same name would make every later write to the source fail.
+		if (!IncrementalTableNames::IsMaintenanceTable(table_name)) {
+			if (auto source_table =
+			        SqlUtils::TryGetTable(context, source.catalog_name, source.schema_name, table_name)) {
+				for (auto &column : source_table->GetColumns().Logical()) {
+					auto column_name = column.Name().GetIdentifierName();
+					if (StringUtil::CIEquals(column_name, openivm::MULTIPLICITY_COL) ||
+					    StringUtil::CIEquals(column_name, openivm::TIMESTAMP_COL)) {
+						throw BinderException(
+						    "Cannot create a materialized view over '%s': its column '%s' uses a name "
+						    "reserved for OpenIVM change tracking",
+						    table_name, column_name);
+					}
+				}
+			}
+		}
 		auto create_delta = create_schema + "create table if not exists " + delta_prefix +
 		                    SqlUtils::QuoteIdentifier(placement.table_name) + " as select *, 1::INTEGER as " +
 		                    string(openivm::MULTIPLICITY_COL) + ", " + string(openivm::UTC_NOW_SQL) + " as " +
@@ -3194,6 +3286,58 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 	return drop_program.sql;
 }
 
+// Whether catalog.schema.name is the user-facing view of a registered materialized view.
+static bool IsRegisteredMaterializedView(ClientContext &context, const string &catalog, const string &schema,
+                                         const string &name) {
+	// A lookup failure, such as a detached metadata catalog, must not read as "not a materialized view": it would let
+	// plain view DDL change the view behind its registry. Only a missing views table confirms absence.
+	Connection con(*context.db);
+	RefreshMetadata::UseCatalog(context, con, catalog);
+	if (auto metadata_state = TransactionalMVMetadataState::TryGet(context)) {
+		metadata_state->Apply(con);
+	}
+	return !RefreshMetadata(con).FindViewKey(catalog, schema, name, true).empty();
+}
+
+// Plain view DDL would change the user-facing view of a materialized view behind OpenIVM's metadata, which keys
+// refresh, capture and DROP by its name. Reject it and point to the materialized-view statements.
+static void RejectPlainViewDDLOnMaterializedView(ClientContext &context, LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_ALTER) {
+		auto &info = *plan.Cast<LogicalAlter>().info;
+		if (info.type != AlterType::ALTER_VIEW) {
+			return;
+		}
+		auto &name = info.GetQualifiedName();
+		auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, name.Catalog().GetIdentifierName(),
+		                                   name.Schema().GetIdentifierName(), name.Name().GetIdentifierName());
+		if (entry && IsRegisteredMaterializedView(context, entry->ParentCatalog().GetName().GetIdentifierName(),
+		                                          entry->ParentSchema().name.GetIdentifierName(),
+		                                          entry->name.GetIdentifierName())) {
+			throw CatalogException("Cannot ALTER VIEW '%s': it is a materialized view. Use ALTER MATERIALIZED VIEW, or "
+			                       "drop and recreate the materialized view under a new name.",
+			                       entry->name.GetIdentifierName());
+		}
+		return;
+	}
+	if (plan.type != LogicalOperatorType::LOGICAL_CREATE_VIEW) {
+		return;
+	}
+	auto &create = plan.Cast<LogicalCreate>();
+	// Only native catalogs: a DuckLake CREATE OR REPLACE MATERIALIZED VIEW replaces its user-facing view with
+	// CREATE OR REPLACE VIEW in a staged helper program.
+	if (create.info->on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT || !create.schema ||
+	    !create.schema->ParentCatalog().IsDuckCatalog()) {
+		return;
+	}
+	auto name = create.info->GetQualifiedName().Name().GetIdentifierName();
+	if (IsRegisteredMaterializedView(context, create.schema->ParentCatalog().GetName().GetIdentifierName(),
+	                                 create.schema->name.GetIdentifierName(), name)) {
+		throw CatalogException("Cannot CREATE OR REPLACE VIEW '%s': it is a materialized view. Use CREATE OR REPLACE "
+		                       "MATERIALIZED VIEW, or DROP MATERIALIZED VIEW first.",
+		                       name);
+	}
+}
+
 // The post-bind hook renders lifecycle SQL after earlier client statements have
 // executed. Each generated statement binds after the preceding step finishes.
 void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
@@ -3209,6 +3353,9 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
 			return;
 		}
+	}
+	if (statement.plan) {
+		RejectPlainViewDDLOnMaterializedView(input.context, *statement.plan);
 	}
 	if (!statement.plan || statement.plan->type != LogicalOperatorType::LOGICAL_DROP) {
 		return;

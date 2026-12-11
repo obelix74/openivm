@@ -1,6 +1,7 @@
 #include "core/ivm_view_classifier.hpp"
 
 #include "core/ivm_delta_model.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/sql_utils.hpp"
@@ -186,16 +187,41 @@ static void AddJoinKeyGroupColumns(const CreateMVPlanFacts &facts, const vector<
 	}
 }
 
-static bool HasUnsupportedConstruct(const DeltaViewModel &model, const CreateMVPlanFacts &facts,
-                                    const DeltaViewModelInput &input) {
+static string UnsupportedSetOperationReason(const CreateMVPlanFacts &facts) {
+	if (facts.has_unsupported_set_operation) {
+		return "INTERSECT or EXCEPT";
+	}
+	if (facts.has_pivot) {
+		return "PIVOT";
+	}
+	return "an EXISTS subquery whose rewritten plan could not be stored as SQL";
+}
+
+// The construct that keeps the view from incremental maintenance, or empty.
+static string UnsupportedConstructReason(const DeltaViewModel &model, const CreateMVPlanFacts &facts,
+                                         const DeltaViewModelInput &input) {
 	const auto &analysis = facts.analysis;
 	const bool no_group_keys = model.group_columns.empty();
+	if (facts.has_unsupported_set_operation || facts.has_pivot) {
+		return UnsupportedSetOperationReason(facts);
+	}
+	if (analysis.found_grouping_sets && no_group_keys) {
+		return "GROUPING SETS, ROLLUP or CUBE without group keys";
+	}
+	if (analysis.found_retained_aggregate_filter && no_group_keys && !analysis.found_minmax) {
+		return "an aggregate FILTER on an ungrouped aggregate";
+	}
+	if (analysis.found_semi_anti_join && analysis.found_aggregation && no_group_keys) {
+		return "a semi/anti join (EXISTS, IN, NOT EXISTS) under an ungrouped aggregate";
+	}
+	if (analysis.found_semi_anti_join && !analysis.found_aggregation && !input.semi_anti_aux_candidate) {
+		return "a semi/anti join (EXISTS, IN, NOT EXISTS) in a shape semi/anti maintenance does not cover";
+	}
 	// Every unsupported operator, aggregate, join type, ORDER BY or volatile expression clears incremental_compatible.
-	return facts.has_unsupported_set_operation || facts.has_pivot || (analysis.found_grouping_sets && no_group_keys) ||
-	       (analysis.found_retained_aggregate_filter && no_group_keys && !analysis.found_minmax) ||
-	       (analysis.found_semi_anti_join && analysis.found_aggregation && no_group_keys) ||
-	       (analysis.found_semi_anti_join && !analysis.found_aggregation && !input.semi_anti_aux_candidate) ||
-	       !analysis.incremental_compatible;
+	if (!analysis.incremental_compatible) {
+		return analysis.incompatible_reason.empty() ? "an unsupported construct" : analysis.incompatible_reason;
+	}
+	return "";
 }
 
 static bool HasStrategyReason(const DeltaViewModel &model, DeltaStrategyReason reason) {
@@ -250,6 +276,33 @@ static vector<string> DistinctOnGroupColumns(const CreateMVPlanFacts &facts, con
 static bool HasOuterProjectionOverDistinct(const CreateMVPlanFacts &facts) {
 	auto spine = DistinctSpine(facts);
 	return !spine.projections.empty() && spine.bottom && spine.bottom->type == LogicalOperatorType::LOGICAL_DISTINCT;
+}
+
+// One ungrouped aggregate above a tree of inner joins, e.g. SELECT SUM(a.v) FROM a JOIN b ON ...: the join delta
+// is bilinear and the scalar aggregate is maintained like one over a single table. Its outputs are aggregate
+// values, never keys of a join over an aggregate.
+static bool IsUngroupedAggregateOverInnerJoins(const CreateMVPlanFacts &facts) {
+	const auto &analysis = facts.analysis;
+	if (!analysis.found_aggregation || !analysis.found_join || analysis.group_count > 0 ||
+	    facts.aggregates.size() != 1 || facts.has_union_before_aggregate || analysis.found_left_join ||
+	    analysis.found_semi_anti_join || analysis.found_delim_join || analysis.found_single_join ||
+	    analysis.found_asof_join || analysis.found_positional_join || analysis.found_nested_aggregate ||
+	    analysis.found_window || analysis.found_distinct || analysis.found_grouping_sets) {
+		return false;
+	}
+	// The aggregate must sit above every join: only single-input operators lead to it from the root. A filter on
+	// that path filters the aggregate's result, which can drop the scalar row, and the scalar UPDATE path never
+	// inserts a missing row.
+	for (auto *op = facts.root; op;) {
+		if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			return op == facts.aggregates[0];
+		}
+		if (op->type == LogicalOperatorType::LOGICAL_FILTER || op->children.size() != 1) {
+			return false;
+		}
+		op = op->children[0].get();
+	}
+	return false;
 }
 
 static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &facts, const vector<string> &output_names,
@@ -328,7 +381,7 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 		ResolveAggregateGroupColumnsThroughJoinKeys(facts, model.group_columns, output_names);
 	}
 
-	if (analysis.found_join && analysis.found_aggregation &&
+	if (analysis.found_join && analysis.found_aggregation && !IsUngroupedAggregateOverInnerJoins(facts) &&
 	    !GroupColumnsAreVisibleOutputs(model.group_columns, output_names, visible_output_count)) {
 		model.group_columns.clear();
 		AddVisibleNonAggregateOutputNames(model.group_columns, facts, output_names, visible_output_count);
@@ -378,34 +431,43 @@ static void BuildGroupColumns(DeltaViewModel &model, const CreateMVPlanFacts &fa
 static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysis, const DeltaViewModelInput &input,
                               bool has_nonredundant_distinct, bool distinct_stateful, bool semi_anti_stateful) {
 	auto has_argminmax =
-	    std::any_of(analysis.aggregate_types.begin(), analysis.aggregate_types.end(),
-	                [](const string &agg_type) { return agg_type == "arg_min" || agg_type == "arg_max"; });
+	    std::any_of(analysis.aggregate_types.begin(), analysis.aggregate_types.end(), IsRecomputeOnlyAggregate);
 	if (input.has_unsupported_incremental_construct) {
 		model.type = RefreshType::FULL_REFRESH;
+		model.full_refresh_reason = UnsupportedSetOperationReason(*input.facts);
 	} else if (!analysis.incremental_compatible) {
 		model.type = RefreshType::FULL_REFRESH;
-		model.warn_unsupported_incremental = true;
+		model.full_refresh_reason =
+		    analysis.incompatible_reason.empty() ? "an unsupported construct" : analysis.incompatible_reason;
 	} else if (analysis.found_sample || analysis.found_positional_join) {
 		model.type = RefreshType::FULL_REFRESH;
+		model.full_refresh_reason = analysis.found_sample ? "SAMPLE" : "POSITIONAL JOIN";
 	} else if (analysis.found_asof_join && analysis.found_window && !model.window_partition_columns.empty()) {
 		model.type = RefreshType::WINDOW_PARTITION;
 	} else if (analysis.found_asof_join && analysis.found_aggregation && !model.group_columns.empty()) {
 		model.type = RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_asof_join) {
 		model.type = RefreshType::FULL_REFRESH;
+		model.full_refresh_reason = "an ASOF join outside a grouped aggregate or partitioned window";
 	} else if (analysis.found_window) {
 		model.type = RefreshType::WINDOW_PARTITION;
 	} else if (analysis.found_distinct_on && !model.group_columns.empty()) {
 		model.type = RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_grouping_sets || (analysis.found_semi_anti_join && analysis.found_aggregation)) {
 		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
+		model.full_refresh_reason = analysis.found_grouping_sets
+		                                ? "GROUPING SETS, ROLLUP or CUBE without group keys"
+		                                : "a semi/anti join (EXISTS, IN, NOT EXISTS) under an ungrouped aggregate";
 	} else if (analysis.found_semi_anti_join && !analysis.found_aggregation) {
 		model.type = semi_anti_stateful ? RefreshType::SEMI_ANTI_RECOMPUTE : RefreshType::FULL_REFRESH;
+		model.full_refresh_reason =
+		    "a semi/anti join (EXISTS, IN, NOT EXISTS) in a shape semi/anti maintenance does not cover";
 	} else if (analysis.found_distinct && !analysis.found_union_distinct && model.distinct_at_top &&
 	           analysis.found_aggregation) {
 		// A retained HAVING/filter changes membership, not the partition. Never discover
 		// affected keys by evaluating its aggregate on the source delta alone.
 		model.type = RefreshType::FULL_REFRESH;
+		model.full_refresh_reason = "SELECT DISTINCT over an aggregate without a provable group partition";
 		if (!input.stored_query_has_top_k) {
 			auto partition = DeriveGroupedDistinctPartition(*input.facts, *input.output_names);
 			if (!partition.first.empty()) {
@@ -426,8 +488,10 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 		// Scalar MIN/MAX and ARG_MIN/ARG_MAX already have a native recompute path
 		// in CompileSimpleAggregates; retaining FILTER does not change that path.
 		model.type = analysis.found_minmax ? RefreshType::SIMPLE_AGGREGATE : RefreshType::FULL_REFRESH;
+		model.full_refresh_reason = "an aggregate FILTER on an ungrouped aggregate";
 	} else if (input.has_computed_sum_aggregate_projection) {
 		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
+		model.full_refresh_reason = "an expression over an ungrouped aggregate";
 	} else if (analysis.found_count_distinct && !model.group_columns.empty()) {
 		model.type =
 		    input.count_distinct_aux_candidate ? RefreshType::COUNT_DISTINCT_INCREMENTAL : RefreshType::GROUP_RECOMPUTE;
@@ -460,6 +524,7 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	} else {
 		model.type = RefreshType::FULL_REFRESH;
 		model.warn_unrecognized_pattern = true;
+		model.full_refresh_reason = "an unrecognized query pattern";
 	}
 }
 
@@ -755,13 +820,21 @@ DeltaViewModel BuildDeltaViewModel(const DeltaViewModelInput &input) {
 		model.full_outer_join_cols = ExtractFullOuterJoinMetadata(facts);
 	}
 
-	const bool has_unsupported_construct = HasUnsupportedConstruct(model, facts, input);
+	const bool has_unsupported_construct = !UnsupportedConstructReason(model, facts, input).empty();
 	const bool has_nonredundant_distinct =
 	    analysis.found_distinct && (!input.has_top_level_redundant_distinct || facts.has_descendant_distinct);
 	const bool distinct_stateful =
 	    !has_unsupported_construct && input.distinct_aux_candidate && has_nonredundant_distinct;
 	const bool semi_anti_stateful = !has_unsupported_construct && input.semi_anti_aux_candidate;
 	SelectRefreshType(model, analysis, input, has_nonredundant_distinct, distinct_stateful, semi_anti_stateful);
+	model.has_outer_join_keys =
+	    model.type == RefreshType::SIMPLE_PROJECTION && (analysis.found_left_join || analysis.found_full_outer) &&
+	    std::find(output_names.begin(), output_names.end(), openivm::LEFT_KEY_COL) != output_names.end();
+	if (model.type != RefreshType::FULL_REFRESH) {
+		model.full_refresh_reason.clear();
+	} else if (model.full_refresh_reason.empty()) {
+		model.full_refresh_reason = UnsupportedConstructReason(model, facts, input);
+	}
 	SelectGroupRecomputeAffectedMode(model, input);
 	AttachAuxRequirements(model, input);
 	BuildDeltaModelNodes(model, facts, has_unsupported_construct || model.warn_unrecognized_pattern);

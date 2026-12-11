@@ -7823,3 +7823,57 @@ true	false
 
 statement ok
 RESET openivm_archive_compiled_sql;
+
+# ==========================================
+# MEAN is DuckDB's alias of AVG and takes the AVG decomposition (#337)
+# ==========================================
+
+statement ok
+CREATE TABLE mean_alias_src (g INT, v DOUBLE);
+
+statement ok
+INSERT INTO mean_alias_src VALUES (1, 1), (1, 2), (2, NULL), (2, 4), (3, 6);
+
+statement ok
+CREATE MATERIALIZED VIEW mean_alias_mv AS SELECT g, mean(v) AS m, COUNT(*) AS n FROM mean_alias_src GROUP BY g;
+
+statement ok
+CREATE VIEW mean_alias_expected AS SELECT g, mean(v) AS m, COUNT(*) AS n FROM mean_alias_src GROUP BY g;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mean_alias_mv';
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM (FROM mean_alias_mv EXCEPT ALL FROM mean_alias_expected)),
+       (SELECT count(*) FROM (FROM mean_alias_expected EXCEPT ALL FROM mean_alias_mv));
+----
+0	0
+
+statement ok
+INSERT INTO mean_alias_src VALUES (1, 8), (2, NULL), (4, 5), (3, 2);
+
+statement ok
+UPDATE mean_alias_src SET v = v + 1 WHERE g = 1;
+
+statement ok
+DELETE FROM mean_alias_src WHERE g = 3 AND v = 6;
+
+statement ok
+UPDATE mean_alias_src SET v = NULL WHERE g = 2;
+
+statement ok
+DELETE FROM mean_alias_src WHERE g = 4;
+
+statement ok
+INSERT INTO mean_alias_src VALUES (4, 10), (5, NULL);
+
+statement ok
+PRAGMA refresh('mean_alias_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mean_alias_mv EXCEPT ALL FROM mean_alias_expected)),
+       (SELECT count(*) FROM (FROM mean_alias_expected EXCEPT ALL FROM mean_alias_mv));
+----
+0	0

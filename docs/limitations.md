@@ -14,7 +14,7 @@ existing view.
 |---|---|
 | An aggregate `FILTER` that survives normalization and cannot use group recompute | Most supported aggregates rewrite `FILTER` to a conditional input and keep their usual strategy. Grouped `COUNT(DISTINCT x) FILTER (WHERE p)` and `LIST(x) FILTER (WHERE p)` can use affected-group recompute. |
 | `GROUPING SETS`, `CUBE`, `ROLLUP` without visible group keys | Our delta pipeline groups once; can't emit the cross-grouped subtotal rows. Detected via `LogicalAggregate::grouping_sets.size() > 1`. With visible group keys these views use `GROUP_RECOMPUTE` instead (see below). LPTS doesn't round-trip the ROLLUP annotation, so the parser substitutes the user's original SQL for both initial populate and recompute. |
-| Aggregates not in `SUPPORTED_AGGREGATES` (STRING_AGG, LISTAGG, GROUP_CONCAT, MEDIAN, percentiles, APPROX_*, QUANTILE_*, ANY_VALUE, …) | Order-dependent, holistic, or non-decomposable; no known delta formula. Supported set: `count_star`, `count`, `sum`, `min`, `max`, `avg`, `list`, `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp`, `var_pop`, `bool_and`, `bool_or`, `arg_min`, and `arg_max`. |
+| Aggregates not in `SUPPORTED_AGGREGATES` (STRING_AGG, LISTAGG, GROUP_CONCAT, MEDIAN, percentiles, APPROX_*, QUANTILE_*, …) | Order-dependent, holistic, or non-decomposable; no known delta formula. Supported set: `count_star`, `count`, `sum`, `min`, `max`, `avg`, `list`, `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp`, `var_pop`, `bool_and`, `bool_or`, `arg_min`, `arg_max`, and `any_value` (group recompute, no insert-only fast path), plus DuckDB aliases of these such as `array_agg`, `mean`, `min_by`, and `max_by`. |
 | Correlation / regression aggregates: `CORR`, `COVAR_POP`, `COVAR_SAMP`, `REGR_*` (`REGR_AVGX`, `REGR_AVGY`, `REGR_COUNT`, `REGR_INTERCEPT`, `REGR_R2`, `REGR_SLOPE`, `REGR_SXX`, `REGR_SXY`, `REGR_SYY`) | LPTS does not round-trip these aggregates back to SQL, so the delta plan can't be serialised. Routed to FULL_REFRESH. |
 | `HAVING` referencing `IS NULL` / `IS NOT NULL` / a `BOUND_AGGREGATE` directly | Detected by the HAVING rewriter; treated as group-recompute (same path as other partial-recompute HAVING views). |
 | `SELECT DISTINCT` over aggregate results without a proven source partition | A projected aggregate value alone cannot identify affected groups. A visible key that survives grouping and DISTINCT, including across compatible `UNION ALL` arms, allows [affected-partition refresh](operators/distinct.md#limitations). |
@@ -38,7 +38,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 
 | Construct | Why |
 |---|---|
-| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected via `HasVolatileExpression` on filter / projection / union / distinct / aggregate nodes. |
+| `RANDOM()`, `UUID()`, `NOW()` (when evaluated per-row), any function with `FunctionStability::VOLATILE` or `NON_DETERMINISTIC` | Result depends on evaluation time, so the MV snapshot cannot equal a fresh recompute. Detected throughout the bound plan, including aggregate arguments and filters, HAVING, join predicates, and sort expressions. |
 | Non-additive scalar expression above an aggregate that references aggregate output (e.g. `CASE WHEN SUM(x) > 1000 THEN 'big' ELSE 'small' END`, string concat of aggregate results) | Can't sum deltas of the scalar, can't pass through either (value depends on merged aggregate state). The compiler triggers group-recompute for any non-summable non-key column — see below. |
 
 ## Constructs that trigger partial recompute (not full refresh, but not full incremental either)
@@ -61,7 +61,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 
 ## Join limitations
 
-- Maximum **16 tables** in a single join (`openivm::MAX_JOIN_TABLES`).
+- Maximum **16 tables** in a single join (`openivm::MAX_JOIN_TABLES`). `CREATE MATERIALIZED VIEW` rejects a wider join when the view would be maintained by the per-input delta join (projection, scalar and grouped aggregate MERGE strategies); group-recompute, window-partition and full-refresh views are not limited.
 - `INNER JOIN`, `CROSS JOIN`, and arbitrary-predicate joins use the inclusion-exclusion
   delta rule by default. Eligible `SIMPLE_PROJECTION` refresh SQL compiled for external
   engines uses the regular-table N-term rule instead, and joins whose leaves are all
@@ -201,6 +201,12 @@ other dialects.
   deltas cannot carry them. Use a key column instead. A real column named `rowid` is an
   ordinary column and is allowed. A failed `CREATE OR REPLACE` leaves the existing view
   unchanged.
+
+- **Temporary tables and reserved column names.** A materialized view cannot read a
+  `TEMP` table: change capture and refresh run on other connections, which cannot see it.
+  A source column may not be named `openivm_multiplicity` or `openivm_timestamp`, the
+  columns OpenIVM appends to its change tables. `CREATE MATERIALIZED VIEW` rejects both,
+  and `ALTER TABLE` cannot add or rename a column to a reserved name on a tracked source.
 
 - **Schema evolution** is supported for `ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`
   on base tables. `RENAME TO` and `ALTER COLUMN TYPE` are rejected on tracked sources. Dropping a referenced column is

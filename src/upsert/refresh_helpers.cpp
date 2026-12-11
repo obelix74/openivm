@@ -441,7 +441,7 @@ AffectedGroupSignedDelta BuildAffectedGroupSignedDelta(const string &data_table,
 // and deletion target. Use one alias so callers cannot accidentally scope them differently.
 string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &query, const string &delta_table,
                                     const string &old_table, const string &new_table, const string &filter,
-                                    bool use_data_modifying_ctes) {
+                                    bool use_data_modifying_ctes, SqlDialect dialect) {
 	string predicate = " openivm_target\nWHERE " + filter;
 	if (use_data_modifying_ctes) {
 		auto deleted = SqlUtils::QuoteIdentifier("openivm_deleted_" + SqlUtils::LastIdentifierPart(old_table));
@@ -461,11 +461,12 @@ string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &quer
 		OPENIVM_DEBUG_PRINT("[SNAPSHOT REFRESH] Using data-modifying CTEs for %s\n", data_table.c_str());
 		return BuildSignedMultisetDeltaInsertSQL(delta_table, after_insert(old_table), after_insert(new_table), prefix);
 	}
-	return "CREATE OR REPLACE TEMP TABLE " + old_table + " AS\nSELECT * FROM " + data_table + predicate + ";\n" +
-	       "CREATE OR REPLACE TEMP TABLE " + new_table + " AS\nSELECT * FROM (" + query + ")" + predicate + ";\n" +
-	       "DELETE FROM " + data_table + " AS" + predicate + ";\n" + "INSERT INTO " + data_table + "\nSELECT * FROM " +
-	       new_table + ";\n" + BuildSignedMultisetDeltaInsertSQL(delta_table, old_table, new_table) +
-	       "DROP TABLE IF EXISTS " + old_table + ";\nDROP TABLE IF EXISTS " + new_table + ";\n";
+	const string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE OR REPLACE TEMP TABLE ";
+	return create + old_table + " AS\nSELECT * FROM " + data_table + predicate + ";\n" + create + new_table +
+	       " AS\nSELECT * FROM (" + query + ")" + predicate + ";\n" + "DELETE FROM " + data_table + " AS" + predicate +
+	       ";\n" + "INSERT INTO " + data_table + "\nSELECT * FROM " + new_table + ";\n" +
+	       BuildSignedMultisetDeltaInsertSQL(delta_table, old_table, new_table) + "DROP TABLE IF EXISTS " + old_table +
+	       ";\nDROP TABLE IF EXISTS " + new_table + ";\n";
 }
 
 string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect) {
@@ -863,7 +864,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	         ? CompileFullRecompute(view_name, view_query_sql, catalog_prefix, false,
 	                                upsert_columns.empty() ? vector<string>() : metadata.GetGroupColumns(view_name),
 	                                upsert_columns, upsert_types)
-	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", {}, {}, true)) +
+	         : SqlUtils::BuildFullRecomputeSQL(shared_data_table, view_query_sql, {}, "", upsert_columns, {}, true)) +
 	    "\n";
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
 	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
@@ -894,7 +895,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 		auto source_schema = source.schema_name.empty() ? string(DEFAULT_SCHEMA) : source.schema_name;
 		delta_cleanup += RefreshMetadata::BuildDeltaCleanupSQL(
 		    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, source.catalog_name,
-		    source.catalog_name.empty() ? string() : source_schema, data_catalog);
+		    source.catalog_name.empty() ? string() : source_schema, data_catalog, duckdb);
 	}
 
 	update_ts_sql += ducklake_checkpoints;
@@ -1571,7 +1572,13 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 	auto metadata_location = RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	RefreshMetadata metadata(con);
 	auto key = metadata.FindViewKey(resolved.view_catalog_name, resolved.view_schema_name, name);
-	if (key.empty() && parts.size() == 1) {
+	// Before the first materialized view there is no metadata to search or to point the user at. A missing
+	// view registry next to existing source metadata is damage, and keeps the detailed error below.
+	auto table_exists = [&](const char *table) {
+		return !con.Query("SELECT 1 FROM " + string(table) + " LIMIT 0")->HasError();
+	};
+	const bool has_metadata = table_exists(openivm::VIEWS_TABLE) || table_exists(openivm::DELTA_TABLES_TABLE);
+	if (key.empty() && parts.size() == 1 && has_metadata) {
 		key = metadata.ResolveViewName(name, resolved.view_catalog_name, resolved.view_schema_name);
 		if (metadata.GetViewQuery(key).empty()) {
 			key.clear();
@@ -1601,6 +1608,14 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 		RefreshMetadata::UseCatalog(context, con, resolved.view_catalog_name);
 	}
 
+	if (key.empty()) {
+		// Views registered in another metadata location (openivm_metadata_catalog changed after they were
+		// created) get the same explanation as CREATE gives.
+		MetadataLocator::ValidateExclusive(con, metadata_location);
+	}
+	if (key.empty() && !has_metadata) {
+		throw CatalogException("Materialized view '%s' does not exist", view_name);
+	}
 	if (key.empty()) {
 		throw CatalogException("Materialized view '%s' does not exist in IVM metadata; check view_sql_name, "
 		                       "view_catalog and view_schema in %s",

@@ -77,7 +77,6 @@ struct AggregateGroupsOptions {
 	//! Non-null requests a cascade delta from the group-recompute fallback.
 	const vector<GroupRecomputeDeltaSpec> *cascade_delta_specs = nullptr;
 	ClientContext *cascade_context = nullptr;
-	GroupRecomputeQueryRenderer render_cascade_query;
 	//! Replace the compact inline companion with an exact affected-group multiset.
 	bool inline_cascade_delta = false;
 	unordered_map<string, string> derived_output_expressions;
@@ -87,6 +86,7 @@ struct AggregateGroupsOptions {
 	bool force_group_recompute = false;
 	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
 	AggregateRepairQueryRenderer render_repair_query;
+	GroupRecomputeQueryRenderer render_recompute_query;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 	RowIdentity row_identity;
 };

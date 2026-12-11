@@ -720,7 +720,7 @@ static RefreshCostEstimate EstimateRefreshCost(ClientContext &context, LogicalOp
 
 RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string &view_query_sql,
                                             const string &view_name, const DeltaActivityResult &delta_activity) {
-	auto parser = Parser::GetBuiltinParser();
+	Parser parser(SqlUtils::BuiltinParserOptions(context));
 	parser.ParseQuery(view_query_sql);
 	if (parser.statements.empty()) {
 		throw ParserException("View '" + view_name + "' has an empty IVM metadata query");
@@ -736,6 +736,7 @@ RefreshCostEstimate EstimateViewRefreshCost(ClientContext &context, const string
 }
 
 string RefreshCostQuery(ClientContext &context, const FunctionParameters &parameters) {
+	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_cost");
 	auto view_name = StringValue::Get(parameters.values[0]);
 
 	auto &db = DatabaseInstance::GetDatabase(context);
@@ -771,6 +772,7 @@ string RefreshCostQuery(ClientContext &context, const FunctionParameters &parame
 }
 
 string RefreshCostHistoryQuery(ClientContext &context, const FunctionParameters &parameters) {
+	SqlUtils::RequireNonNullArguments(parameters.values, "refresh_history");
 	auto view_name = StringValue::Get(parameters.values[0]);
 	Connection con(*context.db);
 	view_name = ResolveViewCatalogFromContext(context, con, view_name).view_name;

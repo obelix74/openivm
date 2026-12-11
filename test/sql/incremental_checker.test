@@ -909,3 +909,114 @@ SELECT
     (SELECT COUNT(*) FROM (FROM expected_full_join_aggregate EXCEPT ALL FROM mv_full_join_aggregate));
 ----
 0	0
+
+# Calls in aggregate inputs, FILTER, HAVING and join predicates are volatile
+# even when their result is fixed over the range of random() (#300).
+statement ok
+CREATE TABLE volatile_l (id INT, g VARCHAR, v INT);
+CREATE TABLE volatile_r (id INT, w INT);
+INSERT INTO volatile_l VALUES (1, 'only', 1), (2, 'drop', 4);
+INSERT INTO volatile_r VALUES (1, 5), (2, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW vol_sum AS
+SELECT g, SUM(v * (1 + floor(random()))) AS s FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE VIEW expected_vol_sum AS
+SELECT g, SUM(v * (1 + floor(random()))) AS s FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_max AS
+SELECT g, MAX(floor(random())) AS m FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE VIEW expected_vol_max AS
+SELECT g, MAX(floor(random())) AS m FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_filter AS
+SELECT g, COUNT(*) FILTER (WHERE random() < 1) AS n FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE VIEW expected_vol_filter AS
+SELECT g, COUNT(*) FILTER (WHERE random() < 1) AS n FROM volatile_l GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_avg AS
+SELECT AVG(v * (1 + floor(random()))) AS a FROM volatile_l;
+
+statement ok
+CREATE VIEW expected_vol_avg AS
+SELECT AVG(v * (1 + floor(random()))) AS a FROM volatile_l;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_having AS
+SELECT g, SUM(v) AS s FROM volatile_l GROUP BY g HAVING SUM(floor(random())) > -1;
+
+statement ok
+CREATE VIEW expected_vol_having AS
+SELECT g, SUM(v) AS s FROM volatile_l GROUP BY g HAVING SUM(floor(random())) > -1;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_join_residual AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.id = r.id AND random() < 1;
+
+statement ok
+CREATE VIEW expected_vol_join_residual AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.id = r.id AND random() < 1;
+
+statement ok
+CREATE MATERIALIZED VIEW vol_join_operand AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.v < r.w + floor(random());
+
+statement ok
+CREATE VIEW expected_vol_join_operand AS
+SELECT l.id FROM volatile_l l JOIN volatile_r r ON l.v < r.w + floor(random());
+
+statement ok
+CREATE MATERIALIZED VIEW vol_topk AS
+SELECT id FROM volatile_l WHERE g = 'only' ORDER BY random() LIMIT 1;
+
+statement ok
+CREATE VIEW expected_vol_topk AS
+SELECT id FROM volatile_l WHERE g = 'only' ORDER BY random() LIMIT 1;
+
+foreach mv vol_sum vol_max vol_filter vol_avg vol_having vol_join_residual vol_join_operand vol_topk
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = '{mv}';
+----
+3
+
+endloop
+
+# Conflicting writes, empty inputs, then a refill.
+loop phase 1 4
+
+statement ok
+BEGIN;
+INSERT INTO volatile_l SELECT * FROM (VALUES (3, NULL, 6), (9, 'gone', 7)) WHERE {phase} <> 2;
+UPDATE volatile_l SET v = v + 1 WHERE id IN (1, 3, 9);
+DELETE FROM volatile_l WHERE {phase} = 2 OR id IN (2, 9);
+INSERT INTO volatile_l SELECT 1, 'only', 3 WHERE {phase} = 3;
+INSERT INTO volatile_r SELECT * FROM (VALUES (3, 20), (9, 15)) WHERE {phase} <> 2;
+UPDATE volatile_r SET w = w + 1 WHERE id IN (3, 9);
+DELETE FROM volatile_r WHERE {phase} = 2 OR id IN (1, 9);
+INSERT INTO volatile_r SELECT 1, 9 WHERE {phase} = 3;
+COMMIT;
+
+foreach mv vol_sum vol_max vol_filter vol_avg vol_having vol_join_residual vol_join_operand vol_topk
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM {mv} EXCEPT ALL FROM expected_{mv})),
+       (SELECT COUNT(*) FROM (FROM expected_{mv} EXCEPT ALL FROM {mv}));
+----
+0	0
+
+endloop
+
+endloop

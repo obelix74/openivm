@@ -5,6 +5,7 @@
 
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
@@ -165,6 +166,27 @@ string SparkPortableRefreshSQL(string sql) {
 	};
 	for (idx_t i = 0; i < tokens.size(); i++) {
 		auto word = token_text(i);
+		if (StringUtil::CIEquals(word, "COLLATE") && i + 1 < tokens.size() &&
+		    StringUtil::CIEquals(token_text(i + 1), "\"binary\"")) {
+			// Spark 3.5 compares strings byte-wise and has no COLLATE clause.
+			edits.push_back({tokens[i].start, tokens[i + 1].start + token_text(i + 1).size(), ""});
+			i++;
+			continue;
+		}
+		if (!word.empty() && (word.front() == '"' || word.front() == '`')) {
+			idx_t end;
+			const auto parts = SqlUtils::ReadQualifiedIdentifier(sql, tokens[i].start, end);
+			if (!parts.empty()) {
+				const auto quoted = StringUtil::Join(parts, parts.size(), ".", [](const string &part) {
+					return DialectQuoteIdent(part, SqlDialect::SPARK);
+				});
+				edits.push_back({tokens[i].start, end, quoted});
+				while (i + 1 < tokens.size() && tokens[i + 1].start < end) {
+					i++;
+				}
+				continue;
+			}
+		}
 		if (word == "make_timestamp" && sql.compare(tokens[i].start, utc_now_sql.size(), utc_now_sql) == 0) {
 			auto end = tokens[i].start + utc_now_sql.size();
 			edits.push_back({tokens[i].start, end, "current_timestamp()"});
@@ -246,6 +268,8 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	for (auto setting_name : PLANNING_SETTINGS) {
 		SqlUtils::CopySessionSetting(from, to, setting_name);
 	}
+	// Stored view SQL is parsed again on this connection, so it needs the caller's depth limit.
+	SqlUtils::CopyExpressionDepth(from, to);
 }
 
 namespace {
@@ -732,11 +756,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// or a source stored in the metadata catalog) is collected and runs after the watermarks.
 	const string cleanup_data_catalog = cross_system ? internal_catalog_name : string();
 	string data_table_bare = IncrementalTableNames::DataTableName(view_name);
-	bool shared_storage = target_is_native && SharesNativePublicationStorage(context, internal_catalog_name,
-	                                                                         internal_schema_name, view_name);
-	if (shared_storage && !duckdb_target) {
-		throw NotImplementedException("Shared native publication requires DuckDB refresh SQL");
-	}
+	const bool native_shared_storage =
+	    target_is_native &&
+	    SharesNativePublicationStorage(context, internal_catalog_name, internal_schema_name, view_name);
+	bool shared_storage = duckdb_target && native_shared_storage;
 	RefreshType view_query_type = metadata.GetViewType(view_name);
 	auto view_query_sql = metadata.GetViewQuery(view_name);
 	if (view_query_sql.empty()) {
@@ -855,32 +878,42 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				record_column(column);
 			}
 		}
-		publication_query = published_query.ToString();
-		publication_source_query = publication_query;
-		auto publication_parser = Parser::GetBuiltinParser();
-		publication_parser.ParseQuery(publication_query);
-		auto &node = publication_parser.statements[0]->Cast<SelectStatement>().node;
-		publication_has_filter =
-		    node->type != QueryNodeType::SELECT_NODE || bool(node->Cast<SelectNode>().where_clause);
-		for (auto &modifier : node->modifiers) {
-			global_publication |= modifier->type == ResultModifierType::LIMIT_MODIFIER ||
-
-			                      modifier->type == ResultModifierType::ORDER_MODIFIER;
-		}
-
-		if (disable_row_group_pruner && duckdb_target && !target_is_ducklake && global_publication) {
-			// Native row-group pruning can omit a Top-N winner after deletes (#284).
-			*disable_row_group_pruner = SqlUtils::HasRowLimit(*publication_parser.statements[0]);
-		}
-		if (target_dialect == SqlDialect::SPARK) {
-			publication_source_query = RenderStoredViewQueryForDialect(con, publication_query, publication_columns,
-			                                                           target_dialect, openivm::TimeTravelPins());
-			if (!internal_catalog_prefix.empty()) {
-				publication_prefix = DialectQuoteIdent(internal_catalog_name, SqlDialect::SPARK) + "." +
-				                     DialectQuoteIdent(internal_schema_name, SqlDialect::SPARK) + ".";
-			}
-		}
 		if (!shared_storage) {
+			publication_query = published_query.ToString();
+			publication_source_query = publication_query;
+			Parser publication_parser(SqlUtils::BuiltinParserOptions(context));
+			publication_parser.ParseQuery(publication_query);
+			auto &node = publication_parser.statements[0]->Cast<SelectStatement>().node;
+			publication_has_filter =
+			    node->type != QueryNodeType::SELECT_NODE || bool(node->Cast<SelectNode>().where_clause);
+			for (auto &modifier : node->modifiers) {
+				global_publication |= modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+
+				                      modifier->type == ResultModifierType::ORDER_MODIFIER;
+			}
+
+			if (disable_row_group_pruner && duckdb_target && !target_is_ducklake && global_publication) {
+				// Native row-group pruning can omit a Top-N winner after deletes (#284).
+				*disable_row_group_pruner = SqlUtils::HasRowLimit(*publication_parser.statements[0]);
+			}
+			if (target_dialect == SqlDialect::SPARK) {
+				if (!internal_catalog_prefix.empty()) {
+					publication_prefix = DialectQuoteIdent(internal_catalog_name, SqlDialect::SPARK) + "." +
+					                     DialectQuoteIdent(internal_schema_name, SqlDialect::SPARK) + ".";
+				}
+				if (native_shared_storage) {
+					// The local data view expands to the publication table. Spark publishes from
+					// its own backing table, which holds the same columns apart from the ordinal.
+					publication_source_query = "SELECT *, CAST(0 AS BIGINT) AS " +
+					                           DialectQuoteIdent(openivm::PUBLISHED_ORDINAL_COL, target_dialect) +
+					                           " FROM " + publication_prefix +
+					                           DialectQuoteIdent(data_table_bare, target_dialect);
+				} else {
+					publication_source_query = RenderStoredViewQueryForDialect(
+					    con, publication_query, publication_columns, target_dialect, openivm::TimeTravelPins());
+				}
+			}
+
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
 			    target_is_ducklake, delta_metadata_table, {}, "", target_dialect, "", "", delta_metadata_tables,
@@ -899,17 +932,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// the visible bag before and after the shared table is updated.
 		auto previous = SqlUtils::QuoteIdentifier("openivm_publish_previous_" + view_name);
 		auto snapshot = "CREATE TEMP TABLE " + previous + " AS SELECT * FROM " + data_table + ";\n";
-		auto publish =
-		    BuildPublishViewSQL(view_name, publication_prefix, publication_source_query, publication_columns,
-		                        publication_types, false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
-		                        delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
-		return snapshot + refresh_sql + publish + "DROP TABLE " + previous + ";\n";
+		auto publish = BuildPublishViewSQL(view_name, publication_prefix, "", publication_columns, publication_types,
+		                                   false, delta_metadata_table, {}, "", SqlDialect::DUCKDB, "", "",
+		                                   delta_metadata_tables, false, direct_native_refresh, row_identity, previous);
+		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
 		if (publish) {
 			refresh_sql = publish_shared_full_refresh(std::move(refresh_sql));
-			refresh_sql +=
-			    target_dialect == SqlDialect::SPARK ? SparkPortableRefreshSQL(publication_sql) : publication_sql;
+			refresh_sql += publication_sql;
+			if (target_dialect == SqlDialect::SPARK) {
+				refresh_sql = SparkPortableRefreshSQL(std::move(refresh_sql));
+			}
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
@@ -1065,11 +1099,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, source.table_name, snapshot_expr,
 		                                                        delta_metadata_table, source_table_id, duckdb_target);
 	};
-	// A keyed recompute upsert writes the data table's own columns, and needs their types to keep
-	// floating zero keys in sync. Only indexed native data tables use that form.
+	// Shared storage needs the visible target columns. A keyed upsert also needs the
+	// indexed table's column types to keep floating zero keys in sync.
 	vector<string> upsert_columns;
 	vector<LogicalType> upsert_types;
 	auto read_upsert_columns = [&]() {
+		if (shared_storage) {
+			upsert_columns = publication_columns;
+			upsert_columns.erase(
+			    std::remove(upsert_columns.begin(), upsert_columns.end(), openivm::PUBLISHED_ORDINAL_COL),
+			    upsert_columns.end());
+			return;
+		}
 		if (!index_delta_view_catalog_entry || !duckdb_target || !upsert_columns.empty()) {
 			return;
 		}
@@ -1086,7 +1127,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
-		if (!view_time_travel_pins.Empty() && !duckdb_target) {
+		if ((!view_time_travel_pins.Empty() && !duckdb_target) ||
+		    (native_shared_storage && target_dialect == SqlDialect::SPARK)) {
 			source_sql = RenderStoredViewQueryForDialect(con, view_query_sql, vector<string>(), target_dialect,
 			                                             view_time_travel_pins);
 		}
@@ -1121,7 +1163,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                   !flag_result->Collection().GetValue(0, 0).IsNull() &&
 		                   flag_result->Collection().GetValue(0, 0).GetValue<bool>();
 		if (interrupted) {
-			Printer::Print("Warning: recovering '" + view_name + "' from interrupted refresh via full recompute.");
+			Printer::Print("Warning: recovering '" + RefreshMetadata::KeyDisplayName(view_name) +
+			               "' from interrupted refresh via full recompute.");
 		}
 		// Dependent views read this view's delta. A plain recompute would replace the rows
 		// without emitting the change, so recover through the cascading full refresh below.
@@ -1430,8 +1473,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	bool has_unstripped_having =
 	    view_query_type == RefreshType::AGGREGATE_HAVING && metadata.GetHavingPredicate(view_name).empty();
-	bool has_argminmax = std::any_of(agg_types.begin(), agg_types.end(),
-	                                 [](const string &t) { return t == "arg_min" || t == "arg_max"; });
+	bool has_argminmax = std::any_of(agg_types.begin(), agg_types.end(), IsRecomputeOnlyAggregate);
 	bool aggregate_insert_only = !has_argminmax && (has_minmax ? insert_only && minmax_incremental : skip_agg_delete);
 
 	// AGGREGATE_GROUP cascade-delta dispatch.
@@ -1578,7 +1620,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.nonfinite_repair_guard = repair_guard;
 		options.render_repair_query = render_repair_query;
 		if (target_dialect == SqlDialect::SPARK) {
-			options.render_cascade_query = render_spark_group_query;
+			options.render_recompute_query = render_spark_group_query;
 		}
 		return options;
 	};
@@ -1588,7 +1630,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
 		                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
 		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
-		auto p = Parser::GetBuiltinParser();
+		Parser p(SqlUtils::BuiltinParserOptions(context));
 		p.ParseQuery(compute_delta);
 		con.BeginTransaction();
 		Planner planner(planning_context);
@@ -1638,7 +1680,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		bool having_insert_only = having_merge && aggregate_insert_only;
 		auto options = aggregate_options(!having_merge || has_minmax, having_insert_only);
 		options.use_current_diff_affected_keys = has_unstripped_having;
-		upsert_query = CompileAggregateGroups(view_name, column_names, options);
+		upsert_query = CompileAggregateGroups(view_name, column_names, options, &aggregate_outcome);
 		break;
 	}
 	case RefreshType::AGGREGATE_GROUP: {
@@ -1868,8 +1910,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.group_col.c_str(), aux_meta.sum_col.c_str(), aux_meta.comparison_op.c_str(),
 			                    aux_meta.threshold_sql.c_str());
 		} else {
+			string rendered_recompute;
+			if (has_minmax && target_dialect == SqlDialect::SPARK) {
+				rendered_recompute =
+				    render_spark_group_query(view_query_sql, SqlUtils::WithoutMultiplicity(column_names));
+			}
+			const auto &scalar_query = rendered_recompute.empty() ? view_query_sql : rendered_recompute;
 			upsert_query =
-			    CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
+			    CompileSimpleAggregates(view_name, column_names, scalar_query, has_minmax, delta_ts_filter,
 			                            internal_catalog_prefix, column_types, derived_output_info,
 			                            render_derived_output, target_dialect, repair_guard, render_repair_query);
 		}
@@ -1890,7 +1938,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
 		RefreshMetadata::CountDistinctAuxMeta aux_meta;
 		if (!metadata.GetCountDistinctAuxMeta(view_name, aux_meta)) {
-			throw InvalidInputException("COUNT_DISTINCT_INCREMENTAL view '%s' has no aux metadata", view_name);
+			throw InvalidInputException("COUNT_DISTINCT_INCREMENTAL view '%s' has no aux metadata",
+			                            RefreshMetadata::KeyDisplayName(view_name));
 		}
 		ensure_aux_state(
 		    aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta), {aux_meta.source}, [&]() {
@@ -1993,7 +2042,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.sum_out.c_str());
 			break;
 		}
-		throw InvalidInputException("DISTINCT_INCREMENTAL view '%s' has no aux metadata", view_name);
+		throw InvalidInputException("DISTINCT_INCREMENTAL view '%s' has no aux metadata",
+		                            RefreshMetadata::KeyDisplayName(view_name));
 	}
 	case RefreshType::SEMI_ANTI_RECOMPUTE: {
 		RefreshMetadata::SemiAntiAuxMeta aux_meta;
@@ -2151,13 +2201,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.left_cols.size());
 			break;
 		}
-		throw InvalidInputException("SEMI_ANTI_RECOMPUTE view '%s' has no aux metadata", view_name);
+		throw InvalidInputException("SEMI_ANTI_RECOMPUTE view '%s' has no aux metadata",
+		                            RefreshMetadata::KeyDisplayName(view_name));
 	}
 	case RefreshType::GROUP_RECOMPUTE: {
 		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
 		GroupRecomputeOutputOptions output;
-		if (target_dialect == SqlDialect::SPARK && !emit_cascade_delta_for_recompute &&
-		    affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER) {
+		if (target_dialect == SqlDialect::SPARK &&
+		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
+		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}
@@ -2186,22 +2238,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Restricted to DuckDB output: the safe form emits a keyed MERGE upsert against the index. DuckLake output also
 		// has no unique indexes for ON CONFLICT.
 		vector<string> recompute_unique_keys;
-		if (index_delta_view_catalog_entry && duckdb_target &&
-		    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING)) {
+		if (shared_storage) {
+			read_upsert_columns();
+		} else if (index_delta_view_catalog_entry && duckdb_target &&
+		           (view_query_type == RefreshType::AGGREGATE_GROUP ||
+		            view_query_type == RefreshType::AGGREGATE_HAVING)) {
 			recompute_unique_keys = group_cols;
 			read_upsert_columns();
 		}
 		upsert_query =
-		    aux_rebuild + (shared_storage
-		                       ? SqlUtils::BuildFullRecomputeSQL(data_table, full_recompute_query, {}, "", {}, {}, true)
-		                       : CompileFullRecompute(view_name, full_recompute_query, internal_catalog_prefix, false,
-		                                              recompute_unique_keys, upsert_columns, upsert_types));
+		    aux_rebuild +
+		    (shared_storage
+		         ? SqlUtils::BuildFullRecomputeSQL(data_table, full_recompute_query, {}, "", upsert_columns, {}, true)
+		         : CompileFullRecompute(view_name, full_recompute_query, internal_catalog_prefix, false,
+		                                recompute_unique_keys, upsert_columns, upsert_types));
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 		break;
 	}
 	default:
 		throw InternalException("Invalid refresh type %d while compiling refresh for materialized view '%s'",
-		                        static_cast<int>(dispatch_refresh_type), view_name);
+		                        static_cast<int>(dispatch_refresh_type), RefreshMetadata::KeyDisplayName(view_name));
 	}
 	add_profile_step("generate_refresh_sql.dispatch", dispatch_start,
 	                 "refresh_type=" + string(RefreshTypeName(dispatch_refresh_type)) +
@@ -2214,23 +2270,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string post_companion;
 	string compact_delta_view_query;
 	string delete_from_view_query;
-	// force_view_delta_cascade biases has_downstream=true for recompute paths
-	// that can emit their own view-delta rows even when no downstream MV is
-	// currently registered in openivm_delta_tables.
-	//
-	// Scope: AGGREGATE_GROUP, AGGREGATE_HAVING, and FULL_REFRESH. The SIMPLE_AGGREGATE
-	// snapshot companion relies on CREATE TEMP TABLE / DROP TABLE pre/post
-	// pairs that not all dialects can carry across statement boundaries.
-	// Spark FULL_REFRESH uses a split-safe signed old/new companion below.
-	// WINDOW_PARTITION and GROUP_RECOMPUTE go through the
-	// emit_cascade_delta_for_recompute path below.
-	//
-	// emit_cascade_delta_for_recompute: WINDOW_PARTITION / GROUP_RECOMPUTE
-	// compile their own signed-multiset view-delta into openivm_delta_<view>.
-	// Treat the MV as cascade-capable so cleanup retains the emitted rows even
-	// in compile-for-cascade sessions with no registered downstream metadata.
+	// Forced cascade compilation supplies signed rows even when downstream views
+	// are not registered locally. Window and group recompute supply their own rows.
 	if ((active_facts.force_view_delta_cascade && (dispatch_refresh_type == RefreshType::AGGREGATE_GROUP ||
 	                                               dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
+	                                               dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE ||
 	                                               dispatch_refresh_type == RefreshType::FULL_REFRESH)) ||
 	    emit_cascade_delta_for_recompute) {
 		has_downstream = true;
@@ -2322,11 +2366,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		OPENIVM_DEBUG_PRINT("[UPSERT] Split-safe full-refresh post-companion: %s\n", post_companion.c_str());
 	};
 	auto build_affected_snapshot_companion = [&](const vector<string> &keys) {
-		auto signed_delta = BuildAffectedGroupSignedDelta(
-		    data_table, delta_view_name, keys, column_names, delta_ts_filter, view_name,
-		    active_facts.force_view_delta_cascade && !derived_output_expressions.empty() &&
-		        target_dialect == SqlDialect::SPARK,
-		    target_dialect);
+		const bool persistent_scratch = target_dialect == SqlDialect::SPARK && active_facts.force_view_delta_cascade;
+		auto signed_delta =
+		    BuildAffectedGroupSignedDelta(data_table, delta_view_name, keys, column_names, delta_ts_filter, view_name,
+		                                  persistent_scratch, target_dialect);
 		companion_query = std::move(signed_delta.snapshot);
 		post_companion = std::move(signed_delta.publish);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Affected companion query:\n%s\n", companion_query.c_str());
@@ -2419,7 +2462,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			//     table fresh per refresh, so the TEMP TABLE scratch does
 			//     not survive across the split. NULLs in non-key columns
 			//     rely on SUM(NULL)=NULL preservation downstream.
-			if (!active_facts.force_view_delta_cascade || !derived_output_expressions.empty()) {
+			const bool spark_group_recompute =
+			    target_dialect == SqlDialect::SPARK && aggregate_outcome.used_group_recompute;
+			if (spark_group_recompute && has_unstripped_having) {
+				build_snapshot_companion();
+			} else if (spark_group_recompute || !active_facts.force_view_delta_cascade ||
+			           !derived_output_expressions.empty()) {
 				build_affected_snapshot_companion(group_cols);
 			} else {
 				unordered_set<string> keys_set(group_cols.begin(), group_cols.end());
@@ -2490,9 +2538,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 	if (has_downstream) {
-		// The snapshot difference already nets rows by their value identity.
-		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade &&
-		    !snapshot_cascade_is_netted) {
+		// The snapshot difference already nets rows by value identity. Spark grouping can
+		// normalize signed zeros, so preserve the unnetted row images there.
+		if (skip_empty_enabled && target_dialect != SqlDialect::SPARK && !recompute_handles_own_cascade_delta &&
+		    !split_safe_full_refresh_cascade && !snapshot_cascade_is_netted) {
 			compact_delta_view_query =
 			    BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names, delta_ts_filter, row_identity);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compact delta-view query:\n%s\n", compact_delta_view_query.c_str());

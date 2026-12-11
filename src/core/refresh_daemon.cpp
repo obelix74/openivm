@@ -7,7 +7,9 @@
 #include "duckdb/common/printer.hpp"
 #include "duckdb/main/connection.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace duckdb {
@@ -119,6 +121,14 @@ RefreshDaemon::ViewStatus RefreshDaemon::GetViewStatus(const string &view_name, 
 		return status;
 	}
 	status.effective_interval = state->GetEffectiveInterval(view_name);
+	{
+		std::lock_guard<std::mutex> guard(state->backoff_mutex);
+		auto it = state->last_scheduled_refresh.find(view_name);
+		if (it != state->last_scheduled_refresh.end() && !last_refresh.IsNull() &&
+		    it->second.watermark == last_refresh.ToString()) {
+			status.last_scheduled_refresh = Value::TIMESTAMP(it->second.started_at);
+		}
+	}
 	std::lock_guard<std::mutex> guard(state->status_mutex);
 	status.refreshing = state->currently_refreshing == view_name;
 	auto error = state->failures.find(view_name);
@@ -154,6 +164,43 @@ void RefreshDaemon::Run(shared_ptr<State> state) {
 	OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Stopped\n");
 }
 
+struct DueView {
+	const RefreshMetadata::ScheduledView *schedule;
+	int64_t interval;
+};
+
+static void OrderDueViews(Connection &con, RefreshMetadata &metadata, vector<DueView> &due,
+                          const string &cascade_mode) {
+	// Scheduled views arrive grouped by metadata location, where view keys are unique.
+	for (auto first = due.begin(); first != due.end();) {
+		auto &view = *first->schedule;
+		auto last = std::find_if(first + 1, due.end(), [&](const DueView &entry) {
+			return entry.schedule->metadata_catalog != view.metadata_catalog ||
+			       entry.schedule->metadata_schema != view.metadata_schema;
+		});
+		if (last - first > 1) {
+			vector<string> targets;
+			for (auto it = first; it != last; ++it) {
+				targets.push_back(it->schedule->view_name);
+			}
+			RefreshMetadata::UseLocation(con, MetadataLocation(view.metadata_catalog, view.metadata_schema));
+			auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
+			if (cascade_mode == "upstream") {
+				// Start at the leaves so their ancestors are handled in the same cascade.
+				std::reverse(order.begin(), order.end());
+			}
+			std::unordered_map<string, idx_t> rank;
+			for (idx_t i = 0; i < order.size(); ++i) {
+				rank.emplace(std::move(order[i]), i);
+			}
+			std::sort(first, last, [&](const DueView &left, const DueView &right) {
+				return rank.at(left.schedule->view_name) < rank.at(right.schedule->view_name);
+			});
+		}
+		first = last;
+	}
+}
+
 void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 	try {
 		Connection con(db);
@@ -170,6 +217,11 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 		// Read adaptive backoff setting
 		state.adaptive_backoff =
 		    SqlUtils::GetBoolSetting(*con.context, "openivm_adaptive_backoff", state.adaptive_backoff);
+		if (!state.adaptive_backoff) {
+			// Turning backoff off returns every view to its configured interval.
+			std::lock_guard<std::mutex> guard(state.backoff_mutex);
+			state.effective_intervals.clear();
+		}
 
 		RefreshMetadata metadata(con);
 		auto scheduled = metadata.GetScheduledViews();
@@ -187,27 +239,26 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 		}
 
-		// Track views already refreshed this cycle (directly or via cascade) to avoid double work
-		std::unordered_set<string> refreshed_this_cycle;
+		vector<DueView> due;
 		for (auto &sv : scheduled) {
 			if (state.ShuttingDown()) {
-				break;
+				return;
 			}
-
-			// Cascade lookups below read the location that registered this view.
-			MetadataLocation location;
-			location.catalog = sv.metadata_catalog;
-			location.schema = sv.metadata_schema;
-			RefreshMetadata::UseLocation(con, location);
 			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
-			// Skip if already refreshed via cascade from an earlier view in this cycle
-			if (refreshed_this_cycle.count(view_key)) {
-				continue;
-			}
-			// Determine effective interval (may be backed off)
 			auto backed_off = state.GetEffectiveInterval(view_key);
 			int64_t interval = backed_off < 0 ? sv.interval_seconds : backed_off;
-			// Check if the view is due for refresh
+			// Due once the interval has passed since both the source watermark and this daemon's last
+			// refresh of the view: a refresh without source changes does not advance the watermark.
+			auto now = Timestamp::GetCurrentTimestamp();
+			{
+				std::lock_guard<std::mutex> guard(state.backoff_mutex);
+				auto last = state.last_scheduled_refresh.find(view_key);
+				if (last != state.last_scheduled_refresh.end() && last->second.watermark == sv.last_update &&
+				    Timestamp::GetEpochMicroSeconds(now) - Timestamp::GetEpochMicroSeconds(last->second.started_at) <
+				        interval * Interval::MICROS_PER_SEC) {
+					continue; // not due yet
+				}
+			}
 			if (!sv.last_update.empty()) {
 				auto elapsed_result = con.Query("SELECT EXTRACT(EPOCH FROM (" + string(openivm::UTC_NOW_SQL) + " - '" +
 				                                sv.last_update + "'::TIMESTAMP))");
@@ -220,12 +271,40 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 				}
 			}
 
+			due.push_back({&sv, interval});
+		}
+		if (due.size() > 1 && (cascade_mode == "downstream" || cascade_mode == "upstream" || cascade_mode == "both")) {
+			OrderDueViews(con, metadata, due, cascade_mode);
+		}
+
+		// CascadeOrder returns view keys scoped to their metadata location.
+		std::unordered_set<string> refreshed_this_cycle;
+		std::unordered_map<string, const RefreshMetadata::ScheduledView *> scheduled_by_key;
+		for (auto &view : scheduled) {
+			MetadataLocation view_location(view.metadata_catalog, view.metadata_schema);
+			scheduled_by_key.emplace(SqlUtils::FullName(view_location.catalog, view_location.schema, view.view_name),
+			                         &view);
+		}
+		for (auto &entry : due) {
+			if (state.ShuttingDown()) {
+				break;
+			}
+			auto &sv = *entry.schedule;
+			auto interval = entry.interval;
+			MetadataLocation location(sv.metadata_catalog, sv.metadata_schema);
+			if (refreshed_this_cycle.count(SqlUtils::FullName(location.catalog, location.schema, sv.view_name))) {
+				continue;
+			}
+			RefreshMetadata::UseLocation(con, location);
+			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
+
 			{
 				std::lock_guard<std::mutex> guard(state.status_mutex);
 				state.currently_refreshing = view_key;
 			}
 
 			OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Refreshing '%s'\n", sv.view_name.c_str());
+			auto started_at = Timestamp::GetCurrentTimestamp();
 			auto before = std::chrono::steady_clock::now();
 
 			string error;
@@ -251,23 +330,37 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 				}
 			}
 			if (!error.empty()) {
-				Printer::Print("Warning: auto-refresh of '" + sv.view_name + "' failed: " + error);
+				Printer::Print("Warning: auto-refresh of '" + sv.display_name + "' failed: " + error);
 				continue;
 			}
-			// Mark this view and any cascaded views as done for this cycle
-			for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
-				refreshed_this_cycle.insert(SqlUtils::FullName(sv.catalog_name, sv.schema_name, node));
+			// Mark this view and any cascaded views as done for this cycle. Each scheduled one also starts its
+			// cooldown: a cascaded view without changes keeps its watermark and would otherwise refresh again alone.
+			{
+				std::lock_guard<std::mutex> guard(state.backoff_mutex);
+				state.last_scheduled_refresh[view_key] = {started_at, sv.last_update};
+				for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
+					auto node_key = SqlUtils::FullName(location.catalog, location.schema, node);
+					refreshed_this_cycle.insert(node_key);
+					auto cascaded = scheduled_by_key.find(node_key);
+					if (cascaded != scheduled_by_key.end()) {
+						auto &node_view = *cascaded->second;
+						state.last_scheduled_refresh[SqlUtils::FullName(node_view.catalog_name, node_view.schema_name,
+						                                                node_view.view_name)] = {started_at,
+						                                                                         node_view.last_update};
+					}
+				}
 			}
 			auto duration_seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - before).count();
 			// Adaptive backoff
 			if (state.adaptive_backoff && duration_seconds > sv.interval_seconds) {
-				int64_t new_interval = std::min(interval * 2, MAX_BACKOFF_SECONDS);
+				// The cap limits growth; it never shortens a configured interval above it.
+				int64_t new_interval = std::max(sv.interval_seconds, std::min(interval * 2, MAX_BACKOFF_SECONDS));
 				{
 					std::lock_guard<std::mutex> guard(state.backoff_mutex);
 					state.effective_intervals[view_key] = new_interval;
 				}
-				Printer::Print("Warning: refresh of '" + sv.view_name + "' took " + to_string(duration_seconds) +
+				Printer::Print("Warning: refresh of '" + sv.display_name + "' took " + to_string(duration_seconds) +
 				               "s (interval: " + to_string(sv.interval_seconds) +
 				               "s). Increasing effective interval to " + to_string(new_interval) +
 				               "s. Set openivm_adaptive_backoff = false to disable.");

@@ -406,6 +406,58 @@ static void CollectJoinPlanFacts(LogicalOperator *node, vector<size_t> &path, bo
 	}
 }
 
+static bool IsDeltaJoinTreeNode(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	       op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN;
+}
+
+static void CountJoinTreeLeaves(const LogicalOperator &op, idx_t &leaves, bool &all_scans) {
+	if (!IsDeltaJoinTreeNode(op)) {
+		leaves++;
+		all_scans = all_scans && op.type == LogicalOperatorType::LOGICAL_GET;
+		return;
+	}
+	for (auto &child : op.children) {
+		CountJoinTreeLeaves(*child, leaves, all_scans);
+	}
+}
+
+// CollectJoinPlanFacts' DuckLake rule: look through single-child projections and filters down to DuckLake scans.
+static bool CountDuckLakeJoinLeaves(const LogicalOperator &op, idx_t &leaves) {
+	if (IsDeltaJoinTreeNode(op) ||
+	    ((op.type == LogicalOperatorType::LOGICAL_PROJECTION || op.type == LogicalOperatorType::LOGICAL_FILTER) &&
+	     op.children.size() == 1)) {
+		for (auto &child : op.children) {
+			if (!CountDuckLakeJoinLeaves(*child, leaves)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = op.Cast<LogicalGet>();
+	if (get.function.GetName().GetIdentifierName() != "ducklake_scan" || !get.function.function_info) {
+		return false;
+	}
+	leaves++;
+	return true;
+}
+
+idx_t CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake) {
+	idx_t leaves = 0;
+	bool all_scans = true;
+	CountJoinTreeLeaves(op, leaves, all_scans);
+	// Mirrors CompileJoinDelta's flattened_ducklake condition.
+	idx_t ducklake_leaves = 0;
+	if (flatten_ducklake && CountDuckLakeJoinLeaves(op, ducklake_leaves) && ducklake_leaves > 0 &&
+	    (ducklake_leaves != leaves || !all_scans)) {
+		return ducklake_leaves;
+	}
+	return leaves;
+}
+
 // Remove NULL-padding from inputs that do not carry this term's delta. FULL
 // projection refreshes also need unmatched delta rows to carry affected keys
 // through later joins, so preserve the changed side as LEFT/RIGHT when only one

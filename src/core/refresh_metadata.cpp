@@ -559,14 +559,26 @@ unordered_map<string, QualifiedName> RefreshMetadata::GetPublicViewNames(const v
 	return names;
 }
 
-string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name) {
+string RefreshMetadata::FindViewKey(const string &catalog, const string &schema, const string &name, bool strict) {
 	auto result = con.Query(
 	    "SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
 	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_sql_name, view_name)", Value(name).ToSQLString()) + " AND " +
 	    SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(catalog).ToSQLString() + ")",
 	                                  Value(catalog).ToSQLString()) +
 	    " AND " + SqlUtils::IdentifierEqualsSQL("COALESCE(view_schema, 'main')", Value(schema).ToSQLString()));
-	if (result->HasError() || !result->RowCount()) {
+	if (result->HasError()) {
+		if (!strict) {
+			return "";
+		}
+		// Only a metadata location without a views table confirms that no materialized view has this name.
+		auto location = CurrentLocation(con);
+		if (!con.TableInfo(Identifier(location.catalog), Identifier(location.schema),
+		                   Identifier(openivm::VIEWS_TABLE))) {
+			return "";
+		}
+		result->ThrowError();
+	}
+	if (!result->RowCount()) {
 		return "";
 	}
 	if (result->RowCount() != 1) {
@@ -584,6 +596,37 @@ static string HexEncodeLower(const string &identifier) {
 		encoded += hex[c & 15];
 	}
 	return encoded;
+}
+
+string RefreshMetadata::KeyDisplayName(const string &view_key) {
+	static const string PREFIX = "__openivm_mv_";
+	if (!StringUtil::StartsWith(view_key, PREFIX) || !StringUtil::EndsWith(view_key, "_")) {
+		return view_key;
+	}
+	auto parts = StringUtil::Split(view_key.substr(PREFIX.size(), view_key.size() - PREFIX.size() - 1), '_');
+	if (parts.size() != 3) {
+		return view_key;
+	}
+	vector<string> decoded;
+	for (auto &part : parts) {
+		if (part.size() % 2 != 0) {
+			return view_key;
+		}
+		string text;
+		for (idx_t i = 0; i < part.size(); i += 2) {
+			auto nibble = [](char c) {
+				return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+			};
+			auto high = nibble(part[i]);
+			auto low = nibble(part[i + 1]);
+			if (high < 0 || low < 0) {
+				return view_key;
+			}
+			text += static_cast<char>((high << 4) | low);
+		}
+		decoded.push_back(std::move(text));
+	}
+	return decoded[1] + "." + decoded[2];
 }
 
 string RefreshMetadata::AllocateViewKey(const string &catalog, const string &schema, const string &name) {
@@ -818,7 +861,7 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 	    con,
 	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
 	        ViewKeyPredicate(view_name),
-	    "Could not read IVM metadata column '%s' for materialized view '%s': %s", column, view_name);
+	    "Could not read IVM metadata column '%s' for materialized view '%s': %s", column, KeyDisplayName(view_name));
 	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
 }
 
@@ -841,8 +884,8 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 	    con,
 	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
 	        DeltaSourceKeyPredicate(view_name, table_name),
-	    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column, view_name,
-	    table_name);
+	    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column,
+	    KeyDisplayName(view_name), table_name);
 	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
 }
 
@@ -868,26 +911,27 @@ RefreshType RefreshMetadata::GetViewType(const string &view_name) {
 		                      ? " (connection locus " + locus->Collection().GetValue(0, 0).ToString() + "." +
 		                            locus->Collection().GetValue(1, 0).ToString() + ")"
 		                      : "";
-		throw ParserException("Could not read IVM metadata for materialized view '%s'%s: %s", view_name, locus_text,
-		                      result->GetError());
+		throw ParserException("Could not read IVM metadata for materialized view '%s'%s: %s", KeyDisplayName(view_name),
+		                      locus_text, result->GetError());
 	}
 	if (result->RowCount() == 0) {
 		auto location = CurrentLocation(con);
 		throw CatalogException("Materialized view '%s' does not exist in IVM metadata; check view_sql_name, "
 		                       "view_catalog and view_schema in %s",
-		                       view_name, location.Table(openivm::VIEWS_TABLE));
+		                       KeyDisplayName(view_name), location.Table(openivm::VIEWS_TABLE));
 	}
 	return ParseViewType(view_name, result->Collection().GetValue(0, 0));
 }
 
 RefreshType RefreshMetadata::ParseViewType(const string &view_name, const Value &type_value) {
 	if (type_value.IsNull()) {
-		throw InvalidInputException("Invalid refresh type NULL in IVM metadata for materialized view '%s'", view_name);
+		throw InvalidInputException("Invalid refresh type NULL in IVM metadata for materialized view '%s'",
+		                            KeyDisplayName(view_name));
 	}
 	auto raw_type = type_value.GetValue<int64_t>();
 	if (!IsValidRefreshTypeOrdinal(raw_type)) {
 		throw InvalidInputException("Invalid refresh type %s in IVM metadata for materialized view '%s'",
-		                            std::to_string(raw_type), view_name);
+		                            std::to_string(raw_type), KeyDisplayName(view_name));
 	}
 	return static_cast<RefreshType>(raw_type);
 }
@@ -2033,8 +2077,8 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 		         "COALESCE(v.view_schema, 'main'), v.refresh_interval, "
 		         "(SELECT MIN(d.last_update) FROM " +
 		         location.Table(openivm::DELTA_TABLES_TABLE) + " d WHERE d.view_name = v.view_name), " +
-		         catalog_literal + ", " + schema_literal + " FROM " + location.Table(openivm::VIEWS_TABLE) +
-		         " v WHERE v.refresh_interval IS NOT NULL";
+		         catalog_literal + ", " + schema_literal + ", COALESCE(v.view_sql_name, v.view_name) FROM " +
+		         location.Table(openivm::VIEWS_TABLE) + " v WHERE v.refresh_interval IS NOT NULL";
 	}
 	if (query.empty()) {
 		return {};
@@ -2052,6 +2096,7 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 		sv.schema_name = StringOr(rows.GetValue(2, i), DEFAULT_SCHEMA);
 		sv.interval_seconds = rows.GetValue(3, i).GetValue<int64_t>();
 		sv.last_update = StringOr(rows.GetValue(4, i), "");
+		sv.display_name = sv.schema_name + "." + rows.GetValue(7, i).ToString();
 		views.push_back(sv);
 	}
 	std::sort(views.begin(), views.end(), [](const ScheduledView &left, const ScheduledView &right) {

@@ -90,6 +90,10 @@ unique_ptr<LogicalOperator> FinalizeJoinTerm(Binder &binder, unique_ptr<LogicalO
                                              column_binding_set_t hidden, const vector<ColumnBinding> &mul_bindings,
                                              const LogicalType &mul_type, bool mobius_sign);
 
+// The inputs CompileJoinDelta rewrites the join tree rooted at op into: its leaves, or, when flatten_ducklake holds
+// (SIMPLE_PROJECTION with openivm_ducklake_nterm), the DuckLake scans below projection and filter wrappers.
+idx_t CountJoinDeltaInputs(const LogicalOperator &op, bool flatten_ducklake);
+
 unique_ptr<LogicalOperator> AssembleJoinUnionAll(vector<unique_ptr<LogicalOperator>> &terms,
                                                  const vector<LogicalType> &types, Binder &binder);
 
