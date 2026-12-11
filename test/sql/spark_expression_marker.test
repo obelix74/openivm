@@ -520,6 +520,13 @@ CREATE MATERIALIZED VIEW marker_volatile AS
 SELECT __openivm_spark_expression('volatile_marker', NULL::VARCHAR, random()) r FROM marker_source;
 
 query I
+SELECT COUNT(*) FROM duckdb_tables() tables
+JOIN openivm_views views ON tables.table_name = 'openivm_data_' || views.view_name
+WHERE views.view_sql_name = 'marker_volatile';
+----
+1
+
+query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_volatile', '{"target_dialect":"spark","compile_only":true}')
 WHERE refresh_type_name != 'FULL_REFRESH';
 ----

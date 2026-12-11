@@ -2093,10 +2093,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
 	// The original query has no OpenIVM helper columns, even when the normalized plan does.
+	// A schema-only Spark compilation binds its own backing relation.
 	bool share_native_storage =
-	    !parse_data_ref.is_replace && !metadata_spans_databases && facts.ducklake_table_info.empty() &&
-	    !stored_order_ordinal && Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
-	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
+	    !spark_schema_only && !parse_data_ref.is_replace && !metadata_spans_databases &&
+	    facts.ducklake_table_info.empty() && !stored_order_ordinal &&
+	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() && top_k_suffix.empty() &&
+	    top_k_order_suffix.empty() && having_predicate.empty() &&
 	    (lpts_fallback || std::none_of(physical_output_names.begin(), physical_output_names.end(),
 	                                   IncrementalTableNames::IsInternalColumn)) &&
 	    (refresh_type == RefreshType::FULL_REFRESH ||
