@@ -194,6 +194,11 @@ static string UnsupportedSetOperationReason(const CreateMVPlanFacts &facts) {
 	if (facts.has_pivot) {
 		return "PIVOT";
 	}
+	// The EXISTS rewrite only falls back to the stored SQL. When the plan has its own reason for full refresh
+	// (a non-deterministic expression, an unsupported operator), that reason is the one to report (#366).
+	if (!facts.analysis.incremental_compatible && !facts.analysis.incompatible_reason.empty()) {
+		return facts.analysis.incompatible_reason;
+	}
 	return "an EXISTS subquery whose rewritten plan could not be stored as SQL";
 }
 
