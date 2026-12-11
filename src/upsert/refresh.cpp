@@ -32,6 +32,7 @@
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -1325,6 +1326,27 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	}
 }
 
+// Bind query on con's context without optimizing it or planning its execution, and throw
+// "refresh_pipeline: cannot bind materialized view" with the binder's error when it fails.
+static void BindQueryOrThrow(Connection &con, const string &query, const string &display_name) {
+	auto &context = *con.context;
+	try {
+		context.RunFunctionInTransaction([&]() {
+			Parser parser(SqlUtils::BuiltinParserOptions(context));
+			parser.ParseQuery(query);
+			if (parser.statements.size() != 1) {
+				throw ParserException("expected one statement, found %llu", parser.statements.size());
+			}
+			Planner planner(context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+		});
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		throw CatalogException("refresh_pipeline: cannot bind materialized view '%s': %s", display_name,
+		                       error.Message());
+	}
+}
+
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
@@ -1361,14 +1383,14 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		auto order = metadata.GetPipelineRefreshOrder(targets, cascade_mode);
 		// Rebind every selected definition before any refresh. A dropped source or an
 		// incompatible schema must not be discovered after earlier nodes have committed.
+		// Binding finds those errors, so the check stops there: optimizing and building a
+		// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
 		for (auto &node : order) {
 			auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
 			for (auto &query : {metadata.GetViewQuery(node),
 			                    "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
 			                                                          metadata.GetViewSQLName(node))}) {
-				SqlUtils::QueryOrThrow(con, "EXPLAIN " + query,
-				                       "refresh_pipeline: cannot bind materialized view '%s': %s",
-				                       DisplayViewName(metadata, location.schema_name, node));
+				BindQueryOrThrow(con, query, DisplayViewName(metadata, location.schema_name, node));
 			}
 		}
 		for (auto &node : order) {
