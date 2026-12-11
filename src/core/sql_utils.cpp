@@ -287,6 +287,23 @@ string RowIdentity::DiffSelect(const vector<string> &keys) const {
 	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + replaced + ")") + appended;
 }
 
+ScopedViewSearchPath::ScopedViewSearchPath(ClientContext &context, const Value &search_path) : context(context) {
+	if (search_path.IsNull()) {
+		return;
+	}
+	auto path = make_uniq<CatalogSearchPath>(context, CatalogSearchEntry::ParseList(search_path.ToString()));
+	auto &current = ClientData::Get(context).catalog_search_path;
+	previous = std::move(current);
+	current = std::move(path);
+	OPENIVM_DEBUG_PRINT("[REFRESH] Using the stored query's search path\n");
+}
+
+ScopedViewSearchPath::~ScopedViewSearchPath() {
+	if (previous) {
+		ClientData::Get(context).catalog_search_path = std::move(previous);
+	}
+}
+
 SessionCollation SessionCollation::Capture(ClientContext &context) {
 	return {context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex),
 	        Settings::Get<DefaultCollationSetting>(context)};
@@ -329,6 +346,7 @@ struct SourceRefVisitor {
 	case_insensitive_set_t cte_names;
 	// Optionally called for every query node, including CTE bodies, set-operation arms and subqueries.
 	const std::function<void(QueryNode &)> *node_callback = nullptr;
+	bool *has_table_function = nullptr;
 };
 
 static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visitor);
@@ -394,6 +412,9 @@ static void SourceVisitTableRef(unique_ptr<TableRef> &ref, const SourceRefVisito
 			}
 		});
 		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
+			if (visitor.has_table_function) {
+				*visitor.has_table_function = true;
+			}
 			auto &function = ref->Cast<TableFunctionRef>();
 			if (function.subquery && function.subquery->node) {
 				SourceVisitQueryNode(*function.subquery->node, visitor);
@@ -411,7 +432,7 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 		(*visitor.node_callback)(node);
 	}
 	// Each CTE body sees preceding siblings, but not its own name.
-	SourceRefVisitor scoped {visitor.callback, visitor.cte_names, visitor.node_callback};
+	SourceRefVisitor scoped {visitor.callback, visitor.cte_names, visitor.node_callback, visitor.has_table_function};
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second->query_node) {
 			SourceVisitQueryNode(*cte.second->query_node, scoped);
@@ -451,7 +472,8 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 	}
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &recursive_cte = node.Cast<RecursiveCTENode>();
-		SourceRefVisitor recursive_scope {visitor.callback, scoped.cte_names, visitor.node_callback};
+		SourceRefVisitor recursive_scope {visitor.callback, scoped.cte_names, visitor.node_callback,
+		                                  visitor.has_table_function};
 		recursive_scope.cte_names.insert(recursive_cte.ctename.GetIdentifierName());
 		if (recursive_cte.left) {
 			SourceVisitQueryNode(*recursive_cte.left, recursive_scope);
@@ -467,7 +489,8 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 			SourceVisitQueryNode(*cte.query, scoped);
 		}
 		if (cte.child) {
-			SourceRefVisitor child_scope {visitor.callback, scoped.cte_names, visitor.node_callback};
+			SourceRefVisitor child_scope {visitor.callback, scoped.cte_names, visitor.node_callback,
+			                              visitor.has_table_function};
 			child_scope.cte_names.insert(cte.ctename.GetIdentifierName());
 			SourceVisitQueryNode(*cte.child, child_scope);
 		}
@@ -520,7 +543,15 @@ void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
 }
 
 void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
-	RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) { callback(ref->Cast<BaseTableRef>()); });
+	VisitSourceReferences(statement, callback, nullptr);
+}
+
+void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback,
+                                     bool *has_table_function) {
+	const std::function<void(unique_ptr<TableRef> &)> visit = [&](unique_ptr<TableRef> &ref) {
+		callback(ref->Cast<BaseTableRef>());
+	};
+	SourceVisitStatement(statement, SourceRefVisitor {visit, {}, nullptr, has_table_function});
 }
 
 optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,

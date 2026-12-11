@@ -183,7 +183,7 @@ static idx_t SkipIgnorableSpan(const string &sql, idx_t pos) {
 	return pos;
 }
 
-string TimeTravelPins::QualifySources(ClientContext &context, const string &sql) {
+string TimeTravelPins::QualifySources(ClientContext &context, const string &sql, bool &has_table_function) {
 	Parser parser(context);
 	parser.ParseQuery(sql);
 	if (parser.statements.size() != 1) {
@@ -231,7 +231,7 @@ string TimeTravelPins::QualifySources(ClientContext &context, const string &sql)
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Original SQL source '%s' resolves to %s\n",
 		                    ref.Table().GetIdentifierName().c_str(), qualified.c_str());
 	};
-	SqlUtils::VisitSourceReferences(*parser.statements[0], callback);
+	SqlUtils::VisitSourceReferences(*parser.statements[0], callback, &has_table_function);
 	string result = sql;
 	for (auto it = replacements.rbegin(); it != replacements.rend(); ++it) {
 		result.replace(it->first, it->second.first - it->first, it->second.second);

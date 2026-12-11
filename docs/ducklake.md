@@ -210,6 +210,9 @@ is backed by a DuckLake catalog, its entry in `openivm_delta_tables` is stored w
 `catalog_type = 'ducklake'`. No user configuration is needed — DuckLake-specific
 optimizations activate automatically.
 
+When a full-refresh view calls a table macro, OpenIVM uses the view's creation
+search path to resolve names inside the macro during refresh.
+
 ### Source delta detection (snapshot-based)
 
 Standard DuckDB tables use separate delta tables (`openivm_delta_<table>`) with a multiplicity

@@ -131,6 +131,8 @@ public:
 	// Get the stored SQL query for a materialized view.
 	// Returns empty string if not found.
 	string GetViewQuery(const string &view_name);
+	string GetViewQuery(const string &view_name, Value &search_path);
+	Value GetCreationSearchPath(const string &view_name) const;
 	// NULL marks ineligible views. Otherwise the proof records its refresh time and the bound plan.
 	Value GetFullRefreshPlan(const string &view_name);
 
