@@ -10,6 +10,7 @@
 #include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
+#include "core/spark_expression_marker.hpp"
 #include "core/time_travel_pins.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_compiler.hpp"
@@ -71,6 +72,29 @@ static string RenderNativeStringLiteralsForSpark(string sql) {
 		sql.replace(token->offset, token->length, DialectQuoteString(value, SqlDialect::SPARK));
 	}
 	return sql;
+}
+
+// The private Spark bridge also reads native SQL fragments. Mark escape rules
+// while the literals are still in a fragment rendered entirely for Spark.
+static string MarkSparkBridgeLiterals(ClientContext &context, SqlDialect dialect, string sql) {
+	if (dialect != SqlDialect::SPARK || sql.find('\\') == string::npos ||
+	    !SqlUtils::GetBoolSetting(context, OPENIVM_SPARK_SCHEMA_ONLY_SETTING, false)) {
+		return sql;
+	}
+	string marked;
+	idx_t start = 0;
+	for (const auto &token : SqlUtils::TokenizeSQL(sql, dialect)) {
+		if (token.type == TokenType::STRING_LITERAL && token.text.find('\\') != string::npos) {
+			marked.append(sql, start, token.offset - start);
+			marked += "/*openivm:spark-literal*/";
+			start = token.offset;
+		}
+	}
+	if (marked.empty()) {
+		return sql;
+	}
+	marked.append(sql, start, sql.size() - start);
+	return marked;
 }
 
 string SparkPortableRefreshSQL(string sql) {
@@ -187,10 +211,21 @@ string SparkPortableRefreshSQL(string sql) {
 			idx_t end;
 			const auto parts = SqlUtils::ReadQualifiedIdentifier(sql, tokens[i].offset, end);
 			if (!parts.empty()) {
-				const auto quoted = StringUtil::Join(parts, parts.size(), ".", [](const string &part) {
-					return DialectQuoteIdent(part, SqlDialect::SPARK);
-				});
-				edits.push_back({tokens[i].offset, end, quoted});
+				auto following = end;
+				while (following < sql.size() && std::isspace(static_cast<unsigned char>(sql[following]))) {
+					following++;
+				}
+				// The DuckDB binder qualifies builtins and compiler markers with its private catalog.
+				const bool native_function =
+				    parts.size() == 3 && StringUtil::CIEquals(parts[0], "system") &&
+				    StringUtil::CIEquals(parts[1], "main") && following < sql.size() && sql[following] == '(' &&
+				    std::all_of(parts.back().begin(), parts.back().end(),
+				                [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; });
+				const auto portable =
+				    native_function ? parts.back() : StringUtil::Join(parts, parts.size(), ".", [](const string &part) {
+					    return DialectQuoteIdent(part, SqlDialect::SPARK);
+				    });
+				edits.push_back({tokens[i].offset, end, portable});
 				while (i + 1 < tokens.size() && tokens[i + 1].offset < end) {
 					i++;
 				}
@@ -273,6 +308,7 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	    "openivm_ducklake_nterm",          "openivm_regular_nterm",
 	    "openivm_regular_nterm_left",      "TimeZone",
 	    "openivm_late_append_window_trim", "openivm_spark_expression_markers",
+	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
 	};
 	for (auto setting_name : PLANNING_SETTINGS) {
 		SqlUtils::CopySessionSetting(from, to, setting_name);
@@ -307,7 +343,7 @@ static string RenderStoredExpressionForDialect(Connection &con, const string &ex
 		});
 		rendered = renderer.ExpressionToAliasedString(*projection.expressions[0]);
 	});
-	return rendered;
+	return MarkSparkBridgeLiterals(*con.context, dialect, std::move(rendered));
 }
 
 class InferSparkCaseNullType : public LogicalOperatorVisitor {
@@ -368,7 +404,7 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 		auto cte_list = AstToCteList(*ast, dialect);
 		rendered = cte_list->ToQuery(true, output_names);
 	});
-	return SqlUtils::StripTrailingSemicolon(rendered);
+	return MarkSparkBridgeLiterals(*con.context, dialect, SqlUtils::StripTrailingSemicolon(rendered));
 }
 
 static DerivedAggregateOutputInfo BindStoredScalarOutputs(Connection &con, const string &view_query_sql,
@@ -1136,12 +1172,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
-		if ((!view_time_travel_pins.Empty() && !duckdb_target) ||
-		    (native_shared_storage && target_dialect == SqlDialect::SPARK)) {
-			source_sql = RenderStoredViewQueryForDialect(con, view_query_sql, vector<string>(), target_dialect,
-			                                             view_time_travel_pins);
-		}
 		auto aux_rebuild = rebuild_aux_state(source_sql);
+		if (target_dialect == SqlDialect::SPARK || (!view_time_travel_pins.Empty() && !duckdb_target)) {
+			source_sql = RenderStoredViewQueryForDialect(
+			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins,
+			    /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
+		}
 		string ducklake_checkpoints;
 		for (auto &source : delta_sources) {
 			if (StringUtil::CIEquals(source.catalog_type, "ducklake")) {
@@ -1666,8 +1702,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    LogicalPlanToAst(planning_context, plan, dialect,
 		                     dialect == SqlDialect::DUCKDB ? SnapshotResolver() : view_time_travel_pins.Resolver(),
 		                     CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
-		return SqlUtils::StripTrailingSemicolon(
-		    AstToCteList(*ast, dialect)->ToQuery(false, PartitionOutputColumns(group_cols)));
+		return MarkSparkBridgeLiterals(
+		    planning_context, dialect,
+		    SqlUtils::StripTrailingSemicolon(
+		        AstToCteList(*ast, dialect)->ToQuery(false, PartitionOutputColumns(group_cols))));
 	};
 	auto resolve_tracked_source = [&](const string &table) {
 		return ResolveTrackedSourceInput(metadata, con, view_name, table, delta_table_names, view_catalog_name,
@@ -2172,7 +2210,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                                           scope.leaf_cols.empty() ? nullptr : &scope, delta_identity);
 				if (target_dialect == SqlDialect::SPARK && !scope.leaf_cols.empty()) {
 					// The scoped predicates must survive DuckDB parsing before emitting Spark literals.
-					result.delta_sql = RenderNativeStringLiteralsForSpark(std::move(result.delta_sql));
+					result.delta_sql =
+					    MarkSparkBridgeLiterals(planning_context, target_dialect,
+					                            RenderNativeStringLiteralsForSpark(std::move(result.delta_sql)));
 				}
 				return result;
 			};
@@ -2380,8 +2420,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto build_affected_snapshot_companion = [&](const vector<string> &keys) {
 		const bool persistent_scratch = target_dialect == SqlDialect::SPARK && active_facts.force_view_delta_cascade;
-		auto signed_delta = BuildAffectedGroupSignedDelta(data_table, delta_view_name, keys, column_names,
-		                                                  delta_ts_filter, view_name, persistent_scratch);
+		auto signed_delta =
+		    BuildAffectedGroupSignedDelta(data_table, delta_view_name, keys, column_names, delta_ts_filter, view_name,
+		                                  persistent_scratch, target_dialect);
 		companion_query = std::move(signed_delta.snapshot);
 		post_companion = std::move(signed_delta.publish);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Affected companion query:\n%s\n", companion_query.c_str());
@@ -2412,7 +2453,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
 		string raw_refresh_sql;
 		// The delta rows are written by position; name the internal delta table and its columns.
-		string delta_insert_target = delta_view_name + " (" + SqlUtils::JoinQuotedColumns(column_names) + ")";
+		auto insert_columns = SqlUtils::JoinQuotedColumns(column_names, target_dialect);
+		string delta_insert_target = delta_view_name + " (" + insert_columns + ")";
 		if (IsEmptyDeltaPlan(plan.get())) {
 			raw_refresh_sql = BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, target_dialect);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",
@@ -2438,11 +2480,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                        (active_facts.emit_spark_hints ||
 				                         SqlUtils::GetBoolSetting(con_ctx, "openivm_emit_spark_hints", false));
 				auto cte_list = AstToCteList(*ast, dialect, emit_spark_hints);
-				raw_refresh_sql = cte_list->ToQuery(false);
+				raw_refresh_sql = MarkSparkBridgeLiterals(con_ctx, dialect, cte_list->ToQuery(false));
 				if (use_transient_mv_delta && ast->NodeType() == "Insert" && ast->children.size() == 1) {
 					auto inline_cte_list = AstToCteList(*ast->children[0], dialect, emit_spark_hints);
-					inline_delta_select_query =
-					    SqlUtils::StripTrailingSemicolon(inline_cte_list->ToQuery(false, column_names));
+					inline_delta_select_query = MarkSparkBridgeLiterals(
+					    con_ctx, dialect,
+					    SqlUtils::StripTrailingSemicolon(inline_cte_list->ToQuery(false, column_names)));
 				}
 				add_profile_step("generate_refresh_sql.lpts", lpts_start,
 				                 "delta_sql_bytes=" + to_string(raw_refresh_sql.size()));
@@ -2485,18 +2528,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				auto key_rows = [&](const string &weight) {
 					vector<string> values;
 					for (auto &col : column_names) {
-						values.push_back(keys_set.count(col)                ? "d." + col
+						values.push_back(keys_set.count(col) ? "d." + SqlUtils::QuoteIdentifier(col, target_dialect)
 						                 : col == openivm::MULTIPLICITY_COL ? weight
 						                                                    : "NULL");
 					}
 					return StringUtil::Join(values, ", ");
 				};
-				string insert_into =
-				    "INSERT INTO " + delta_view_name + " (" + StringUtil::Join(column_names, ", ") + ") SELECT ";
+				string insert_into = "INSERT INTO " + delta_insert_target + " SELECT ";
 				string mul = "d." + string(openivm::MULTIPLICITY_COL);
 				string ts_predicate = delta_ts_filter.empty() ? "" : " AND d." + delta_ts_filter;
 				string group_exists = " AND EXISTS (SELECT 1 FROM " + data_table + " m WHERE " +
-				                      SqlUtils::BuildNullSafeMatch(group_cols, "d", "m");
+				                      SqlUtils::BuildNullSafeKeyPredicate(group_cols, "d.", "m.", target_dialect);
 				companion_query = insert_into + key_rows("-1") + " FROM " + delta_view_name + " d WHERE " + mul +
 				                  " > 0" + ts_predicate + group_exists + ");\n";
 				if (std::find(column_names.begin(), column_names.end(), openivm::COUNT_STAR_COL) !=

@@ -410,7 +410,7 @@ string BuildDeltaResetSQL(const string &delta_table, const string &delta_ts_filt
 AffectedGroupSignedDelta BuildAffectedGroupSignedDelta(const string &data_table, const string &delta_table,
                                                        const vector<string> &keys, const vector<string> &columns,
                                                        const string &delta_ts_filter, const string &scratch_name,
-                                                       bool persistent_scratch) {
+                                                       bool persistent_scratch, SqlDialect dialect) {
 	string affected_temp = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + "affected_" + scratch_name);
 	string old_temp = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + "snapshot_" + scratch_name);
 	auto create_scratch = [&](const string &table, const string &query) {
@@ -418,22 +418,22 @@ AffectedGroupSignedDelta BuildAffectedGroupSignedDelta(const string &data_table,
 		    persistent_scratch ? "DROP TABLE IF EXISTS " + table + ";\nCREATE TABLE " : "CREATE TEMP TABLE ";
 		return create + table + " AS " + query + ";\n";
 	};
-	auto rows = BuildSignedRowLists(columns, "openivm_old.", "openivm_new.");
+	auto rows = BuildSignedRowLists(columns, "openivm_old.", "openivm_new.", dialect);
 	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string insert_into = "INSERT INTO " + delta_table + " (" + rows.columns + ") SELECT ";
 	AffectedGroupSignedDelta result;
 	result.snapshot =
-	    create_scratch(affected_temp,
-	                   "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(keys) + " FROM " + delta_table + delta_where) +
-	    create_scratch(old_temp, "SELECT openivm_data.* FROM " + data_table +
-	                                 " openivm_data WHERE EXISTS (SELECT 1 FROM " + affected_temp +
-	                                 " openivm_aff WHERE " +
-	                                 SqlUtils::BuildNullSafeMatch(keys, "openivm_aff", "openivm_data") + ")");
+	    create_scratch(affected_temp, "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(keys, dialect) + " FROM " +
+	                                      delta_table + delta_where) +
+	    create_scratch(old_temp,
+	                   "SELECT openivm_data.* FROM " + data_table + " openivm_data WHERE EXISTS (SELECT 1 FROM " +
+	                       affected_temp + " openivm_aff WHERE " +
+	                       SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_data.", dialect) + ")");
 	result.publish = BuildDeltaResetSQL(delta_table, delta_ts_filter) + insert_into + rows.old_rows + " FROM " +
 	                 old_temp + " openivm_old;\n" + insert_into + rows.new_rows + " FROM " + data_table +
 	                 " openivm_new WHERE EXISTS (SELECT 1 FROM " + affected_temp + " openivm_aff WHERE " +
-	                 SqlUtils::BuildNullSafeMatch(keys, "openivm_aff", "openivm_new") + ");\nDROP TABLE " + old_temp +
-	                 ";\nDROP TABLE " + affected_temp + ";\n";
+	                 SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_new.", dialect) +
+	                 ");\nDROP TABLE " + old_temp + ";\nDROP TABLE " + affected_temp + ";\n";
 	return result;
 }
 
@@ -517,8 +517,9 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		// The two key sets are disjoint for non-NULL keys, so those are not deleted and re-inserted
 		// in the same transaction. NULL-containing keys do not conflict in the UNIQUE index and must
 		// be removed explicitly before the upsert to avoid duplicate groups.
-		string keep_match = SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".");
-		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".");
+		string keep_match =
+		    SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".", dialect);
+		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".", dialect);
 		result += BuildRefreshStageSQL(
 		    recompute_temp_table,
 		    "SELECT * FROM (" + view_query_sql + ") " + recompute_alias + "\nWHERE " + insert_where, dialect);
@@ -799,11 +800,14 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 		return "";
 	}
 
-	string col_list = SqlUtils::JoinQuotedColumns(column_names);
+	auto quote = [&](const string &name) {
+		return SqlUtils::QuoteIdentifier(name, identity.dialect);
+	};
+	string col_list = SqlUtils::JoinQuotedColumns(column_names, identity.dialect);
 	// Collation-equal strings group by their bytes instead (RowIdentity).
 	auto types = identity.TypesOf(column_names);
-	string data_select = identity.GroupedSelect(column_names, types);
-	string group_by = identity.KeyList(column_names, types);
+	string data_select = identity.GroupedSelect(column_names, types, "", quote);
+	string group_by = identity.KeyList(column_names, types, "", quote);
 
 	string where_clause = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string temp_name = string(openivm::TEMP_TABLE_PREFIX) + "compact_" + view_name;

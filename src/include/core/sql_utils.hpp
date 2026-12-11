@@ -157,11 +157,15 @@ public:
 	/// The columns other than the multiplicity column, in their original order.
 	static vector<string> WithoutMultiplicity(const vector<string> &columns);
 	static string JoinQuotedColumns(const vector<string> &columns);
+	static string JoinQuotedColumns(const vector<string> &columns, SqlDialect dialect);
 	static string JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias);
+	static string JoinQualifiedQuotedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect);
 	/// `alias.col AS col, ...`: qualified columns that keep their unqualified output names.
 	static string JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias);
+	static string JoinQualifiedAliasedColumns(const vector<string> &columns, const string &alias, SqlDialect dialect);
 	static string BuildAllNullPredicate(const vector<string> &columns);
 	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix = "");
+	static string BuildAnyNullPredicate(const vector<string> &columns, const string &prefix, SqlDialect dialect);
 	static string BuildNullSafeMatch(const vector<string> &columns, const string &lhs_alias, const string &rhs_alias);
 	// Repeat each input row count times, preserving an empty result for nonpositive counts.
 	static string BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect);
@@ -172,6 +176,8 @@ public:
 	                                         const vector<string> &columns = {}, const string &candidate_join = "");
 	static string BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
 	                                        const string &right_prefix);
+	static string BuildNullSafeKeyPredicate(const vector<string> &columns, const string &left_prefix,
+	                                        const string &right_prefix, SqlDialect dialect);
 	/// Cast specs retain the legacy single-target-type representation while encoding nested/TRY_CAST expressions.
 	static string BuildCastSpec(const string &target_type, bool try_cast);
 	static string ComposeCastSpecs(const string &outer_cast_spec, const string &inner_cast_spec);
@@ -216,6 +222,8 @@ public:
 	static int64_t ParseRefreshInterval(const string &interval_str);
 
 	/// Quote an identifier for safe use in generated SQL (handles reserved words and special chars).
+	static string QuoteIdentifier(const string &name, SqlDialect dialect);
+
 	template <class T>
 	static string QuoteIdentifier(const T &name) {
 		return SQLIdentifier::ToString(name);

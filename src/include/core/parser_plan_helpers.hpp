@@ -217,6 +217,8 @@ vector<RefreshMetadata::FullOuterScope> BuildFullOuterScopes(const CreateMVPlanF
 void ValidateMaterializedViewOutputNames(const vector<string> &original_names, const vector<string> &output_names,
                                          idx_t visible_count);
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names);
+vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,
+                                  bool preserve_spark_names);
 bool IsPacLoaded(ClientContext &context);
 void ForwardPacSettingsIfLoaded(ClientContext &context, Connection &con);
 
