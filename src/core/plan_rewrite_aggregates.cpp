@@ -175,16 +175,16 @@ void RewriteAggregateFilters(ClientContext &context, unique_ptr<LogicalOperator>
 
 unique_ptr<Expression> MakeNegativeZeroExpression(ClientContext &context, Optimizer &optimizer,
                                                   unique_ptr<Expression> argument) {
-	// Only zero needs a representation witness. Ordinary values avoid formatting; the first character of the text
-	// is portable in exported SQL (substring exists in every target), unlike a DuckDB-only SIGNBIT call.
+	// Only zero needs a sign witness. atan2(v, -1) is -pi for -0.0 and pi for +0.0 under IEEE 754, in DuckDB, C libm
+	// (PostgreSQL) and Java (Spark, Trino) alike; unlike SIGNBIT it exists in every target, and unlike a text test
+	// the optimizer does not rewrite it into a DuckDB-only function (substring(t, 1, 1) = '-' becomes prefix()).
 	auto zero = make_uniq<BoundConstantExpression>(Value::DOUBLE(0).DefaultCastAs(argument->GetReturnType()));
 	auto is_zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, argument->Copy(), std::move(zero));
-	auto text = BoundCastExpression::AddCastToType(context, std::move(argument), LogicalType::VARCHAR);
-	auto first =
-	    optimizer.BindScalarFunction("substring", std::move(text), make_uniq<BoundConstantExpression>(Value::BIGINT(1)),
-	                                 make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
-	auto negative = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(first),
-	                                                  make_uniq<BoundConstantExpression>(Value("-")));
+	auto value = BoundCastExpression::AddCastToType(context, std::move(argument), LogicalType::DOUBLE);
+	auto angle =
+	    optimizer.BindScalarFunction("atan2", std::move(value), make_uniq<BoundConstantExpression>(Value::DOUBLE(-1)));
+	auto negative = BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHAN, std::move(angle),
+	                                                  make_uniq<BoundConstantExpression>(Value::DOUBLE(0)));
 	return make_uniq<BoundCaseExpression>(std::move(is_zero), std::move(negative),
 	                                      make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
 }

@@ -1572,7 +1572,7 @@ UPDATE sph_dd SET v = 3 WHERE id = 2;
 foreach dialect spark trino postgres
 
 query I
-SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(signbit|ascii|list_transform|lambda )'))
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(signbit|ascii|list_transform|lambda |prefix\()'))
 FROM openivm_compile_with_facts('sph_dd_cd', '{"target_dialect":"${dialect}","compile_only":true}');
 ----
 true
@@ -1734,10 +1734,10 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd EXCEPT ALL SEL
 # full refresh and as a forced view-delta cascade: no target but DuckDB receives the DuckDB-only nested zero-sign
 # state, whichever path emits the stored query. Each view then refreshes natively.
 statement ok
-CREATE TABLE sph_ex(id INT, k DOUBLE[], st STRUCT(x DOUBLE), g INT, v INT);
+CREATE TABLE sph_ex(id INT, k DOUBLE[], st STRUCT(x DOUBLE), g INT, v INT, d DOUBLE);
 
 statement ok
-INSERT INTO sph_ex VALUES (1, ['-0.0'::DOUBLE, 1.0], {'x': '-0.0'}, 1, 1), (2, [2.0], {'x': 2.0}, 2, 2), (3, [0.0, 1.0], {'x': 0.0}, 1, 3);
+INSERT INTO sph_ex VALUES (1, ['-0.0'::DOUBLE, 1.0], {'x': '-0.0'}, 1, 1, '-0.0'), (2, [2.0], {'x': 2.0}, 2, 2, 2.0), (3, [0.0, 1.0], {'x': 0.0}, 1, 3, 0.0);
 
 statement ok
 SET openivm_stateful_auxstate = true;
@@ -1803,11 +1803,46 @@ statement ok
 CREATE VIEW sph_ex_st_win_expected AS SELECT id, st, SUM(v) OVER (PARTITION BY st) w FROM sph_ex;
 
 statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_agg AS SELECT d, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE VIEW sph_ex_d_agg_expected AS SELECT d, COUNT(*) c, SUM(v) s FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_dist AS SELECT DISTINCT d, COUNT(*) c FROM sph_ex GROUP BY d, g;
+
+statement ok
+CREATE VIEW sph_ex_d_dist_expected AS SELECT DISTINCT d, COUNT(*) c FROM sph_ex GROUP BY d, g;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_min AS SELECT d, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE VIEW sph_ex_d_min_expected AS SELECT d, MIN(v) m, MAX(v) x FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_cd AS SELECT d, count(DISTINCT v) n FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE VIEW sph_ex_d_cd_expected AS SELECT d, count(DISTINCT v) n FROM sph_ex GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_ex_d_win AS SELECT id, d, SUM(v) OVER (PARTITION BY d) w FROM sph_ex;
+
+statement ok
+CREATE VIEW sph_ex_d_win_expected AS SELECT id, d, SUM(v) OVER (PARTITION BY d) w FROM sph_ex;
+
+statement ok
 RESET openivm_stateful_auxstate;
 
 query II
 SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph\_ex\_%' ESCAPE '\' ORDER BY 1;
 ----
+sph_ex_d_agg	0
+sph_ex_d_cd	11
+sph_ex_d_dist	6
+sph_ex_d_min	0
+sph_ex_d_win	5
 sph_ex_k_agg	0
 sph_ex_k_cd	11
 sph_ex_k_dist	6
@@ -1820,22 +1855,22 @@ sph_ex_st_min	0
 sph_ex_st_win	5
 
 statement ok
-INSERT INTO sph_ex VALUES (4, [0.0, 1.0], {'x': 0.0}, 2, 4), (5, ['-0.0'::DOUBLE], {'x': '-0.0'}, 1, 5), (6, [2.0], {'x': 2.0}, 1, 6);
+INSERT INTO sph_ex VALUES (4, [0.0, 1.0], {'x': 0.0}, 2, 4, 0.0), (5, ['-0.0'::DOUBLE], {'x': '-0.0'}, 1, 5, '-0.0'), (6, [2.0], {'x': 2.0}, 1, 6, 2.0);
 
 statement ok
 DELETE FROM sph_ex WHERE id IN (1, 6);
 
 statement ok
-UPDATE sph_ex SET v = v + 10, k = ['-0.0'::DOUBLE, 1.0], st = {'x': '-0.0'} WHERE id IN (3, 4);
+UPDATE sph_ex SET v = v + 10, k = ['-0.0'::DOUBLE, 1.0], st = {'x': '-0.0'}, d = '-0.0' WHERE id IN (3, 4);
 
-foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
 
 foreach dialect postgres trino spark
 
 foreach cascade false true
 
 query I
-SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_)'))
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
 FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true,"force_view_delta_cascade":${cascade}}');
 ----
 true
@@ -1849,12 +1884,12 @@ endloop
 statement ok
 SET openivm_refresh_mode = 'full';
 
-foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
 
 foreach dialect postgres trino spark
 
 query I
-SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_)'))
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
 FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true}');
 ----
 true
@@ -1866,7 +1901,7 @@ endloop
 statement ok
 RESET openivm_refresh_mode;
 
-foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win
+foreach view k_agg k_dist k_min k_cd k_win st_agg st_dist st_min st_cd st_win d_agg d_dist d_min d_cd d_win
 
 statement ok
 PRAGMA refresh('sph_ex_${view}');
@@ -1920,7 +1955,7 @@ SET openivm_refresh_mode = 'full';
 foreach dialect postgres trino spark
 
 query I
-SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_)'))
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
 FROM openivm_compile_with_facts('sph_sel_dist_mv', '{"target_dialect":"${dialect}","compile_only":true}');
 ----
 true
@@ -2015,12 +2050,12 @@ INSERT INTO sph_shared VALUES (1, {'x': '-0.0'}), (2, {'x': 1.0}), (3, {'x': '-0
 
 statement ok
 CREATE MATERIALIZED VIEW sph_shared_mv AS
-    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN substring(CAST(struct_extract(k, 'x') AS VARCHAR), 1, 1) = '-' ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN atan2(CAST(struct_extract(k, 'x') AS DOUBLE), -1) < 0 ELSE false END, false) THEN 1 ELSE NULL END) AS n
     FROM sph_shared GROUP BY k;
 
 statement ok
 CREATE VIEW sph_shared_mv_expected AS
-    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN substring(CAST(struct_extract(k, 'x') AS VARCHAR), 1, 1) = '-' ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN atan2(CAST(struct_extract(k, 'x') AS DOUBLE), -1) < 0 ELSE false END, false) THEN 1 ELSE NULL END) AS n
     FROM sph_shared GROUP BY k;
 
 query I
@@ -2095,7 +2130,7 @@ statement ok
 UPDATE sph_co SET a = NULL, b = ['-0.0'::DOUBLE] WHERE id IN (2, 4);
 
 query I
-SELECT bool_or(regexp_matches(sql, '(?i)group by\s+coalesce\(')) AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_)'))
+SELECT bool_or(regexp_matches(sql, '(?i)group by\s+coalesce\(')) AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_|prefix\()'))
 FROM openivm_compile_with_facts('sph_co_mv', '{"target_dialect":"postgres","compile_only":true}');
 ----
 true
