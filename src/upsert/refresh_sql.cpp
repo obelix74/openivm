@@ -1783,22 +1783,25 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				// (__OPENIVM_LJSEC_PRES_DELTA_<n>__) that refresh no longer resolves.
 				bool lj_ok = !lj_it.empty() && lj_it.size() == lj_ik.size() &&
 				             ljsec.sql.find("__OPENIVM_LJSEC_PRES_DELTA_") == string::npos;
+				unordered_map<string, string> source_replacements;
 				for (size_t lvl = 0; lj_ok && lvl < lj_it.size(); lvl++) {
 					string inner_src = build_ljsec_delta_source(lj_it[lvl], lj_ik[lvl]);
 					if (inner_src.empty()) {
 						lj_ok = false;
 						break;
 					}
-					ljsec.sql =
-					    SqlUtils::ReplaceAllOccurrences(ljsec.sql,
-					                                    string(openivm::LJSEC_INNER_DELTA_PREFIX) + to_string(lvl) +
-					                                        string(openivm::LJSEC_PLACEHOLDER_SUFFIX),
-					                                    inner_src);
+					source_replacements.emplace(string(openivm::LJSEC_INNER_DELTA_PREFIX) + to_string(lvl) +
+					                                openivm::LJSEC_PLACEHOLDER_SUFFIX,
+					                            std::move(inner_src));
 				}
-				unordered_map<string, string> previous_sources;
+				// Scan the stored DuckDB SQL before inserting fragments with target-dialect quoting.
 				ljsec.sql = SqlUtils::RewriteTableReferences(ljsec.sql, [&](const vector<string> &parts) -> string {
 					if (parts.size() != 1) {
 						return "";
+					}
+					auto cached = source_replacements.find(parts[0]);
+					if (cached != source_replacements.end()) {
+						return cached->second;
 					}
 					if (StringUtil::StartsWith(parts[0], openivm::LJSEC_OLD_NATIVE_DELTA_PREFIX)) {
 						auto source = parts[0].substr(string(openivm::LJSEC_OLD_NATIVE_DELTA_PREFIX).size());
@@ -1810,20 +1813,16 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 						return "";
 					}
 					auto source = parts[0].substr(string(openivm::LJSEC_OLD_SOURCE_PREFIX).size());
-					auto cached = previous_sources.find(source);
-					if (cached != previous_sources.end()) {
-						return cached->second;
-					}
 					auto key = ResolveDeltaMetadataKey(metadata, view_name, source, delta_table_names);
 					if (metadata.IsDuckLakeTable(view_name, key)) {
 						auto snapshot = metadata.GetLastSnapshotId(view_name, key);
 						if (snapshot < 0) {
 							throw CatalogException("Missing previous LEFT JOIN snapshot for '%s'", source);
 						}
-						return previous_sources[source] = source + " AT (VERSION => " + to_string(snapshot) + ")";
+						return source_replacements[parts[0]] = source + " AT (VERSION => " + to_string(snapshot) + ")";
 					}
 					auto input = resolve_tracked_source(source);
-					return previous_sources[source] = SqlUtils::BuildPreviousSourceRowsSQL(
+					return source_replacements[parts[0]] = SqlUtils::BuildPreviousSourceRowsSQL(
 					           input.table_sql, input.delta_sql, SqlUtils::DeltaSinceWatermarkSQL(input.last_update));
 				});
 

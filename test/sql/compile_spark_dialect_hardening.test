@@ -149,6 +149,62 @@ SELECT (SELECT count(*) FROM (FROM sph_quote_mv EXCEPT ALL FROM expected)),
 ----
 0	0
 
+# Resolve the grouped LEFT JOIN secondary sources before adding target-dialect literals.
+statement ok
+SET openivm_left_join_merge = true;
+
+statement ok
+CREATE TABLE sph_lj_lhs (k INT, v INT);
+
+statement ok
+CREATE TABLE "sph_lj_rhs's" (k INT, v INT);
+
+statement ok
+INSERT INTO sph_lj_lhs VALUES (1, 10), (2, 20), (NULL, 30);
+
+statement ok
+INSERT INTO "sph_lj_rhs's" VALUES (1, 100);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_quoted_left_mv AS
+    SELECT l.k, COUNT(*) AS n, SUM(r.v) AS right_total
+    FROM sph_lj_lhs l LEFT JOIN "sph_lj_rhs's" r ON l.k = r.k GROUP BY l.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_quoted_left_mv';
+----
+0
+
+statement ok
+INSERT INTO "sph_lj_rhs's" VALUES (2, 200), (2, 210), (NULL, 300);
+
+statement ok
+UPDATE "sph_lj_rhs's" SET v = 220 WHERE k = 2 AND v = 200;
+
+statement ok
+DELETE FROM "sph_lj_rhs's" WHERE k = 1 OR v = 210;
+
+query II
+SELECT count(*) FILTER (WHERE contains(sql, '__OPENIVM_LJSEC_')),
+       count(*) FILTER (WHERE contains(sql, 'WITH __transitions AS')
+                          AND contains(sql, $$'openivm_delta_sph_lj_rhs\'s'$$))
+FROM openivm_compile_with_facts('sph_quoted_left_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+0	1
+
+statement ok
+PRAGMA refresh('sph_quoted_left_mv');
+
+query II
+WITH expected AS (
+    SELECT l.k, COUNT(*) AS n, SUM(r.v) AS right_total
+    FROM sph_lj_lhs l LEFT JOIN "sph_lj_rhs's" r ON l.k = r.k GROUP BY l.k
+)
+SELECT (SELECT count(*) FROM (FROM sph_quoted_left_mv EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM sph_quoted_left_mv));
+----
+0	0
+
 # A data-dependent Spark compile can inline pending keys for a scoped semi/anti input.
 statement ok
 CREATE TABLE sph_scope_lhs (id VARCHAR);
