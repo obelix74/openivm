@@ -374,10 +374,29 @@ static void AddRepairScanGuard(AstNode &node, const string &guard) {
 	}
 }
 
+// Whether SQL binds a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in any dialect's syntax.
+static bool ContainsNestedZeroLambda(const string &sql) {
+	static const string ELEMENT = "openivm_zero_";
+	for (auto position = sql.find(ELEMENT); position != string::npos; position = sql.find(ELEMENT, position + 1)) {
+		auto end = position + ELEMENT.size();
+		while (end < sql.size() && StringUtil::CharacterIsDigit(sql[end])) {
+			end++;
+		}
+		auto rest = sql.substr(end, 3);
+		if (end > position + ELEMENT.size() &&
+		    (StringUtil::StartsWith(rest, ":") || StringUtil::StartsWith(rest, " ->") ||
+		     StringUtil::StartsWith(rest, "->"))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static string RenderStoredViewQueryForDialect(Connection &con, const string &view_query_sql,
                                               const vector<string> &output_names, SqlDialect dialect,
                                               const openivm::TimeTravelPins &time_travel_pins,
-                                              bool infer_spark_case_null_type = false, const string &scan_guard = "") {
+                                              bool infer_spark_case_null_type = false, const string &scan_guard = "",
+                                              bool without_nested_zero_counts = false) {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
 		auto &context = *con.context;
@@ -395,7 +414,7 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 			InferSparkCaseNullType rewriter;
 			rewriter.VisitOperator(plan);
 		}
-		if (!SqlUtils::DialectHasListLambdas(dialect)) {
+		if (dialect != SqlDialect::DUCKDB || without_nested_zero_counts) {
 			vector<string> names;
 			for (auto &name : planner.names) {
 				names.push_back(name.GetIdentifierName());
@@ -883,6 +902,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto view_time_travel_pins =
 	    PrepareViewQuerySources(con, view_name, view_query_sql, delta_sources, view_catalog_name, view_schema_name,
 	                            attached_db_catalog_name, attached_db_schema_name);
+	// Nested zero-sign state is DuckDB-only: only the native program repairs nested keys from it. Every other target
+	// starts from a stored query whose nested zero-sign counts count nothing, so no path can carry their DuckDB-only
+	// list and struct functions into its program (finalize_refresh_sql checks this).
+	auto target_view_query = [&](const string &query) {
+		if (duckdb_target || query.find(openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) == string::npos) {
+			return query;
+		}
+		return RenderStoredViewQueryForDialect(con, query, {}, SqlDialect::DUCKDB, view_time_travel_pins, false, "",
+		                                       /*without_nested_zero_counts=*/true);
+	};
+	view_query_sql = target_view_query(view_query_sql);
 	// Text-only refresh paths still need restoration. Plan-based paths already carry typed snapshots;
 	// DuckDB output uses the unpinned local source query and must not acquire foreign pins.
 	// A direct native refresh executes this program at once, under the mutation gate and in one
@@ -990,6 +1020,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
+		if (!duckdb_target && ContainsNestedZeroLambda(refresh_sql)) {
+			throw InternalException("OpenIVM emitted DuckDB-only nested zero-sign state into a %s program for '%s'",
+			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
+		}
 		if (publish) {
 			refresh_sql = publish_shared_full_refresh(std::move(refresh_sql));
 			refresh_sql += publication_sql;
@@ -1180,8 +1214,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
 		auto aux_rebuild = rebuild_aux_state(source_sql);
-		// The stored query is DuckDB SQL (with list lambdas for nested zero-sign counts); render it for the target.
-		if (!duckdb_target) {
+		if (target_dialect == SqlDialect::SPARK || (!view_time_travel_pins.Empty() && !duckdb_target)) {
 			source_sql = RenderStoredViewQueryForDialect(
 			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins,
 			    /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
@@ -1607,7 +1640,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto render_spark_group_query = [&](const string &query, const vector<string> &names) {
 		return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
-		                                       /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
+		                                       /*infer_spark_case_null_type=*/true);
 	};
 	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
 	                                  bool indexed = false) {
@@ -1631,7 +1664,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		output.indexed = indexed;
 		output.publication_scope = scope_publication ? &retained_publication_scope : nullptr;
-		if (indexed || !duckdb_target) {
+		if (indexed || target_dialect == SqlDialect::SPARK) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		}
 		if (indexed && std::any_of(column_types.begin(), column_types.end(),
@@ -1642,7 +1675,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				}
 			}
 		}
-		if (!duckdb_target) {
+		if (target_dialect == SqlDialect::SPARK) {
 			output.render_query = render_spark_group_query;
 		}
 		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
@@ -1693,8 +1726,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.dialect = target_dialect;
 		options.nonfinite_repair_guard = repair_guard;
 		options.render_repair_query = render_repair_query;
-		if (!duckdb_target) {
-			// The stored query is DuckDB SQL (with list lambdas for nested zero-sign counts); render it for the target.
+		if (target_dialect == SqlDialect::SPARK) {
 			options.render_recompute_query = render_spark_group_query;
 		}
 		return options;
@@ -1718,6 +1750,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		Optimizer optimizer(*planner.binder, planning_context);
 		auto plan = optimizer.Optimize(std::move(planner.plan));
 		con.Rollback();
+		if (!duckdb_target) {
+			NeutralizeNestedZeroCounts(*plan);
+		}
 		return plan;
 	};
 	// A window over a nested top-k: SELECT the partition keys of the rows its input gained or lost, or "" if none.
@@ -2029,22 +2064,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    std::find(column_names.begin(), column_names.end(), string(openivm::COUNT_STAR_COL)) != column_names.end()
 		        ? string(openivm::COUNT_STAR_COL)
 		        : string();
-		std::function<string(const string &)> render_input_expression;
-		vector<string> delta_columns;
-		if (!duckdb_target) {
-			// Expressions over the source delta (e.g. nested zero-sign predicates) are DuckDB SQL; render them.
-			con.context->RunFunctionInTransaction(
-			    [&]() { delta_columns = ReadSemiAntiLeafIdentity(*con.context, source_input.delta_sql).columns; });
-			render_input_expression = [&](const string &expression) {
-				return RenderStoredExpressionForDialect(con, expression, source_input.delta_sql, delta_columns,
-				                                        target_dialect, {});
-			};
-		}
 		upsert_query = CompileCountDistinctIncremental(
 		    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_cols,
 		    aux_meta.group_source_exprs, aux_meta.distinct_col, aux_meta.distinct_expr, aux_meta.output_col,
-		    count_star_col, aux_meta.filter, column_names, column_types, target_dialect, render_input_expression,
-		    internal_catalog_prefix);
+		    count_star_col, aux_meta.filter, column_names, column_types, target_dialect, internal_catalog_prefix);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: COUNT_DISTINCT_INCREMENTAL (%zu group cols, "
 		                    "distinct=%s, out=%s)\n",
 		                    aux_meta.group_cols.size(), aux_meta.distinct_expr.c_str(), aux_meta.output_col.c_str());
@@ -2301,16 +2324,16 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::GROUP_RECOMPUTE: {
 		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
 		GroupRecomputeOutputOptions output;
-		if (!duckdb_target && (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
-		                       affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER ||
-		                       affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF)) {
-			// The stored query is DuckDB SQL (with list lambdas for nested zero-sign counts); render it for the target.
+		if (target_dialect == SqlDialect::SPARK &&
+		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
+		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER ||
+		     affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF)) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}
-		upsert_query =
-		    compile_group_recompute(group_cols, affected_mode, metadata.GetGroupRecomputeAffectedQuery(view_name),
-		                            emit_cascade_delta_for_recompute, output);
+		upsert_query = compile_group_recompute(group_cols, affected_mode,
+		                                       target_view_query(metadata.GetGroupRecomputeAffectedQuery(view_name)),
+		                                       emit_cascade_delta_for_recompute, output);
 		break;
 	}
 	case RefreshType::TOP_K:
@@ -2318,7 +2341,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::FULL_REFRESH: {
 		string full_recompute_query = view_query_sql;
 		auto aux_rebuild = rebuild_aux_state(full_recompute_query);
-		if (!duckdb_target) {
+		if (target_dialect == SqlDialect::SPARK) {
 			full_recompute_query =
 			    RenderStoredViewQueryForDialect(con, full_recompute_query, SqlUtils::WithoutMultiplicity(column_names),
 			                                    target_dialect, view_time_travel_pins);
@@ -2507,9 +2530,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				SqlDialect dialect = target_dialect;
 				if (needs_group_key_collation) {
 					PreserveBinaryCollationsForSerialization(*plan);
-				}
-				if (!SqlUtils::DialectHasListLambdas(dialect)) {
-					NeutralizeNestedZeroCounts(*plan, column_names);
 				}
 				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
 				                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()

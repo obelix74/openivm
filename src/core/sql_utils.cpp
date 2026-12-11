@@ -86,14 +86,9 @@ static bool ReachesFloatingLeaves(const LogicalType &type) {
 	}
 }
 
-bool SqlUtils::DialectHasListLambdas(SqlDialect dialect) {
-	return dialect == SqlDialect::DUCKDB || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE ||
-	       dialect == SqlDialect::TRINO_PRESTO;
-}
-
-// Uses only functions LPTS maps to Spark, Hive and Trino (list_transform, list_contains, struct field access), so
-// the bound predicate and a stored expression rendered for those dialects stay valid there. A zero's sign is the
-// first character of its text, read with substring(), which every target has.
+// Only DuckDB programs evaluate this (nested zero-sign state is DuckDB-only), but its lambda element names
+// (openivm_zero_<depth>) let the refresh compiler refuse to emit it for any other target. A zero's sign is the first
+// character of its text, read with substring().
 static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
 	if (type.IsFloating()) {
 		return "CASE WHEN " + value + " = 0 THEN substring(CAST(" + value + " AS VARCHAR), 1, 1) " +

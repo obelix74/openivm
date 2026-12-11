@@ -193,12 +193,13 @@ string BuildDistinctSelectionCreateSQL(const string &target_table, const Refresh
                                        const string &candidate_table);
 string BuildDistinctAuxStateCreateSQL(const string &target_table, const RefreshMetadata::DistinctAuxMeta &meta,
                                       const string &source_relation, bool replace);
-string CompileCountDistinctIncremental(
-    const string &view_name, const string &aux_table, const string &delta_source, const string &last_update,
-    const vector<string> &group_cols, const vector<string> &group_source_exprs, const string &distinct_col,
-    const string &distinct_expr, const string &output_col, const string &count_star_col, const string &filter_sql,
-    const vector<string> &column_names, const vector<LogicalType> &column_types, SqlDialect dialect,
-    const std::function<string(const string &)> &render_input_expression, const string &catalog_prefix = "");
+string CompileCountDistinctIncremental(const string &view_name, const string &aux_table, const string &delta_source,
+                                       const string &last_update, const vector<string> &group_cols,
+                                       const vector<string> &group_source_exprs, const string &distinct_col,
+                                       const string &distinct_expr, const string &output_col,
+                                       const string &count_star_col, const string &filter_sql,
+                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                       SqlDialect dialect, const string &catalog_prefix = "");
 string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const string &source_relation,
                                            const vector<string> &group_cols, const vector<string> &group_source_exprs,
                                            const string &distinct_col, const string &distinct_expr,

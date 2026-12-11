@@ -1136,11 +1136,13 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			                                        : openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
 			auto key_index =
 			    NumericCast<idx_t>(std::find(column_names.begin(), column_names.end(), key) - column_names.begin());
-			// Render the whole predicate, so other dialects get their own lambda and list syntax.
-			expression = render_input(
-			    "CASE WHEN " +
-			    SqlUtils::NestedSignedZeroSQL(raw_group_input(key), options.column_types.at(key_index), negative) +
-			    " THEN 1 ELSE 0 END");
+			// Nested zero-sign state is DuckDB-only (the native repair reads it); other targets count nothing.
+			expression = options.dialect == SqlDialect::DUCKDB
+			                 ? "CASE WHEN " +
+			                       SqlUtils::NestedSignedZeroSQL(raw_group_input(key),
+			                                                     options.column_types.at(key_index), negative) +
+			                       " THEN 1 ELSE 0 END"
+			                 : "0";
 		} else if (StringUtil::StartsWith(column, openivm::NAN_COUNT_COL_PREFIX)) {
 			expression = "CASE WHEN isnan(" + sum_input + ") THEN 1 ELSE 0 END";
 		} else if (StringUtil::StartsWith(column, openivm::POS_INF_COUNT_COL_PREFIX) ||
@@ -1261,12 +1263,13 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const str
 	       " IS NOT NULL GROUP BY " + group_list;
 }
 
-string CompileCountDistinctIncremental(
-    const string &view_name, const string &aux_table, const string &delta_source, const string &last_update,
-    const vector<string> &group_cols, const vector<string> &group_source_exprs, const string &distinct_col,
-    const string &distinct_expr, const string &output_col, const string &count_star_col, const string &filter_sql,
-    const vector<string> &column_names, const vector<LogicalType> &column_types, SqlDialect dialect,
-    const std::function<string(const string &)> &render_input_expression, const string &catalog_prefix) {
+string CompileCountDistinctIncremental(const string &view_name, const string &aux_table, const string &delta_source,
+                                       const string &last_update, const vector<string> &group_cols,
+                                       const vector<string> &group_source_exprs, const string &distinct_col,
+                                       const string &distinct_expr, const string &output_col,
+                                       const string &count_star_col, const string &filter_sql,
+                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                       SqlDialect dialect, const string &catalog_prefix) {
 	if (group_cols.empty() || group_cols.size() != group_source_exprs.size() || aux_table.empty() ||
 	    delta_source.empty() || last_update.empty() || distinct_col.empty() || distinct_expr.empty() ||
 	    output_col.empty()) {
@@ -1327,16 +1330,11 @@ string CompileCountDistinctIncremental(
 		};
 		add(group_sign_counts, SqlUtils::NegativeZeroSQL(value));
 		if (negative_zero_counts.count(key)) {
-			// The nested predicate needs list lambdas; render it for the target, which spells them its own way. A
-			// target without them never runs the native key repair, so its counts count nothing.
+			// Nested zero-sign state is DuckDB-only (the native repair reads it); other targets count nothing.
 			for (bool negative : {true, false}) {
-				auto predicate = SqlUtils::NestedSignedZeroSQL(value, key_type(key), negative);
-				if (!SqlUtils::DialectHasListLambdas(dialect)) {
-					predicate = "false";
-				} else if (render_input_expression) {
-					predicate = render_input_expression(predicate);
-				}
-				add(negative ? negative_zero_counts : positive_zero_counts, predicate);
+				add(negative ? negative_zero_counts : positive_zero_counts,
+				    dialect == SqlDialect::DUCKDB ? SqlUtils::NestedSignedZeroSQL(value, key_type(key), negative)
+				                                  : "false");
 			}
 		}
 	}

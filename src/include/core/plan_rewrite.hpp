@@ -37,10 +37,10 @@ LogicalAggregate *SpineAggregate(const OutputSpine &spine);
 void VisitSpineAggregateInputs(const OutputSpine &spine, TableIndex aggregate_index,
                                const std::function<void(ColumnBinding, bool)> &visit);
 
-/// For targets without list lambdas, where the nested-key zero-sign fix-up is not emitted: make the hidden nested
-/// zero-sign counts count nothing, so the exported program needs none of their list or struct functions. They are
-/// found by their reserved output names: `root_names` name the plan's outputs (an INSERT root's input), and planned
-/// stored queries carry them as aliases.
+/// Nested zero-sign state is DuckDB-only (only the native program repairs nested keys from it): for any other target,
+/// make the hidden nested zero-sign counts count nothing, so its program needs none of their list or struct functions.
+/// They are found by their reserved output names: `root_names` name the plan's outputs (an INSERT root's input,
+/// defaulting to the target table's columns), and planned stored queries carry them as aliases.
 void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &root_names = {});
 
 /// Keep the first usable projection refresh key whose lineage stays on
