@@ -1477,3 +1477,86 @@ SELECT (SELECT count(*) FROM (FROM on_rp_mv EXCEPT ALL FROM on_rp_expected)),
        (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_child));
 ----
 0	0	0	0
+
+# Star widths are measured on the FROM clause alone, so an aliased COLUMNS(...) star keeps its alias reachable for
+# later select entries, and a shadowed CTE keeps the repeated names apart (k, k_1, k_2).
+statement ok
+CREATE TABLE on_prb (k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO on_prb VALUES (1, 10), (2, 20), (2, 25), (3, 30);
+
+statement ok
+CREATE MATERIALIZED VIEW on_prb_mv_colalias AS SELECT COLUMNS('v') AS x, x + 1 FROM on_prb;
+
+statement ok
+CREATE VIEW on_prb_pv_colalias AS SELECT COLUMNS('v') AS x, x + 1 AS x_1 FROM on_prb;
+
+statement ok
+CREATE MATERIALIZED VIEW on_prb_mv_shadow AS WITH c AS (SELECT k FROM on_prb) (WITH c AS (SELECT k FROM on_prb) SELECT *, k, k + 2 FROM c) UNION ALL SELECT k, k, k + 2 FROM on_prb;
+
+statement ok
+CREATE VIEW on_prb_pv_shadow AS WITH c AS (SELECT k FROM on_prb) (WITH c AS (SELECT k FROM on_prb) SELECT *, k AS k_1, k + 2 AS k_2 FROM c) UNION ALL SELECT k, k, k + 2 FROM on_prb;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_prb_mv_%' ORDER BY view_sql_name;
+----
+on_prb_mv_colalias	2
+on_prb_mv_shadow	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_prb_mv_colalias';
+----
+x | x_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_prb_mv_shadow';
+----
+k | k_1 | k_2
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_prb_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_prb_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_prb_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_prb_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_prb VALUES (4, 40), (2, 21), (5, 50);
+
+statement ok
+UPDATE on_prb SET v = v + 100, k = 4 WHERE v IN (20, 40, 50);
+
+statement ok
+DELETE FROM on_prb WHERE v IN (10, 121, 21);
+
+statement ok
+INSERT INTO on_prb VALUES (1, 11), (1, 11);
+
+statement ok
+PRAGMA refresh('on_prb_mv_colalias');
+
+statement ok
+PRAGMA refresh('on_prb_mv_shadow');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_prb_mv_colalias EXCEPT ALL SELECT * FROM on_prb_pv_colalias)
+    UNION ALL
+    (SELECT * FROM on_prb_pv_colalias EXCEPT ALL SELECT * FROM on_prb_mv_colalias)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_prb_mv_shadow EXCEPT ALL SELECT * FROM on_prb_pv_shadow)
+    UNION ALL
+    (SELECT * FROM on_prb_pv_shadow EXCEPT ALL SELECT * FROM on_prb_mv_shadow)
+);
+----
+0
