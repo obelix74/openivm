@@ -1781,8 +1781,10 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	std::map<string, Node> graph;
 	auto views = SqlUtils::QueryOrThrow(con, "SELECT view_name FROM " + string(openivm::VIEWS_TABLE),
 	                                    "refresh_pipeline: cannot read materialized views: %s");
-	for (idx_t i = 0; i < views->RowCount(); i++) {
-		graph.emplace(views->Collection().GetValue(0, i).ToString(), Node());
+	// Read rows in order: GetValue(column, i) finds row i from the start of the collection each time,
+	// so indexing every row costs quadratic time on large metadata (#358).
+	for (auto &row : views->Collection().Rows()) {
+		graph.emplace(row.GetValue(0).ToString(), Node());
 	}
 	std::set<string> selected;
 	for (auto &target : targets) {
@@ -1808,9 +1810,9 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	        " AND (d.source_schema IS NULL OR p.view_schema IS NULL OR " +
 	        SqlUtils::IdentifierEqualsSQL("d.source_schema", "COALESCE(p.internal_schema, p.view_schema)") + ")",
 	    "refresh_pipeline: cannot read dependencies: %s");
-	for (idx_t i = 0; i < edges->RowCount(); i++) {
-		auto parent = edges->Collection().GetValue(0, i).ToString();
-		auto child = edges->Collection().GetValue(1, i).ToString();
+	for (auto &row : edges->Collection().Rows()) {
+		auto parent = row.GetValue(0).ToString();
+		auto child = row.GetValue(1).ToString();
 		if (graph.find(child) == graph.end()) {
 			throw CatalogException("refresh_pipeline: dependency refers to missing materialized view '%s'", child);
 		}
