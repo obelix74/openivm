@@ -546,6 +546,37 @@ WHERE refresh_type_name = 'FULL_REFRESH'
 1
 
 statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE TABLE marker_distinct_full_input(x DOUBLE, txt VARCHAR);
+
+statement ok
+CREATE MATERIALIZED VIEW marker_distinct_full AS
+SELECT SUM(x) AS total FROM (SELECT DISTINCT x FROM marker_distinct_full_input WHERE txt = 'it''s') d;
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name = 'marker_distinct_full' AND distinct_aux_meta_json IS NOT NULL;
+----
+1
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('marker_distinct_full',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(lower(sql), 'sum(') AND contains(sql, 'openivm_distinct_count_');
+----
+true
+
+statement ok
+RESET openivm_refresh_mode;
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+statement ok
 CREATE TABLE marker_extrema_input(k BIGINT, state BIGINT, n BIGINT);
 
 statement ok
