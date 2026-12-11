@@ -877,7 +877,7 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	string update_ts_sql;
 	if (!caller_transaction) {
 		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + refresh_time_sql + " WHERE " +
-		                RefreshMetadata::ViewKeyPredicate(view_name, "view_name", duckdb) + ";\n";
+		                RefreshMetadata::ViewKeyPredicate(view_name, "view_name", dialect) + ";\n";
 	}
 
 	string delta_cleanup;
@@ -888,14 +888,14 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 		string resolved = metadata.ResolveDeltaQualifiedName(view_name, dt, attached_catalog, attached_schema);
 		if (caller_transaction) {
 			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + refresh_time_sql + " WHERE " +
-			                 RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, duckdb) + ";\n";
+			                 RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, dialect) + ";\n";
 		}
 		// Consumers are keyed by the source; the physical delta may sit in an internal schema.
 		auto source = metadata.GetSourceLocation(view_name, dt, attached_catalog, attached_schema);
 		auto source_schema = source.schema_name.empty() ? string(DEFAULT_SCHEMA) : source.schema_name;
 		delta_cleanup += RefreshMetadata::BuildDeltaCleanupSQL(
 		    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, source.catalog_name,
-		    source.catalog_name.empty() ? string() : source_schema, data_catalog, duckdb);
+		    source.catalog_name.empty() ? string() : source_schema, data_catalog, duckdb, dialect);
 	}
 
 	update_ts_sql += ducklake_checkpoints;

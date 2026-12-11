@@ -146,9 +146,10 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	// Reusable programs must still check when they execute.
 	string consumer_filter;
 	if (!ducklake && !direct_native_refresh) {
-		consumer_filter =
-		    " WHERE EXISTS (" +
-		    RefreshMetadata::BuildDeltaConsumersSQL(delta, delta_name, metadata_table, delta_metadata_tables) + ")";
+		consumer_filter = " WHERE EXISTS (" +
+		                  RefreshMetadata::BuildDeltaConsumersSQL(delta, delta_name, metadata_table,
+		                                                          delta_metadata_tables, "", "", dialect) +
+		                  ")";
 	}
 	const bool shared_storage = !previous_rows.empty();
 	D_ASSERT(!shared_storage || (scope_columns.empty() && appended_rows.empty()));
@@ -183,7 +184,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 			       ") published_rows" + consumer_filter + ";\n";
 			sql +=
 			    RefreshMetadata::BuildDeltaCleanupSQL(delta, delta_name, metadata_table, nullptr, delta_metadata_tables,
-			                                          "", "", "", dialect == SqlDialect::DUCKDB);
+			                                          "", "", "", dialect == SqlDialect::DUCKDB, dialect);
 		}
 		OPENIVM_DEBUG_PRINT("[PUBLISH] Appending visible projection delta for %s\n", view_name.c_str());
 		return sql + clear_delta;
@@ -316,7 +317,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	}
 	if (write_delta) {
 		sql += RefreshMetadata::BuildDeltaCleanupSQL(delta, delta_name, metadata_table, nullptr, delta_metadata_tables,
-		                                             "", "", "", dialect == SqlDialect::DUCKDB);
+		                                             "", "", "", dialect == SqlDialect::DUCKDB, dialect);
 	}
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Compiled visible-row publication for %s\n", view_name.c_str());
 	return sql + clear_delta;

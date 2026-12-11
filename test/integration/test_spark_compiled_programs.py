@@ -19,7 +19,9 @@ GENERAL, UNCHANGED = "GENERAL", "UNCHANGED"
 
 
 def run_duckdb(binary: Path, database: Path, sql: str, json_mode: bool = False) -> str:
-    args = [str(binary), str(database), "-bail"] + (["-json"] if json_mode else ["-csv", "-noheader"])
+    # DuckDB replay stores both Spark watermarks and captured deltas as UTC timestamps without a time zone.
+    args = [str(binary), str(database), "-bail", "-cmd", "SET TimeZone = 'UTC';"]
+    args += ["-json"] if json_mode else ["-csv", "-noheader"]
     result = subprocess.run(args, input=sql, text=True, capture_output=True, check=False)
     if result.returncode != 0 or "Error" in result.stderr:
         raise RuntimeError(f"DuckDB failed:\n{result.stdout}\n{result.stderr}")

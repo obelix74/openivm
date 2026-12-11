@@ -31,6 +31,8 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/peg/keyword_helper/duckdb_keyword_helper.hpp"
+#include "duckdb/parser/peg/tokenizer/highlight_tokenizer.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "lpts_sql_scanner.hpp"
 
@@ -884,20 +886,43 @@ unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 	return unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 }
 
-vector<string> SqlUtils::SplitSQLStatements(const string &sql) {
+namespace {
+
+class SQLDialectTokenizer : public Tokenizer {
+public:
+	explicit SQLDialectTokenizer(SqlDialect dialect) : Tokenizer(DuckDBKeywordHelper::Instance()), dialect(dialect) {
+	}
+
+protected:
+	bool BackslashEscapesStringLiterals() const override {
+		return DialectUsesBackslashStringEscapes(dialect);
+	}
+
+private:
+	SqlDialect dialect;
+};
+
+} // namespace
+
+vector<MatcherToken> SqlUtils::TokenizeSQL(const string &sql, SqlDialect dialect) {
+	HighlightTokenizerBehavior behavior(sql);
+	SQLDialectTokenizer(dialect).TokenizeInput(behavior);
+	behavior.tokens.pop_back(); // End of input.
+	return std::move(behavior.tokens);
+}
+
+vector<string> SqlUtils::SplitSQLStatements(const string &sql, SqlDialect dialect) {
 	vector<string> statements;
 	idx_t start = 0;
-	// Match DuckDB's own statement splitting, including dollar-quoted strings
-	// and nested comments, rather than maintaining a second SQL lexer.
-	for (auto &token : Parser::Tokenize(sql)) {
-		if (token.type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR || sql[token.start] != ';') {
+	for (auto &token : TokenizeSQL(sql, dialect)) {
+		if (token.type != TokenType::TERMINATOR) {
 			continue;
 		}
-		auto statement = TrimSQLFragment(sql.substr(start, token.start - start));
+		auto statement = TrimSQLFragment(sql.substr(start, token.offset - start));
 		if (!statement.empty()) {
 			statements.push_back(std::move(statement));
 		}
-		start = token.start + 1;
+		start = token.offset + 1;
 	}
 	auto statement = TrimSQLFragment(sql.substr(start));
 	if (!statement.empty()) {

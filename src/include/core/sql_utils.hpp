@@ -19,6 +19,7 @@ namespace duckdb {
 class BaseTableRef;
 class SelectStatement;
 class TableCatalogEntry;
+struct MatcherToken;
 
 struct SessionLocation {
 	string catalog;
@@ -82,7 +83,8 @@ public:
 	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING
 	// and QUALIFY of a SELECT, then the node's modifiers.
 	static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback);
-	static vector<string> SplitSQLStatements(const string &sql);
+	static vector<MatcherToken> TokenizeSQL(const string &sql, SqlDialect dialect);
+	static vector<string> SplitSQLStatements(const string &sql, SqlDialect dialect = SqlDialect::DUCKDB);
 	static string SQLStatementPreview(const string &statement);
 	static string DeltaName(const string &name);
 	static string LastIdentifierPart(string name);
