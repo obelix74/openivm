@@ -1337,8 +1337,13 @@ static void BindQueryOrThrow(Connection &con, const string &query, const string 
 			if (parser.statements.size() != 1) {
 				throw ParserException("expected one statement, found %llu", parser.statements.size());
 			}
+			PreparedStatement::VerifyParameters(identifier_map_t<BoundParameterData> {},
+			                                    parser.statements[0]->named_param_map, &context);
 			Planner planner(context);
 			planner.CreatePlan(std::move(parser.statements[0]));
+			if (!planner.plan || !planner.properties.bound_all_parameters) {
+				throw BinderException("could not bind all query parameters");
+			}
 		});
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
@@ -1352,7 +1357,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 	SqlUtils::CopyDefaultCollation(context, *con.context);
-	// The pipeline preflight binds each stored query with EXPLAIN on this connection.
+	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);
 	// Hooks run through this helper connection while the caller owns the
 	// database-wide mutation gate. Give tracked DML in the hook the same logical
