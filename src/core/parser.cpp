@@ -606,6 +606,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Plan the raw SELECT query separately for IVM plan rewrite + LPTS conversion
 	vector<string> output_names;
 	vector<LogicalType> output_types;
+	vector<Identifier> fallback_output_names;
 	vector<string> original_output_names;
 	vector<LogicalType> original_output_types;
 	vector<string> public_output_names; // the user-facing view's names for the visible outputs (#313)
@@ -804,6 +805,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			OPENIVM_DEBUG_PRINT("[CREATE MV] LPTS can't round-trip this construct — "
 			                    "using original SQL: %s\n",
 			                    view_query.c_str());
+		}
+		if (lpts_fallback) {
+			fallback_output_names = std::move(select_planner.names);
 		}
 		add_create_profile_step("create_compile_lpts", lpts_start,
 		                        "fallback=" + string(lpts_fallback ? "true" : "false") +
@@ -1445,6 +1449,18 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Stored order ordinal for %s\n", view_name.c_str());
 	}
 	auto aggregate_columns = std::move(view_model.group_columns);
+	if (refresh_type == RefreshType::GROUP_RECOMPUTE && !fallback_output_names.empty()) {
+		// The original query supplies the physical column names when LPTS could not render the plan.
+		auto names = BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
+		const auto visible_end =
+		    output_names.begin() + static_cast<vector<string>::difference_type>(visible_output_count);
+		for (auto &key : aggregate_columns) {
+			auto output = std::find(output_names.begin(), visible_end, key);
+			if (output != visible_end) {
+				key = names[output - output_names.begin()].GetIdentifierName();
+			}
+		}
+	}
 	auto aggregate_types = std::move(view_model.aggregate_types);
 	auto window_partition_columns = std::move(view_model.window_partition_columns);
 	auto window_order_columns = std::move(view_model.window_order_columns);

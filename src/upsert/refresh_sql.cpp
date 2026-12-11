@@ -1420,6 +1420,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			column_types.erase(column_types.begin() + offset);
 		}
 	}
+	if (dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE &&
+	    std::any_of(group_cols.begin(), group_cols.end(), [&](const string &key) {
+		    return std::find(column_names.begin(), column_names.end(), key) == column_names.end();
+	    })) {
+		// Legacy metadata sanitized the bound names before CTAS deduplicated the physical names.
+		vector<string> prepared;
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(SqlUtils::BuiltinParserOptions(*con.context));
+			parser.ParseQuery(view_query_sql);
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			prepared = PrepareOutputNames(nullptr, IdentifiersToStrings(planner.names));
+		});
+		for (auto &key : group_cols) {
+			auto alias = std::find(prepared.begin(), prepared.end(), key);
+			if (alias != prepared.end() && idx_t(alias - prepared.begin()) < column_names.size()) {
+				key = column_names[alias - prepared.begin()];
+			}
+		}
+	}
 	auto restore_collations = [&](const vector<string> &names, vector<LogicalType> &types) {
 		for (idx_t i = 0; i < names.size(); i++) {
 			auto match = collated_data_types.find(names[i]);
@@ -2262,7 +2282,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		GroupRecomputeOutputOptions output;
 		if (target_dialect == SqlDialect::SPARK &&
 		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
-		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
+		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER ||
+		     affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF)) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}
