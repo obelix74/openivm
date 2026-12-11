@@ -1440,9 +1440,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	if (refresh_type == RefreshType::GROUP_RECOMPUTE && !fallback_output_names.empty()) {
 		// The original query supplies the physical column names when LPTS could not render the plan.
 		auto names = BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
+		const auto visible_end =
+		    output_names.begin() + static_cast<vector<string>::difference_type>(visible_output_count);
 		for (auto &key : aggregate_columns) {
-			auto output = std::find(output_names.begin(), output_names.begin() + visible_output_count, key);
-			if (output != output_names.begin() + visible_output_count) {
+			auto output = std::find(output_names.begin(), visible_end, key);
+			if (output != visible_end) {
 				key = names[output - output_names.begin()].GetIdentifierName();
 			}
 		}
