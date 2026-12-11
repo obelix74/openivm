@@ -547,6 +547,18 @@ WHERE refresh_type_name = 'FULL_REFRESH'
 1
 
 statement ok
+CREATE MATERIALIZED VIEW marker_derived_string AS
+SELECT CASE WHEN COUNT(*) > 0 THEN 'it''s ready' ELSE '' END AS state FROM marker_source;
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_derived_string',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'SIMPLE_AGGREGATE' AND starts_with(ltrim(lower(sql)), 'update ')
+    AND contains(sql, '/*openivm:spark-literal*/' || chr(39) || 'it' || chr(92) || chr(39) || 's ready' || chr(39));
+----
+1
+
+statement ok
 SET openivm_distinct_aux_state = true;
 
 statement ok

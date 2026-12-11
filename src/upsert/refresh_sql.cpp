@@ -343,7 +343,7 @@ static string RenderStoredExpressionForDialect(Connection &con, const string &ex
 		});
 		rendered = renderer.ExpressionToAliasedString(*projection.expressions[0]);
 	});
-	return rendered;
+	return MarkSparkBridgeLiterals(*con.context, dialect, std::move(rendered));
 }
 
 class InferSparkCaseNullType : public LogicalOperatorVisitor {
