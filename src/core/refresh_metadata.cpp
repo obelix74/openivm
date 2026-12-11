@@ -1793,15 +1793,16 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 	}
 	// Read the same source metadata used by single-view cascades, not the optional matcher edges.
 	// A child reads the parent's internal tables, which may live in the parent's internal schema.
+	// Each parent's four internal table names are listed first so the join is on equality: an OR of
+	// the four conditions can't be hashed, and compares every view with every source row (#358).
 	auto edges = SqlUtils::QueryOrThrow(
 	    con,
-	    "SELECT DISTINCT p.view_name, d.view_name FROM " + string(openivm::VIEWS_TABLE) + " p JOIN " +
-	        string(openivm::DELTA_TABLES_TABLE) + " d ON (d.table_name = '" + string(openivm::DELTA_PREFIX) +
-	        "' || p.view_name OR d.table_name = '" + string(openivm::DATA_TABLE_PREFIX) +
-	        "' || p.view_name OR d.table_name = '" + string(openivm::VISIBLE_TABLE_PREFIX) +
-	        "' || p.view_name OR d.table_name = '" + string(openivm::DELTA_PREFIX) +
-	        string(openivm::VISIBLE_TABLE_PREFIX) +
-	        "' || p.view_name)"
+	    "SELECT DISTINCT p.view_name, d.view_name FROM (SELECT *, unnest(['" + string(openivm::DELTA_PREFIX) +
+	        "' || view_name, '" + string(openivm::DATA_TABLE_PREFIX) + "' || view_name, '" +
+	        string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name, '" + string(openivm::DELTA_PREFIX) +
+	        string(openivm::VISIBLE_TABLE_PREFIX) + "' || view_name]) AS openivm_owned_table FROM " +
+	        string(openivm::VIEWS_TABLE) + ") p JOIN " + string(openivm::DELTA_TABLES_TABLE) +
+	        " d ON d.table_name = p.openivm_owned_table"
 	        " AND (d.source_catalog IS NULL OR p.view_catalog IS NULL OR " +
 	        SqlUtils::IdentifierEqualsSQL("d.source_catalog", "p.view_catalog") + ")" +
 	        " AND (d.source_schema IS NULL OR p.view_schema IS NULL OR " +
