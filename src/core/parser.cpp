@@ -610,7 +610,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<string> original_output_names;
 	vector<LogicalType> original_output_types;
 	vector<string> public_output_names; // the user-facing view's names for the visible outputs (#313)
-	vector<string> fallback_output_names;
 	vector<LogicalType> fallback_output_types;
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
@@ -683,9 +682,6 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
 		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
-		// A view stored from the original SQL holds DuckDB's own (deduplicated) output names.
-		fallback_output_names = IdentifiersToStrings(
-		    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
 		fallback_output_types = select_planner.types;
 		if (target_is_ducklake || !top_k_order_suffix.empty() ||
 		    (window_reads_top_k && !post_rewrite_facts.ducklake_table_info.empty())) {
@@ -1449,9 +1445,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		OPENIVM_DEBUG_PRINT("[CREATE MV] Stored order ordinal for %s\n", view_name.c_str());
 	}
 	auto aggregate_columns = std::move(view_model.group_columns);
+	// The original query supplies the physical column names when LPTS could not render the plan: DuckDB's own
+	// deduplicated labels.
+	auto fallback_column_names =
+	    BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
 	if (refresh_type == RefreshType::GROUP_RECOMPUTE && !fallback_output_names.empty()) {
-		// The original query supplies the physical column names when LPTS could not render the plan.
-		auto names = BindContext::AliasColumnNames(Identifier("openivm_initial"), fallback_output_names, {});
+		auto &names = fallback_column_names;
 		const auto visible_end =
 		    output_names.begin() + static_cast<vector<string>::difference_type>(visible_output_count);
 		for (auto &key : aggregate_columns) {
@@ -1477,8 +1476,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// Original-SQL storage (LPTS fallback) holds the query's own names, not the sanitized ones; a replacement
 	// publishes and remaps against those real columns.
 	const bool fallback_output_layout = lpts_fallback && !use_original_output_layout && !view_model.HasSemiAntiAux();
+	const auto fallback_physical_names = IdentifiersToStrings(fallback_column_names);
 	const auto &physical_output_names = use_original_output_layout ? original_output_names
-	                                    : fallback_output_layout   ? fallback_output_names
+	                                    : fallback_output_layout   ? fallback_physical_names
 	                                                               : output_names;
 	const auto &physical_output_types = use_original_output_layout ? original_output_types
 	                                    : fallback_output_layout   ? fallback_output_types

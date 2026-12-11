@@ -2143,3 +2143,83 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# A positional reference passes its column through, and a set operation with modifiers takes the labels DuckDB
+# deduplicates when it wraps the operation ((v + 1), (v + 1)_1).
+statement ok
+CREATE TABLE on_pr ("a,b" INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO on_pr VALUES (1, 2), (3, 4), (3, 4), (5, -1);
+
+statement ok
+CREATE MATERIALIZED VIEW on_pr_mv_positional AS SELECT #1, v + 1 FROM on_pr;
+
+statement ok
+CREATE VIEW on_pr_pv_positional AS SELECT #1, v + 1 AS v_1 FROM on_pr;
+
+statement ok
+CREATE MATERIALIZED VIEW on_pr_mv_setopmodifier AS SELECT v + 1, v + 1 FROM on_pr UNION ALL SELECT v, v FROM on_pr ORDER BY "(v + 1)" IS NULL;
+
+statement ok
+CREATE VIEW on_pr_pv_setopmodifier AS SELECT v + 1 AS v_1, v + 1 AS v_1_1 FROM on_pr UNION ALL SELECT v, v FROM on_pr;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_pr_mv_%' ORDER BY view_sql_name;
+----
+on_pr_mv_positional	2
+on_pr_mv_setopmodifier	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_pr_mv_positional';
+----
+a,b | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_pr_mv_setopmodifier';
+----
+v_1 | v_1_1
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_pr_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_pr_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_pr_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_pr_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_pr VALUES (7, 8), (3, 4), (9, 0);
+
+statement ok
+UPDATE on_pr SET v = v + 10, "a,b" = "a,b" - 3 WHERE v IN (4, 8);
+
+statement ok
+DELETE FROM on_pr WHERE "a,b" IN (1, 0) OR v = 0;
+
+statement ok
+PRAGMA refresh('on_pr_mv_positional');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_pr_mv_positional EXCEPT ALL SELECT * FROM on_pr_pv_positional)
+    UNION ALL
+    (SELECT * FROM on_pr_pv_positional EXCEPT ALL SELECT * FROM on_pr_mv_positional)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_pr_mv_setopmodifier');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_pr_mv_setopmodifier EXCEPT ALL SELECT * FROM on_pr_pv_setopmodifier)
+    UNION ALL
+    (SELECT * FROM on_pr_pv_setopmodifier EXCEPT ALL SELECT * FROM on_pr_mv_setopmodifier)
+);
+----
+0

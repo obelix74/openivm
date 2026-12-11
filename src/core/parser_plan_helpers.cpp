@@ -5746,11 +5746,11 @@ public:
 			described = child && Describe(*child, outputs);
 		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			auto &set_operation = node.Cast<SetOperationNode>();
-			if (set_operation.setop_type != SetOperationType::UNION_BY_NAME) {
-				described = !set_operation.children.empty() && Describe(*set_operation.children[0], outputs);
-			} else {
-				described = DescribeUnionByName(set_operation, outputs);
-			}
+			bool by_name = set_operation.setop_type == SetOperationType::UNION_BY_NAME;
+			described = by_name ? DescribeUnionByName(set_operation, outputs)
+			                    : !set_operation.children.empty() && Describe(*set_operation.children[0], outputs);
+			scopes.pop_back();
+			return described && TakeBoundNames(node, by_name, outputs);
 		}
 		scopes.pop_back();
 		return described;
@@ -5760,8 +5760,8 @@ private:
 	// Binds the SELECT as written and again with each entry DuckDB names after its text tagged by its position
 	// (`openivm_derived_output:<i>`). Tagged outputs are derived; every other output must keep its name, so the two
 	// binds line up output by output. Result modifiers are dropped from the tagged copy: they never change output
-	// names or widths. Entries that expand the select list stay untagged, since DuckDB names their outputs after the
-	// source columns or the entry's alias.
+	// names or widths. Column references (`v`, `#1`) and entries that expand the select list stay untagged, since
+	// DuckDB names their outputs after the source columns or the entry's alias.
 	bool DescribeSelect(const SelectNode &select, vector<OutputProvenance> &outputs) {
 		auto names = BindNames(select.Copy());
 		auto tagged = select.Copy();
@@ -5769,8 +5769,9 @@ private:
 		auto &select_list = tagged->Cast<SelectNode>().select_list;
 		for (idx_t i = 0; i < select_list.size(); i++) {
 			auto &expression = select_list[i];
-			if (!expression->HasAlias() && expression->GetExpressionClass() != ExpressionClass::COLUMN_REF &&
-			    !ExpandsSelectList(*expression)) {
+			auto expression_class = expression->GetExpressionClass();
+			if (!expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF &&
+			    expression_class != ExpressionClass::POSITIONAL_REFERENCE && !ExpandsSelectList(*expression)) {
 				expression->SetAlias(Identifier(DERIVED_OUTPUT_MARKER + to_string(i)));
 			}
 		}
@@ -5784,6 +5785,23 @@ private:
 				return false;
 			}
 			outputs.push_back({names[i], derived});
+		}
+		return true;
+	}
+
+	// Takes a set operation's names from DuckDB itself, which can relabel them (a set operation with modifiers is
+	// wrapped in a subquery that deduplicates its labels). Positional outputs line up by position; merged BY NAME
+	// outputs must also keep their names.
+	bool TakeBoundNames(const QueryNode &node, bool by_name, vector<OutputProvenance> &outputs) {
+		auto names = BindNames(node.Copy());
+		if (names.size() != outputs.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (by_name && !StringUtil::CIEquals(names[i], outputs[i].name)) {
+				return false;
+			}
+			outputs[i].name = names[i];
 		}
 		return true;
 	}
