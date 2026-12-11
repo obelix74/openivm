@@ -999,22 +999,25 @@ string RefreshMetadata::SourceTableName(const string &key, const string &catalog
 	return SqlUtils::ParseQualifiedIdentifier(key).back();
 }
 
-string RefreshMetadata::SourcePredicate(const string &table, const string &catalog, const string &schema) {
-	return SourcePredicate(table, catalog, schema, catalog, schema);
+string RefreshMetadata::SourcePredicate(const string &table, const string &catalog, const string &schema,
+                                        SqlDialect dialect) {
+	return SourcePredicate(table, catalog, schema, catalog, schema, dialect);
 }
 
 string RefreshMetadata::SourcePredicate(const string &table, const string &catalog, const string &schema,
-                                        const string &legacy_catalog, const string &legacy_schema) {
+                                        const string &legacy_catalog, const string &legacy_schema, SqlDialect dialect) {
 	auto name = SourceTableName(table, catalog, schema);
 	// Match both legacy bare keys and qualified keys with catalog identifier rules.
-	return "(" + SqlUtils::IdentifierEqualsSQL("table_name", Value(name).ToSQLString()) + " OR " +
-	       SqlUtils::IdentifierEqualsSQL("table_name", Value(SqlUtils::FullName(catalog, schema, name)).ToSQLString()) +
+	return "(" + SqlUtils::IdentifierEqualsSQL("table_name", DialectQuoteString(name, dialect)) + " OR " +
+	       SqlUtils::IdentifierEqualsSQL("table_name",
+	                                     DialectQuoteString(SqlUtils::FullName(catalog, schema, name), dialect)) +
 	       ") AND " +
-	       SqlUtils::IdentifierEqualsSQL("COALESCE(source_catalog, " + Value(legacy_catalog).ToSQLString() + ")",
-	                                     Value(catalog).ToSQLString()) +
+	       SqlUtils::IdentifierEqualsSQL("COALESCE(source_catalog, " + DialectQuoteString(legacy_catalog, dialect) +
+	                                         ")",
+	                                     DialectQuoteString(catalog, dialect)) +
 	       " AND " +
-	       SqlUtils::IdentifierEqualsSQL("COALESCE(source_schema, " + Value(legacy_schema).ToSQLString() + ")",
-	                                     Value(schema).ToSQLString());
+	       SqlUtils::IdentifierEqualsSQL("COALESCE(source_schema, " + DialectQuoteString(legacy_schema, dialect) + ")",
+	                                     DialectQuoteString(schema, dialect));
 }
 
 string RefreshMetadata::InternalSourceDeltaName(const string &source_schema, const string &table) {
@@ -2109,16 +2112,17 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 string RefreshMetadata::BuildDeltaConsumersSQL(const string &target, const string &metadata_key,
                                                const string &delta_metadata_table,
                                                const vector<string> &delta_metadata_tables,
-                                               const string &source_catalog, const string &source_schema) {
+                                               const string &source_catalog, const string &source_schema,
+                                               SqlDialect dialect) {
 	string qtarget = target.find('.') == string::npos ? SqlUtils::QuoteIdentifier(target) : target;
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
-	auto consumers = "SELECT last_update FROM " + metadata_table + " WHERE table_name = '" +
-	                 SqlUtils::EscapeValue(metadata_key) + "'";
+	auto consumers = "SELECT last_update FROM " + metadata_table +
+	                 " WHERE table_name = " + DialectQuoteString(metadata_key, dialect);
 	auto parts = SqlUtils::ParseQualifiedIdentifier(qtarget);
 	if (parts.size() == 3) {
 		// Consumers are keyed by the source, which an internal-schema delta does not reveal.
-		auto predicate = source_catalog.empty() ? SourcePredicate(parts[2], parts[0], parts[1])
-		                                        : SourcePredicate(metadata_key, source_catalog, source_schema);
+		auto predicate = source_catalog.empty() ? SourcePredicate(parts[2], parts[0], parts[1], dialect)
+		                                        : SourcePredicate(metadata_key, source_catalog, source_schema, dialect);
 		consumers = "SELECT last_update FROM " + metadata_table + " WHERE " + predicate;
 		for (auto &other : delta_metadata_tables) {
 			if (!StringUtil::CIEquals(other, metadata_table)) {
@@ -2133,10 +2137,10 @@ string RefreshMetadata::BuildDeltaCleanupSQL(const string &target, const string 
                                              const string &delta_metadata_table, vector<string> *deferred_cleanup,
                                              const vector<string> &delta_metadata_tables, const string &source_catalog,
                                              const string &source_schema, const string &data_catalog,
-                                             bool join_consumers) {
+                                             bool join_consumers, SqlDialect dialect) {
 	string qtarget = target.find('.') == string::npos ? SqlUtils::QuoteIdentifier(target) : target;
 	auto consumers = BuildDeltaConsumersSQL(qtarget, metadata_key, delta_metadata_table, delta_metadata_tables,
-	                                        source_catalog, source_schema);
+	                                        source_catalog, source_schema, dialect);
 	// Rows no consumer still needs: all of them without consumers, else those before the minimum watermark.
 	auto sql =
 	    join_consumers
@@ -2303,23 +2307,25 @@ string RefreshMetadata::BuildDuckLakeTableIdAtSQL(const string &catalog_name, co
 	return BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, snapshot_expr, "t.table_id");
 }
 
-string RefreshMetadata::ViewKeyPredicate(const string &view_name, const string &column, bool duckdb) {
-	return column + (duckdb ? " COLLATE \"binary\"" : "") + " = " + Value(view_name).ToSQLString();
+string RefreshMetadata::ViewKeyPredicate(const string &view_name, const string &column, SqlDialect dialect) {
+	return column + (dialect == SqlDialect::DUCKDB ? " COLLATE \"binary\"" : "") + " = " +
+	       DialectQuoteString(view_name, dialect);
 }
 
-string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb) {
-	return ViewKeyPredicate(view_name, "view_name", duckdb) + " AND table_name" +
-	       (duckdb ? " COLLATE \"binary\"" : "") + " = " + Value(table_name).ToSQLString();
+string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const string &table_name, SqlDialect dialect) {
+	return ViewKeyPredicate(view_name, "view_name", dialect) + " AND table_name" +
+	       (dialect == SqlDialect::DUCKDB ? " COLLATE \"binary\"" : "") + " = " +
+	       DialectQuoteString(table_name, dialect);
 }
 
 string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
                                                         const string &snapshot_expr, const string &delta_metadata_table,
-                                                        const string &source_table_id_expr, bool duckdb) {
+                                                        const string &source_table_id_expr, SqlDialect dialect) {
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
 	string identity_assignment = source_table_id_expr.empty() ? "" : ", source_table_id = " + source_table_id_expr;
 	return "UPDATE " + metadata_table + " SET last_snapshot_id = " + snapshot_expr + identity_assignment +
 	       ", last_update = " + string(openivm::UTC_NOW_SQL) + ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) +
-	       " WHERE " + DeltaSourceKeyPredicate(view_name, table_name, duckdb) + ";\n";
+	       " WHERE " + DeltaSourceKeyPredicate(view_name, table_name, dialect) + ";\n";
 }
 
 void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name,

@@ -5,6 +5,7 @@
 #include "core/metadata_location.hpp"
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
+#include "sql_dialect.hpp"
 
 #include <atomic>
 #include "core/openivm_constants.hpp"
@@ -162,10 +163,12 @@ public:
 	static vector<MetadataLocation> MetadataLocations(Connection &con);
 	// Accept both legacy short keys and qualified keys for sources with colliding names.
 	static string SourceTableName(const string &key, const string &catalog, const string &schema);
-	static string SourcePredicate(const string &table, const string &catalog, const string &schema);
+	static string SourcePredicate(const string &table, const string &catalog, const string &schema,
+	                              SqlDialect dialect = SqlDialect::DUCKDB);
 	// Interpret NULL source locations relative to the registry that stores the row.
 	static string SourcePredicate(const string &table, const string &catalog, const string &schema,
-	                              const string &legacy_catalog, const string &legacy_schema);
+	                              const string &legacy_catalog, const string &legacy_schema,
+	                              SqlDialect dialect = SqlDialect::DUCKDB);
 	// Rows owned by a physical source table. DuckLake rows store the source name itself;
 	// native rows store the source's delta-table name.
 	static string SourceOwnerPredicate(const string &table, const string &catalog, const string &schema, bool ducklake,
@@ -299,7 +302,8 @@ public:
 	static string BuildDeltaConsumersSQL(const string &target, const string &metadata_key,
 	                                     const string &delta_metadata_table = "",
 	                                     const vector<string> &delta_metadata_tables = {},
-	                                     const string &source_catalog = "", const string &source_schema = "");
+	                                     const string &source_catalog = "", const string &source_schema = "",
+	                                     SqlDialect dialect = SqlDialect::DUCKDB);
 
 	// Build SQL to delete old delta rows that all dependent views have already consumed.
 	// Execute after advancing the refreshing consumer's watermark, or defer until commit
@@ -315,7 +319,8 @@ public:
 	                                   vector<string> *deferred_cleanup = nullptr,
 	                                   const vector<string> &delta_metadata_tables = {},
 	                                   const string &source_catalog = "", const string &source_schema = "",
-	                                   const string &data_catalog = "", bool join_consumers = false);
+	                                   const string &data_catalog = "", bool join_consumers = false,
+	                                   SqlDialect dialect = SqlDialect::DUCKDB);
 
 	// Get GROUP BY column names for a view. Returns empty vector if not stored.
 	static string SerializeViewList(const vector<string> &values);
@@ -391,11 +396,14 @@ public:
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
 	//! The stored keys are already canonical. Application collation must not alias metadata rows.
-	static string ViewKeyPredicate(const string &view_name, const string &column = "view_name", bool duckdb = true);
-	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb = true);
+	static string ViewKeyPredicate(const string &view_name, const string &column = "view_name",
+	                               SqlDialect dialect = SqlDialect::DUCKDB);
+	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name,
+	                                      SqlDialect dialect = SqlDialect::DUCKDB);
 	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
 	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
-	                                              const string &source_table_id_expr = "", bool duckdb = true);
+	                                              const string &source_table_id_expr = "",
+	                                              SqlDialect dialect = SqlDialect::DUCKDB);
 	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id,
 	                                   int64_t source_table_id = -1);
 

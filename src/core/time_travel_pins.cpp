@@ -288,7 +288,12 @@ string TimeTravelPins::RestoreIntoSql(const string &sql, SqlDialect dialect) con
 		char c = sql[i];
 		idx_t end;
 		// Quoted identifiers must reach relation matching below; only literals/comments are skipped.
-		if (c != '"' && TryReadSkippableSqlSpan(sql, i, end)) {
+		if (c == '\'') {
+			end = DialectSkipQuotedToken(sql, i, dialect);
+		} else if (c == '"' || !TryReadSkippableSqlSpan(sql, i, end)) {
+			end = i;
+		}
+		if (end > i) {
 			result.append(sql, i, end - i);
 			i = end;
 			if (c == '\'') {
