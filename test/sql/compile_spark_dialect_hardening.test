@@ -1460,6 +1460,78 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv EXCEPT ALL SELE
 ----
 0
 
+# MIN/MAX recomputes affected groups from the stored query, which every non-DuckDB target renders in its own SQL; a
+# target without list lambdas counts nothing for the nested zero signs.
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_min AS SELECT k, MIN(v) AS m FROM sph_dk GROUP BY k;
+
+statement ok
+CREATE VIEW sph_dk_min_expected AS SELECT k, MIN(v) AS m FROM sph_dk GROUP BY k;
+
+# COUNT(DISTINCT) aux state renders its nested zero-sign counts for the target; the key repair stays native.
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_cd AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_dk_cd_expected AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_dk_min', 'sph_dk_cd') ORDER BY 1;
+----
+sph_dk_cd	11
+sph_dk_min	0
+
+statement ok
+INSERT INTO sph_dk VALUES (7, ['-0.0'::DOUBLE], 7), (8, [0.0, 1.0], 3), (9, [9.0], 9);
+
+statement ok
+DELETE FROM sph_dk WHERE id IN (4, 9);
+
+statement ok
+UPDATE sph_dk SET v = 1 WHERE id = 2;
+
+foreach view min cd
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%array_contains(transform(%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|lambda |signbit)')
+FROM openivm_compile_with_facts('sph_dk_{view}', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%contains(transform(%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|lambda |signbit)')
+FROM openivm_compile_with_facts('sph_dk_{view}', '{"target_dialect":"trino","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|transform|list_|contains|lambda |signbit|->)')
+FROM openivm_compile_with_facts('sph_dk_{view}', '{"target_dialect":"postgres","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_dk_{view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view}));
+----
+0
+
+endloop
+
 # A struct field whose name matches a generated column name (field t0_g, column g) keeps its own name in Spark SQL:
 # the CTE column renaming leaves member names after a dereference alone.
 statement ok

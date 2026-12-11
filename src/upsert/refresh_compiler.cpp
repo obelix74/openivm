@@ -2093,8 +2093,14 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				values[name] = key_value != key_values.end() ? "(" + key_value->second + ")"
 				                                             : SqlUtils::QuoteIdentifier(name, options.dialect);
 			}
-			return options.render_derived_output ? options.render_derived_output(derived->second, values)
-			                                     : SubstituteDerivedOutputColumns(derived->second, values);
+			auto rendered = options.render_derived_output ? options.render_derived_output(derived->second, values)
+			                                              : SubstituteDerivedOutputColumns(derived->second, values);
+			// Like the MERGE's finalization: a group emptied by this refresh is deleted afterwards, so it must not
+			// evaluate its outputs over a zero count.
+			return group_count_column.empty()
+			           ? rendered
+			           : "CASE WHEN " + SqlUtils::QuoteIdentifier(group_count_column, options.dialect) + " > 0 THEN " +
+			                 rendered + " ELSE NULL END";
 		};
 		sign_fixup = BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, negative_zero_counts,
 		                                    positive_zero_counts, key_type, group_count_column, delta_rows,

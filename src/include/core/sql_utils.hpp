@@ -39,6 +39,8 @@ public:
 	// functions LPTS renders for Spark, Hive and Trino. Empty when the type is not nested or reaches a floating
 	// leaf only through a MAP, UNION or VARIANT.
 	static string NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative);
+	// Whether the target's SQL has list lambdas (transform/array_contains), which NestedSignedZeroSQL needs.
+	static bool DialectHasListLambdas(SqlDialect dialect);
 	// The nested value with every floating zero leaf given the sign (DuckDB SQL); pairs with NestedSignedZeroSQL.
 	static string NestedZeroSignSQL(const string &value, const LogicalType &type, bool negative);
 	// The representative of a nested key once its zero signs are refreshed (DuckDB SQL): every zero leaf turns

@@ -46,13 +46,6 @@
 
 namespace duckdb {
 
-// Targets whose SQL has list lambdas (transform/array_contains); the nested-key zero-sign counts need them, and only
-// the DuckDB program uses those counts.
-static bool DialectHasListLambdas(SqlDialect dialect) {
-	return dialect == SqlDialect::DUCKDB || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE ||
-	       dialect == SqlDialect::TRINO_PRESTO;
-}
-
 static bool RequiresNativeValueIdentity(const vector<string> &expressions) {
 	for (auto &sql : expressions) {
 		for (auto &expression : Parser::GetBuiltinParser().ParseExpressionList(sql)) {
@@ -402,7 +395,7 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 			InferSparkCaseNullType rewriter;
 			rewriter.VisitOperator(plan);
 		}
-		if (!DialectHasListLambdas(dialect)) {
+		if (!SqlUtils::DialectHasListLambdas(dialect)) {
 			vector<string> names;
 			for (auto &name : planner.names) {
 				names.push_back(name.GetIdentifierName());
@@ -1593,7 +1586,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto render_spark_group_query = [&](const string &query, const vector<string> &names) {
 		return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
-		                                       /*infer_spark_case_null_type=*/true);
+		                                       /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
 	};
 	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
 	                                  bool indexed = false) {
@@ -1679,7 +1672,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.dialect = target_dialect;
 		options.nonfinite_repair_guard = repair_guard;
 		options.render_repair_query = render_repair_query;
-		if (target_dialect == SqlDialect::SPARK) {
+		if (!duckdb_target) {
+			// The stored query is DuckDB SQL (with list lambdas for nested zero-sign counts); render it for the target.
 			options.render_recompute_query = render_spark_group_query;
 		}
 		return options;
@@ -2014,10 +2008,22 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    std::find(column_names.begin(), column_names.end(), string(openivm::COUNT_STAR_COL)) != column_names.end()
 		        ? string(openivm::COUNT_STAR_COL)
 		        : string();
+		std::function<string(const string &)> render_input_expression;
+		vector<string> delta_columns;
+		if (!duckdb_target) {
+			// Expressions over the source delta (e.g. nested zero-sign predicates) are DuckDB SQL; render them.
+			con.context->RunFunctionInTransaction(
+			    [&]() { delta_columns = ReadSemiAntiLeafIdentity(*con.context, source_input.delta_sql).columns; });
+			render_input_expression = [&](const string &expression) {
+				return RenderStoredExpressionForDialect(con, expression, source_input.delta_sql, delta_columns,
+				                                        target_dialect, {});
+			};
+		}
 		upsert_query = CompileCountDistinctIncremental(
 		    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_cols,
 		    aux_meta.group_source_exprs, aux_meta.distinct_col, aux_meta.distinct_expr, aux_meta.output_col,
-		    count_star_col, aux_meta.filter, column_names, column_types, internal_catalog_prefix);
+		    count_star_col, aux_meta.filter, column_names, column_types, target_dialect, render_input_expression,
+		    internal_catalog_prefix);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: COUNT_DISTINCT_INCREMENTAL (%zu group cols, "
 		                    "distinct=%s, out=%s)\n",
 		                    aux_meta.group_cols.size(), aux_meta.distinct_expr.c_str(), aux_meta.output_col.c_str());
@@ -2480,7 +2486,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				if (needs_group_key_collation) {
 					PreserveBinaryCollationsForSerialization(*plan);
 				}
-				if (!DialectHasListLambdas(dialect)) {
+				if (!SqlUtils::DialectHasListLambdas(dialect)) {
 					NeutralizeNestedZeroCounts(*plan, column_names);
 				}
 				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,

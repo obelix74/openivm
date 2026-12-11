@@ -86,6 +86,11 @@ static bool ReachesFloatingLeaves(const LogicalType &type) {
 	}
 }
 
+bool SqlUtils::DialectHasListLambdas(SqlDialect dialect) {
+	return dialect == SqlDialect::DUCKDB || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE ||
+	       dialect == SqlDialect::TRINO_PRESTO;
+}
+
 // Uses only functions LPTS maps to Spark, Hive and Trino (list_transform, list_contains, struct field access), so
 // the bound predicate and a stored expression rendered for those dialects stay valid there. A zero's sign is the
 // first character of its text, read with substring(), which every target has.

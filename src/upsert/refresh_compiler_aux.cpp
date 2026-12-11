@@ -1261,13 +1261,12 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const str
 	       " IS NOT NULL GROUP BY " + group_list;
 }
 
-string CompileCountDistinctIncremental(const string &view_name, const string &aux_table, const string &delta_source,
-                                       const string &last_update, const vector<string> &group_cols,
-                                       const vector<string> &group_source_exprs, const string &distinct_col,
-                                       const string &distinct_expr, const string &output_col,
-                                       const string &count_star_col, const string &filter_sql,
-                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                       const string &catalog_prefix) {
+string CompileCountDistinctIncremental(
+    const string &view_name, const string &aux_table, const string &delta_source, const string &last_update,
+    const vector<string> &group_cols, const vector<string> &group_source_exprs, const string &distinct_col,
+    const string &distinct_expr, const string &output_col, const string &count_star_col, const string &filter_sql,
+    const vector<string> &column_names, const vector<LogicalType> &column_types, SqlDialect dialect,
+    const std::function<string(const string &)> &render_input_expression, const string &catalog_prefix) {
 	if (group_cols.empty() || group_cols.size() != group_source_exprs.size() || aux_table.empty() ||
 	    delta_source.empty() || last_update.empty() || distinct_col.empty() || distinct_expr.empty() ||
 	    output_col.empty()) {
@@ -1330,8 +1329,17 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 		};
 		add(group_sign_counts, SqlUtils::NegativeZeroSQL(value));
 		if (negative_zero_counts.count(quoted_key)) {
-			add(negative_zero_counts, SqlUtils::NestedSignedZeroSQL(value, key_type(group_cols[g]), true));
-			add(positive_zero_counts, SqlUtils::NestedSignedZeroSQL(value, key_type(group_cols[g]), false));
+			// The nested predicate needs list lambdas; render it for the target, which spells them its own way. A
+			// target without them never runs the native key repair, so its counts count nothing.
+			for (bool negative : {true, false}) {
+				auto predicate = SqlUtils::NestedSignedZeroSQL(value, key_type(group_cols[g]), negative);
+				if (!SqlUtils::DialectHasListLambdas(dialect)) {
+					predicate = "false";
+				} else if (render_input_expression) {
+					predicate = render_input_expression(predicate);
+				}
+				add(negative ? negative_zero_counts : positive_zero_counts, predicate);
+			}
 		}
 	}
 	string sign_cols_dg;
@@ -1389,9 +1397,12 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	auto emptied_group_col = count_star_col.empty() ? output_q : SqlUtils::QuoteIdentifier(count_star_col);
 	sql += "DELETE FROM " + data_table + " WHERE " + emptied_group_col + " <= 0;\n\n";
 	// A surviving zero key whose sign lost all support takes the sign its remaining rows hold.
-	sql += BuildGroupSignFixupSQL(data_table, group_cols, aggregates, group_sign_counts, negative_zero_counts,
-	                              positive_zero_counts, key_type, count_star_col,
-	                              dagg_table + " openivm_touched WHERE TRUE", SqlDialect::DUCKDB);
+	// The nested key repair is DuckDB SQL; other targets keep their stored representative, as on the DISTINCT path.
+	const unordered_map<string, string> no_counts;
+	sql += BuildGroupSignFixupSQL(data_table, group_cols, aggregates, group_sign_counts,
+	                              dialect == SqlDialect::DUCKDB ? negative_zero_counts : no_counts,
+	                              dialect == SqlDialect::DUCKDB ? positive_zero_counts : no_counts, key_type,
+	                              count_star_col, dagg_table + " openivm_touched WHERE TRUE", SqlDialect::DUCKDB);
 	sql += "MERGE INTO " + aux_q + " _aux USING " + dinput_table + " i ON " + aux_match +
 	       "\nWHEN MATCHED THEN UPDATE SET _count = _aux._count + i.dmult\nWHEN NOT MATCHED AND i.dmult > 0 "
 	       "THEN INSERT (" +

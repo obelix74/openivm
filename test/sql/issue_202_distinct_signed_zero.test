@@ -689,3 +689,78 @@ SELECT k::VARCHAR FROM z317c_list ORDER BY 1;
 [-0.0]
 [2.0]
 [NULL, -0.0]
+
+# #317 review: an output finalized over COUNT(*) must not be evaluated for a group the refresh empties. With
+# multi_action_merge off (a refresh inside the caller's transaction, or a compiled program), the key repair runs before
+# empty groups are deleted, so it shares the MERGE's positive-count guard.
+statement ok
+CREATE TABLE z317n(id INT, k DOUBLE);
+
+statement ok
+INSERT INTO z317n VALUES (1,'-0.0'),(2,1.0),(3,'-0.0'),(4,0.0),(5,2.0);
+
+statement ok
+CREATE MATERIALIZED VIEW z317n_mv AS SELECT k, CAST(1.0 / COUNT(*) AS INT) AS n, COUNT(*) c FROM z317n GROUP BY k;
+
+statement ok
+CREATE VIEW z317n_expected AS SELECT k, CAST(1.0 / COUNT(*) AS INT) AS n, COUNT(*) c FROM z317n GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'z317n_mv';
+----
+0
+
+# Round 1 (transactional): the -0.0/0.0 group loses every row, so its stored -0.0 key loses support while its count
+# reaches zero; the 2.0 group empties too, with churn.
+statement ok
+INSERT INTO z317n VALUES (6,'-0.0'),(7,3.0);
+
+statement ok
+DELETE FROM z317n WHERE id IN (1, 3, 4, 5, 6);
+
+statement ok
+UPDATE z317n SET k = 4.0 WHERE id = 7;
+
+query I
+SELECT count(*) > 0 FROM openivm_compile_with_facts('z317n_mv', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('z317n_mv');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317n_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317n_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_mv));
+----
+0
+
+# Round 2 (direct refresh, multi_action_merge on): back to -0.0 and the only +0.0 row leaves.
+statement ok
+INSERT INTO z317n VALUES (8,'-0.0'),(9,5.0);
+
+statement ok
+DELETE FROM z317n WHERE id IN (4, 9);
+
+statement ok
+UPDATE z317n SET k = 1.5 WHERE id = 2;
+
+statement ok
+PRAGMA refresh('z317n_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM z317n_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM z317n_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM z317n_mv));
+----
+0
+
+query T
+SELECT k::VARCHAR FROM z317n_mv ORDER BY k, 1;
+----
+-0.0
+1.5
+4.0
