@@ -208,7 +208,7 @@ WHERE contains(sql, '"k$id"') OR contains(sql, '"n$id"');
 query I
 SELECT COUNT(*) > 0 FROM openivm_compile_with_facts('spark_quoted_min',
     '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
-WHERE contains(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_')
+WHERE contains(sql, 'CREATE TABLE `memory`.`main`.`openivm_affected_')
   AND contains(sql, '`k$id`');
 ----
 true
