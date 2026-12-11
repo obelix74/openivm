@@ -88,11 +88,11 @@ static bool ReachesFloatingLeaves(const LogicalType &type) {
 
 // Only DuckDB programs evaluate this (nested zero-sign state is DuckDB-only), but its lambda element names
 // (openivm_zero_<depth>) let the refresh compiler refuse to emit it for any other target. A zero's sign is the sign
-// of atan2(v, -1) (-pi for -0.0), the same portable witness as the scalar zero-sign counts.
+// of atan2(v, ZERO_SIGN_WITNESS_X) (-pi for -0.0), the same witness as the scalar zero-sign counts.
 static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
 	if (type.IsFloating()) {
-		return "CASE WHEN " + value + " = 0 THEN atan2(CAST(" + value + " AS DOUBLE), -1) " + (negative ? "<" : ">") +
-		       " 0 ELSE false END";
+		return "CASE WHEN " + value + " = 0 THEN atan2(CAST(" + value + " AS DOUBLE), " +
+		       openivm::ZERO_SIGN_WITNESS_X_SQL + ") " + (negative ? "<" : ">") + " 0 ELSE false END";
 	}
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);

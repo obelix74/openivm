@@ -119,13 +119,17 @@ string SparkPortableRefreshSQL(string sql) {
 		}
 		return close;
 	};
+	auto token_text_at = [&](idx_t index) {
+		return sql.substr(tokens[index].offset, tokens[index].length);
+	};
 	for (idx_t i = tokens.size(); i > 1; i--) {
 		auto &token = tokens[i - 1];
-		// The zero-sign witness atan2(v, -1.0) (-pi for -0.0 under IEEE 754) is portable except to Spark, whose
-		// Atan2 adds 0.0 to both arguments and so maps -0.0 to +0.0. Rewritten here, at the final dialect boundary,
-		// because DuckDB's optimizer would turn a text test in the stored plan into its own prefix(). The
-		// replacement has the same sign for every input: Spark casts doubles to text with Java's String.valueOf,
-		// which keeps "-0.0" and "-Infinity"; NaN and NULL pass through.
+		// The generated zero-sign witness atan2(v, ZERO_SIGN_WITNESS_X) < 0 (true exactly for negative values and
+		// -0.0 under IEEE 754) is portable except to Spark, whose Atan2 adds 0.0 to both arguments and so maps -0.0
+		// to +0.0. Here, at the final dialect boundary, the whole comparison becomes the equivalent text test (Spark
+		// casts doubles with Java's String.valueOf, which keeps "-0.0" and "-Infinity"; NaN and NULL stay false and
+		// NULL). The stored plan cannot hold that test: DuckDB's optimizer turns it into its own prefix(). Only this
+		// exact comparison with the distinctive OpenIVM constant matches, so user atan2 calls are never touched.
 		if (i < tokens.size() &&
 		    StringUtil::CIEquals(sql.substr(token.offset, tokens[i].offset - token.offset), "atan2") &&
 		    sql[tokens[i].offset] == '(') {
@@ -146,23 +150,56 @@ string SparkPortableRefreshSQL(string sql) {
 			}
 			auto second = SqlUtils::TrimSQLFragment(
 			    sql.substr(tokens[comma].offset + 1, tokens[close].offset - tokens[comma].offset - 1));
-			if (second != "-1.0" && second != "-1" && !StringUtil::CIEquals(second, "CAST(-1.0 AS DOUBLE)")) {
+			const string witness = openivm::ZERO_SIGN_WITNESS_X_SQL;
+			if (second != witness && !StringUtil::CIEquals(second, "CAST(" + witness + " AS DOUBLE)")) {
 				continue;
 			}
-			// Include a qualification such as "system".main.atan2.
-			auto start = token.offset;
-			for (idx_t name = i - 1;
-			     name >= 2 && tokens[name - 1].type == TokenType::OPERATOR && sql[tokens[name - 1].offset] == '.';
-			     name -= 2) {
-				start = tokens[name - 2].offset;
+			// Include a qualification such as "system".main.atan2, and parentheses around the call.
+			idx_t first = i - 1;
+			while (first >= 2 && tokens[first - 1].type == TokenType::OPERATOR &&
+			       sql[tokens[first - 1].offset] == '.') {
+				first -= 2;
+			}
+			auto is_operator = [&](idx_t index, char op) {
+				return index < tokens.size() && tokens[index].type == TokenType::OPERATOR &&
+				       sql[tokens[index].offset] == op && tokens[index].length == 1;
+			};
+			idx_t last = close;
+			while (first >= 1 && is_operator(first - 1, '(') && is_operator(last + 1, ')')) {
+				first--;
+				last++;
+			}
+			// The comparison `< 0.0` (possibly parenthesized) completes the witness.
+			if (!is_operator(last + 1, '<')) {
+				continue;
+			}
+			// The right side is zero, however rendered: 0, 0.0, CAST(0.0 AS DOUBLE), possibly parenthesized.
+			idx_t zero = last + 2;
+			if (zero >= tokens.size()) {
+				continue;
+			}
+			idx_t end = zero;
+			bool group_single;
+			if (is_operator(zero, '(')) {
+				end = find_close(zero + 1, group_single);
+			} else if (StringUtil::CIEquals(token_text_at(zero), "CAST") && is_operator(zero + 1, '(')) {
+				end = find_close(zero + 2, group_single);
+			}
+			if (end >= tokens.size()) {
+				continue;
+			}
+			auto operand = SqlUtils::TrimSQLFragment(
+			    sql.substr(tokens[zero].offset, tokens[end].offset + tokens[end].length - tokens[zero].offset));
+			while (operand.size() > 2 && operand.front() == '(' && operand.back() == ')') {
+				operand = SqlUtils::TrimSQLFragment(operand.substr(1, operand.size() - 2));
+			}
+			if (operand != "0" && operand != "0.0" && !StringUtil::CIEquals(operand, "CAST(0.0 AS DOUBLE)")) {
+				continue;
 			}
 			auto argument_start = tokens[i].offset + 1;
-			auto value = "(" +
-			             SqlUtils::TrimSQLFragment(sql.substr(argument_start, tokens[comma].offset - argument_start)) +
-			             ")";
-			sql.replace(start, tokens[close].offset + 1 - start,
-			            "CASE WHEN isnan(" + value + ") THEN " + value + " WHEN CAST(" + value +
-			                " AS STRING) LIKE '-%' THEN -1.0 WHEN " + value + " IS NOT NULL THEN 1.0 END");
+			auto value = SqlUtils::TrimSQLFragment(sql.substr(argument_start, tokens[comma].offset - argument_start));
+			sql.replace(tokens[first].offset, tokens[end].offset + tokens[end].length - tokens[first].offset,
+			            "(CAST((" + value + ") AS STRING) LIKE '-%')");
 			continue;
 		}
 		// Plan-level row repetition (top-k pre-delta bags) renders as UNNEST(range(n)), i.e. explode(range(n)).

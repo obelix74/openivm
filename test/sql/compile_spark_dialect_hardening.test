@@ -2127,6 +2127,80 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv EXCEPT ALL 
 ----
 0
 
+# Only the generated witness, atan2(v, -0.0625) < 0, becomes Spark's text sign test; user atan2 calls, as values or
+# in comparisons, keep their meaning in every program, while the scalar DOUBLE key still gets the text test.
+statement ok
+CREATE TABLE sph_atan(id INT, v DOUBLE, d DOUBLE);
+
+statement ok
+INSERT INTO sph_atan VALUES (1, 1.0, '-0.0'), (2, -2.0, 0.0), (3, 0.5, 1.0);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_atan_mv AS
+    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg FROM sph_atan GROUP BY d;
+
+statement ok
+CREATE VIEW sph_atan_mv_expected AS
+    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg FROM sph_atan GROUP BY d;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_atan_proj AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below FROM sph_atan;
+
+statement ok
+CREATE VIEW sph_atan_proj_expected AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below FROM sph_atan;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_atan_mv', 'sph_atan_proj') ORDER BY 1;
+----
+sph_atan_mv	0
+sph_atan_proj	2
+
+statement ok
+INSERT INTO sph_atan VALUES (4, -0.5, '-0.0'), (5, 3.0, 2.0), (6, 1.0, 0.0);
+
+statement ok
+DELETE FROM sph_atan WHERE id IN (3, 5);
+
+statement ok
+UPDATE sph_atan SET v = v - 4.0, d = '-0.0' WHERE id IN (2, 6);
+
+foreach mode incremental full
+
+statement ok
+SET openivm_refresh_mode = '${mode}';
+
+# The user's atan2 calls (second argument -1) stay atan2 for Spark; the generated witness (-0.0625) does not.
+query I
+SELECT bool_or(contains(lower(sql), 'atan2('))
+   AND NOT bool_or(contains(sql, '-0.0625'))
+   AND bool_or(contains(sql, ') LIKE ''-%'''))
+FROM openivm_compile_with_facts('sph_atan_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+query I
+SELECT bool_or(contains(lower(sql), 'atan2(v, -1.0)')) AND NOT bool_or(contains(sql, '-0.0625'))
+FROM openivm_compile_with_facts('sph_atan_proj', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+foreach view mv proj
+
+statement ok
+PRAGMA refresh('sph_atan_${view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_atan_${view}));
+----
+0
+
+endloop
+
 # Neutralizing the counts keeps every other use of their inputs: here the key COALESCE(a, b) is shared with the
 # count argument, and PostgreSQL must still group by it.
 statement ok

@@ -175,14 +175,14 @@ void RewriteAggregateFilters(ClientContext &context, unique_ptr<LogicalOperator>
 
 unique_ptr<Expression> MakeNegativeZeroExpression(ClientContext &context, Optimizer &optimizer,
                                                   unique_ptr<Expression> argument) {
-	// Only zero needs a sign witness. atan2(v, -1) is -pi for -0.0 and pi for +0.0 under IEEE 754, in DuckDB, C libm
+	// Only zero needs a sign witness. atan2(v, x < 0) is -pi for -0.0 and pi for +0.0 under IEEE 754, in DuckDB, C libm
 	// (PostgreSQL) and Java (Spark, Trino) alike; unlike SIGNBIT it exists in every target, and unlike a text test
 	// the optimizer does not rewrite it into a DuckDB-only function (substring(t, 1, 1) = '-' becomes prefix()).
 	auto zero = make_uniq<BoundConstantExpression>(Value::DOUBLE(0).DefaultCastAs(argument->GetReturnType()));
 	auto is_zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, argument->Copy(), std::move(zero));
 	auto value = BoundCastExpression::AddCastToType(context, std::move(argument), LogicalType::DOUBLE);
-	auto angle =
-	    optimizer.BindScalarFunction("atan2", std::move(value), make_uniq<BoundConstantExpression>(Value::DOUBLE(-1)));
+	auto angle = optimizer.BindScalarFunction(
+	    "atan2", std::move(value), make_uniq<BoundConstantExpression>(Value::DOUBLE(openivm::ZERO_SIGN_WITNESS_X)));
 	auto negative = BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHAN, std::move(angle),
 	                                                  make_uniq<BoundConstantExpression>(Value::DOUBLE(0)));
 	return make_uniq<BoundCaseExpression>(std::move(is_zero), std::move(negative),
