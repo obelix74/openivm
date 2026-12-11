@@ -684,11 +684,14 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	return statement->ToString();
 }
 
-static bool HasRowSelection(SQLStatement &statement, bool include_windows) {
+static bool HasRowSelection(SQLStatement &statement, bool include_windows, bool *has_set_operation = nullptr) {
 	bool found = false;
 	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
 	};
 	const std::function<void(QueryNode &)> find_selection = [&](QueryNode &node) {
+		if (has_set_operation && node.type == QueryNodeType::SET_OPERATION_NODE) {
+			*has_set_operation = true;
+		}
 		for (auto &modifier : node.modifiers) {
 			found = found || modifier->type == ResultModifierType::LIMIT_MODIFIER ||
 			        modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
@@ -706,18 +709,21 @@ static bool HasRowSelection(SQLStatement &statement, bool include_windows) {
 	return found;
 }
 
-static bool HasRowSelection(const string &query_sql, bool include_windows) {
+static bool HasRowSelection(const string &query_sql, bool include_windows, bool *has_set_operation = nullptr) {
 	auto statement = SqlUtils::TryParseSelect(query_sql);
 	// Unknown shape: report a limit, which only disables optimizations.
-	return !statement || HasRowSelection(*statement, include_windows);
+	return !statement || HasRowSelection(*statement, include_windows, has_set_operation);
 }
 
 bool SqlUtils::HasRowLimit(SQLStatement &statement) {
 	return HasRowSelection(statement, false);
 }
 
-bool SqlUtils::HasRowLimit(const string &query_sql) {
-	return HasRowSelection(query_sql, false);
+bool SqlUtils::HasRowLimit(const string &query_sql, bool *has_set_operation) {
+	if (has_set_operation) {
+		*has_set_operation = false;
+	}
+	return HasRowSelection(query_sql, false, has_set_operation);
 }
 
 bool SqlUtils::CanRetractOnInsert(const string &query_sql, bool projection) {
