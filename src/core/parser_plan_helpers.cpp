@@ -38,6 +38,8 @@
 #include "duckdb/parser/tableref/bound_ref_wrapper.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/bind_context.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -5650,8 +5652,10 @@ vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<str
 static const string DERIVED_OUTPUT_MARKER = "openivm_derived_output:";
 
 // Whether an entry expands into several select-list outputs (`*`, `t.*`, `COLUMNS(...)`, a filtered star such as
-// `* LIKE 'a%'`). DuckDB names those outputs after the source columns or the entry's alias. An unpacked
-// `*COLUMNS(...)` only expands function arguments. Iterative, since expressions can nest past the native stack.
+// `* LIKE 'a%'`), following Binder::FindStarExpression. DuckDB names those outputs after the source columns or the
+// entry's alias. An unpacked `*COLUMNS(...)` only expands function arguments, the star of `COUNT(t.*)` is rewritten
+// with the aggregate, and a star in an aggregate or window FILTER expands the predicate. Iterative, since expressions
+// can nest past the native stack.
 static bool ExpandsSelectList(const ParsedExpression &expression) {
 	vector<const ParsedExpression *> pending {&expression};
 	while (!pending.empty()) {
@@ -5663,100 +5667,173 @@ static bool ExpandsSelectList(const ParsedExpression &expression) {
 		if (current->GetExpressionClass() == ExpressionClass::STAR) {
 			return true;
 		}
-		ParsedExpressionIterator::EnumerateChildren(*current,
-		                                            [&](const ParsedExpression &child) { pending.push_back(&child); });
+		const ParsedExpression *skipped = nullptr, *filter = nullptr;
+		if (Binder::IsQualifiedCountStar(*current)) {
+			skipped = &current->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+		}
+		if (current->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			filter = current->Cast<FunctionExpression>().Filter().get();
+		} else if (current->GetExpressionClass() == ExpressionClass::WINDOW) {
+			filter = current->Cast<WindowExpression>().Filter().get();
+		}
+		ParsedExpressionIterator::EnumerateChildren(*current, [&](const ParsedExpression &child) {
+			if (&child != skipped && &child != filter) {
+				pending.push_back(&child);
+			}
+		});
 	}
 	return false;
 }
 
-// Tags every entry that DuckDB names after its own text. A tag changes the names UNION BY NAME merges on, so its
-// branches are tagged only with `mark_by_name`, and names in `unmarked` stay untagged.
-static void MarkDerivedOutputs(QueryNode &node, bool mark_by_name, const case_insensitive_set_t &unmarked) {
-	switch (node.type) {
-	case QueryNodeType::SELECT_NODE:
-		for (auto &expression : node.Cast<SelectNode>().select_list) {
-			if (expression->HasAlias() || expression->GetExpressionClass() == ExpressionClass::COLUMN_REF ||
-			    ExpandsSelectList(*expression)) {
-				continue;
+// Tags, in a copy of the query, every select-list entry whose output name decides a published name and that DuckDB
+// names after its text. Result modifiers are dropped: they never change output names or widths, and ORDER BY may
+// refer to an output by the name a tag replaces. Only the first branch of a positional set operation names its
+// outputs. A tag changes the names UNION BY NAME merges on, so each BY NAME node is bound on its own, bottom up, and
+// a key that one branch tags and another produces untagged (so it is not derived) is untagged before an enclosing
+// node is bound.
+class DerivedOutputMarker {
+public:
+	DerivedOutputMarker(ClientContext &context, bool mark_by_name) : context(context), mark_by_name(mark_by_name) {
+	}
+
+	void Mark(QueryNode &node) {
+		node.modifiers.clear();
+		scopes.push_back(&node.cte_map);
+		switch (node.type) {
+		case QueryNodeType::SELECT_NODE:
+			for (auto &expression : node.Cast<SelectNode>().select_list) {
+				if (!expression->HasAlias() && expression->GetExpressionClass() != ExpressionClass::COLUMN_REF &&
+				    !ExpandsSelectList(*expression)) {
+					expression->SetAlias(Identifier(DERIVED_OUTPUT_MARKER + expression->GetName().GetIdentifierName()));
+				}
 			}
-			auto name = expression->GetName().GetIdentifierName();
-			if (!unmarked.count(name)) {
-				expression->SetAlias(Identifier(DERIVED_OUTPUT_MARKER + name));
+			break;
+		case QueryNodeType::CTE_NODE:
+			if (node.Cast<CTENode>().child) {
+				Mark(*node.Cast<CTENode>().child);
 			}
-		}
-		break;
-	case QueryNodeType::CTE_NODE:
-		if (node.Cast<CTENode>().child) {
-			MarkDerivedOutputs(*node.Cast<CTENode>().child, mark_by_name, unmarked);
-		}
-		break;
-	case QueryNodeType::SET_OPERATION_NODE: {
-		auto &set_operation = node.Cast<SetOperationNode>();
-		if (set_operation.setop_type == SetOperationType::UNION_BY_NAME && !mark_by_name) {
+			break;
+		case QueryNodeType::SET_OPERATION_NODE: {
+			auto &set_operation = node.Cast<SetOperationNode>();
+			if (set_operation.setop_type != SetOperationType::UNION_BY_NAME) {
+				if (!set_operation.children.empty()) {
+					Mark(*set_operation.children[0]);
+				}
+				break;
+			}
+			if (!mark_by_name) {
+				break;
+			}
+			for (auto &child : set_operation.children) {
+				Mark(*child);
+			}
+			Unmark(node, SplitKeys(node));
 			break;
 		}
-		for (auto &child : set_operation.children) {
-			MarkDerivedOutputs(*child, mark_by_name, unmarked);
+		default:
+			break;
 		}
-		break;
+		scopes.pop_back();
 	}
-	default:
-		break;
-	}
-}
 
-// Binds the whole query with its derived entries tagged and returns its output names. DuckDB does every expansion
-// (stars, COLUMNS, REPLACE, unnest of a struct, UNION BY NAME, CTE scoping) exactly as for the query itself.
-static vector<string> BindMarkedOutputNames(ClientContext &context, const QueryNode &query, bool mark_by_name,
-                                            const case_insensitive_set_t &unmarked) {
-	auto statement = make_uniq<SelectStatement>();
-	statement->node = query.Copy();
-	MarkDerivedOutputs(*statement->node, mark_by_name, unmarked);
-	Planner planner(context);
-	PlanWithSourceColumns(planner, std::move(statement));
-	return IdentifiersToStrings(planner.names);
-}
-
-// Which outputs DuckDB names after an expression's text: binds the query with those entries tagged. If a tag splits a
-// UNION BY NAME key that another branch aliases, the names that split stay untagged (they are not derived); if that
-// fails too, UNION BY NAME branches stay untagged. Returns an empty vector when no tagged bind lines up.
-static vector<string> BindDerivedOutputNames(ClientContext &context, const QueryNode &query, idx_t output_count) {
-	auto bind = [&](bool mark_by_name, const case_insensitive_set_t &unmarked) {
-		try {
-			return BindMarkedOutputNames(context, query, mark_by_name, unmarked);
-		} catch (std::exception &) {
-			return vector<string>();
-		}
-	};
-	auto names = bind(true, {});
-	if (!names.empty() && names.size() != output_count) {
+private:
+	// Keys of a tagged BY NAME node that some branch produces untagged. Binds the node under its enclosing CTE scopes
+	// (the innermost definition wins); if that fails, no key is known to split and the whole bind decides.
+	case_insensitive_set_t SplitKeys(const QueryNode &node) {
 		case_insensitive_set_t tagged, plain, split;
-		for (auto &name : names) {
-			if (StringUtil::StartsWith(name, DERIVED_OUTPUT_MARKER)) {
-				tagged.insert(name.substr(DERIVED_OUTPUT_MARKER.size()));
-			} else {
-				plain.insert(name);
+		try {
+			auto statement = make_uniq<SelectStatement>();
+			statement->node = node.Copy();
+			for (idx_t i = scopes.size() - 1; i-- > 0;) {
+				for (auto &cte : scopes[i]->map) {
+					statement->node->cte_map.map.insert(cte.first, cte.second->Copy());
+				}
 			}
+			Planner planner(context);
+			PlanWithSourceColumns(planner, std::move(statement));
+			for (auto &identifier : planner.names) {
+				auto &name = identifier.GetIdentifierName();
+				if (StringUtil::StartsWith(name, DERIVED_OUTPUT_MARKER)) {
+					tagged.insert(name.substr(DERIVED_OUTPUT_MARKER.size()));
+				} else {
+					plain.insert(name);
+				}
+			}
+		} catch (std::exception &) {
+			return split;
 		}
 		for (auto &name : tagged) {
 			if (plain.count(name)) {
 				split.insert(name);
 			}
 		}
-		names = bind(true, split);
+		return split;
 	}
-	if (names.size() != output_count) {
-		names = bind(false, {});
+
+	// Removes the tags of `keys` from the entries that name a node's outputs.
+	static void Unmark(QueryNode &node, const case_insensitive_set_t &keys) {
+		if (keys.empty()) {
+			return;
+		}
+		switch (node.type) {
+		case QueryNodeType::SELECT_NODE:
+			for (auto &expression : node.Cast<SelectNode>().select_list) {
+				auto alias = expression->GetAlias().GetIdentifierName();
+				if (StringUtil::StartsWith(alias, DERIVED_OUTPUT_MARKER) &&
+				    keys.count(alias.substr(DERIVED_OUTPUT_MARKER.size()))) {
+					expression->ClearAlias();
+				}
+			}
+			break;
+		case QueryNodeType::CTE_NODE:
+			if (node.Cast<CTENode>().child) {
+				Unmark(*node.Cast<CTENode>().child, keys);
+			}
+			break;
+		case QueryNodeType::SET_OPERATION_NODE:
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Unmark(*child, keys);
+			}
+			break;
+		default:
+			break;
+		}
 	}
-	return names.size() == output_count ? names : vector<string>();
+
+	ClientContext &context;
+	bool mark_by_name;
+	vector<const CommonTableExpressionMap *> scopes;
+};
+
+// Binds the whole query with its derived entries tagged and returns its output names. DuckDB does every expansion
+// (stars, COLUMNS, REPLACE, unnest of a struct, select aliases, CTE scoping, UNION BY NAME) as for the query itself.
+// If that fails, UNION BY NAME branches stay untagged. Returns an empty vector when no tagged bind has the query's
+// width.
+static vector<string> BindDerivedOutputNames(ClientContext &context, const QueryNode &query, idx_t output_count) {
+	for (bool mark_by_name : {true, false}) {
+		try {
+			auto statement = make_uniq<SelectStatement>();
+			statement->node = query.Copy();
+			DerivedOutputMarker(context, mark_by_name).Mark(*statement->node);
+			Planner planner(context);
+			PlanWithSourceColumns(planner, std::move(statement));
+			if (planner.names.size() == output_count) {
+				return IdentifiersToStrings(planner.names);
+			}
+		} catch (std::exception &) {
+		}
+	}
+	return {};
 }
 
 vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode &query,
                                         const vector<string> &planner_names, idx_t visible_count,
                                         bool preserve_spark_names) {
-	auto marked = BindDerivedOutputNames(context, query, planner_names.size());
+	// The plan rewrite can append hidden outputs (openivm_distinct_count); the query itself has `visible_count`.
+	idx_t count = MinValue<idx_t>(visible_count, planner_names.size());
+	auto marked = BindDerivedOutputNames(context, query, count);
 	vector<string> names;
-	for (idx_t i = 0; i < MinValue<idx_t>(visible_count, planner_names.size()); i++) {
+	for (idx_t i = 0; i < count; i++) {
 		// Explicit aliases and pass-through columns keep DuckDB's own name, as a plain view would.
 		bool derived = !marked.empty() && StringUtil::StartsWith(marked[i], DERIVED_OUTPUT_MARKER);
 		names.push_back(derived ? SanitizeOutputName(planner_names[i], preserve_spark_names) : planner_names[i]);

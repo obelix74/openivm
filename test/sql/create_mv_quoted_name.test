@@ -1886,3 +1886,156 @@ SELECT (SELECT count(*) FROM (FROM on_fd_mv EXCEPT ALL FROM on_fd_expected)),
        (SELECT count(*) FROM (FROM on_fd_expected EXCEPT ALL FROM on_fd_child));
 ----
 0	0	0	0
+
+# Outputs the marker bind must still see: DISTINCT (whose hidden count is not a query output), COUNT(t.*) and a
+# COLUMNS star in an aggregate FILTER (neither expands the select list), a set-operation ORDER BY naming a derived
+# output, and a BY NAME key split under a positional union (only that key is not derived).
+statement ok
+CREATE TABLE on_ws (v INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO on_ws VALUES (1, 2), (3, 4), (3, 4), (5, -1);
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_distinct AS SELECT DISTINCT v + 1 FROM on_ws;
+
+statement ok
+CREATE VIEW on_ws_pv_distinct AS SELECT DISTINCT v + 1 AS v_1 FROM on_ws;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_countstar AS SELECT COUNT(on_ws.*), v + 1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE VIEW on_ws_pv_countstar AS SELECT COUNT(on_ws.*) AS count_on_ws, v + 1 AS v_1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_filterstar AS SELECT SUM(v) FILTER (WHERE COLUMNS(*) > 0), v + 1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE VIEW on_ws_pv_filterstar AS SELECT SUM(v) FILTER (WHERE COLUMNS(*) > 0) AS sum_v_FILTER_WHERE_create_mv_quoted_name_test_main_on_ws_v_0_AND_create_mv_quoted_name_test_main_on_ws_w_0, v + 1 AS v_1 FROM on_ws GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_orderby AS SELECT v + 1 FROM on_ws UNION ALL SELECT v + 1 FROM on_ws ORDER BY "(v + 1)";
+
+statement ok
+CREATE VIEW on_ws_pv_orderby AS SELECT v + 1 AS v_1 FROM on_ws UNION ALL SELECT v + 1 FROM on_ws;
+
+statement ok
+CREATE MATERIALIZED VIEW on_ws_mv_nestedbyname AS (SELECT v + 1, v + 2 FROM on_ws UNION ALL BY NAME SELECT v AS "(v + 1)", v + 2 FROM on_ws) UNION ALL SELECT v + 1, v + 2 FROM on_ws;
+
+statement ok
+CREATE VIEW on_ws_pv_nestedbyname AS (SELECT v + 1, v + 2 AS v_2 FROM on_ws UNION ALL BY NAME SELECT v AS "(v + 1)", v + 2 AS v_2 FROM on_ws) UNION ALL SELECT v + 1, v + 2 FROM on_ws;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_ws_mv_%' ORDER BY view_sql_name;
+----
+on_ws_mv_countstar	0
+on_ws_mv_distinct	0
+on_ws_mv_filterstar	0
+on_ws_mv_nestedbyname	2
+on_ws_mv_orderby	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_distinct';
+----
+v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_countstar';
+----
+count_on_ws | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_filterstar';
+----
+sum_v_FILTER_WHERE_create_mv_quoted_name_test_main_on_ws_v_0_AND_create_mv_quoted_name_test_main_on_ws_w_0 | v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_orderby';
+----
+v_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_ws_mv_nestedbyname';
+----
+(v + 1) | v_2
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_ws_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_ws_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_ws_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_ws_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+statement ok
+INSERT INTO on_ws VALUES (7, 8), (3, 4), (9, 0);
+
+statement ok
+UPDATE on_ws SET v = v + 10, w = w - 3 WHERE v IN (3, 7);
+
+statement ok
+DELETE FROM on_ws WHERE v IN (1, 17) OR w = 0;
+
+statement ok
+PRAGMA refresh('on_ws_mv_distinct');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_distinct EXCEPT ALL SELECT * FROM on_ws_pv_distinct)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_distinct EXCEPT ALL SELECT * FROM on_ws_mv_distinct)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_countstar');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_countstar EXCEPT ALL SELECT * FROM on_ws_pv_countstar)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_countstar EXCEPT ALL SELECT * FROM on_ws_mv_countstar)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_filterstar');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_filterstar EXCEPT ALL SELECT * FROM on_ws_pv_filterstar)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_filterstar EXCEPT ALL SELECT * FROM on_ws_mv_filterstar)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_orderby');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_orderby EXCEPT ALL SELECT * FROM on_ws_pv_orderby)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_orderby EXCEPT ALL SELECT * FROM on_ws_mv_orderby)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('on_ws_mv_nestedbyname');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_ws_mv_nestedbyname EXCEPT ALL SELECT * FROM on_ws_pv_nestedbyname)
+    UNION ALL
+    (SELECT * FROM on_ws_pv_nestedbyname EXCEPT ALL SELECT * FROM on_ws_mv_nestedbyname)
+);
+----
+0
