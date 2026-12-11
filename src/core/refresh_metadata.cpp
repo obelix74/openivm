@@ -893,8 +893,28 @@ Value RefreshMetadata::GetFullRefreshPlan(const string &view_name) {
 	return ReadOptionalViewValue(view_name, "full_refresh_plan");
 }
 
+Value RefreshMetadata::GetCreationSearchPath(const string &view_name) const {
+	if (auto record = Record(view_name)) {
+		auto path = record->view.find("creation_search_path");
+		if (path != record->view.end()) {
+			return path->second;
+		}
+	}
+	return Value();
+}
+
 string RefreshMetadata::GetViewQuery(const string &view_name) {
 	return ReadViewString(view_name, "sql_string");
+}
+
+string RefreshMetadata::GetViewQuery(const string &view_name, Value &search_path) {
+	auto definition = con.Query("SELECT sql_string, creation_search_path FROM " + string(openivm::VIEWS_TABLE) +
+	                            " WHERE " + ViewKeyPredicate(view_name));
+	if (!definition->HasError() && definition->RowCount() == 1) {
+		search_path = definition->Collection().GetValue(1, 0);
+		return StringOr(definition->Collection().GetValue(0, 0), "");
+	}
+	return GetViewQuery(view_name);
 }
 
 RefreshType RefreshMetadata::GetViewType(const string &view_name) {
