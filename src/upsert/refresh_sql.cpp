@@ -46,6 +46,13 @@
 
 namespace duckdb {
 
+// Targets whose SQL has list lambdas (transform/array_contains); the nested-key zero-sign counts need them, and only
+// the DuckDB program uses those counts.
+static bool DialectHasListLambdas(SqlDialect dialect) {
+	return dialect == SqlDialect::DUCKDB || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE ||
+	       dialect == SqlDialect::TRINO_PRESTO;
+}
+
 static bool RequiresNativeValueIdentity(const vector<string> &expressions) {
 	for (auto &sql : expressions) {
 		for (auto &expression : Parser::GetBuiltinParser().ParseExpressionList(sql)) {
@@ -394,6 +401,13 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 		if (infer_spark_case_null_type) {
 			InferSparkCaseNullType rewriter;
 			rewriter.VisitOperator(plan);
+		}
+		if (!DialectHasListLambdas(dialect)) {
+			vector<string> names;
+			for (auto &name : planner.names) {
+				names.push_back(name.GetIdentifierName());
+			}
+			NeutralizeNestedZeroCounts(*plan, names);
 		}
 		auto ast = LogicalPlanToAst(context, plan, dialect,
 		                            dialect == SqlDialect::DUCKDB ? SnapshotResolver() : time_travel_pins.Resolver(),
@@ -2003,7 +2017,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		upsert_query = CompileCountDistinctIncremental(
 		    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_cols,
 		    aux_meta.group_source_exprs, aux_meta.distinct_col, aux_meta.distinct_expr, aux_meta.output_col,
-		    count_star_col, aux_meta.filter, internal_catalog_prefix);
+		    count_star_col, aux_meta.filter, column_names, column_types, internal_catalog_prefix);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: COUNT_DISTINCT_INCREMENTAL (%zu group cols, "
 		                    "distinct=%s, out=%s)\n",
 		                    aux_meta.group_cols.size(), aux_meta.distinct_expr.c_str(), aux_meta.output_col.c_str());
@@ -2465,6 +2479,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				SqlDialect dialect = target_dialect;
 				if (needs_group_key_collation) {
 					PreserveBinaryCollationsForSerialization(*plan);
+				}
+				if (!DialectHasListLambdas(dialect)) {
+					NeutralizeNestedZeroCounts(*plan, column_names);
 				}
 				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
 				                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()

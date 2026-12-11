@@ -175,14 +175,16 @@ void RewriteAggregateFilters(ClientContext &context, unique_ptr<LogicalOperator>
 
 unique_ptr<Expression> MakeNegativeZeroExpression(ClientContext &context, Optimizer &optimizer,
                                                   unique_ptr<Expression> argument) {
-	// Only zero needs a representation witness. Ordinary values avoid formatting;
-	// ASCII is portable in exported SQL, unlike a DuckDB-only SIGNBIT call.
+	// Only zero needs a representation witness. Ordinary values avoid formatting; the first character of the text
+	// is portable in exported SQL (substring exists in every target), unlike a DuckDB-only SIGNBIT call.
 	auto zero = make_uniq<BoundConstantExpression>(Value::DOUBLE(0).DefaultCastAs(argument->GetReturnType()));
 	auto is_zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, argument->Copy(), std::move(zero));
 	auto text = BoundCastExpression::AddCastToType(context, std::move(argument), LogicalType::VARCHAR);
-	auto negative = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
-	                                                  optimizer.BindScalarFunction("ascii", std::move(text)),
-	                                                  make_uniq<BoundConstantExpression>(Value::INTEGER(45)));
+	auto first =
+	    optimizer.BindScalarFunction("substring", std::move(text), make_uniq<BoundConstantExpression>(Value::BIGINT(1)),
+	                                 make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+	auto negative = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(first),
+	                                                  make_uniq<BoundConstantExpression>(Value("-")));
 	return make_uniq<BoundCaseExpression>(std::move(is_zero), std::move(negative),
 	                                      make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
 }

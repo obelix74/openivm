@@ -1579,8 +1579,8 @@ const string &IndexedStateColumn(const vector<string> &columns, const string &st
 	return columns[index];
 }
 
-static unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
-                                                               SqlDialect dialect) {
+unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
+                                                        SqlDialect dialect) {
 	unordered_map<string, string> result;
 	for (auto &column : columns) {
 		if (StringUtil::StartsWith(column, prefix)) {
@@ -1683,17 +1683,19 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 // insert rule turn this into delete-and-insert, since an in-place update drops SQL-equal assignments.
 // A nested key flips all its zeros to +0.0 once no row holds a -0.0 leaf, and to -0.0 once none holds a +0.0 one.
 // Then every row agrees on the sign of every zero leaf; keys whose rows mix signs keep their representative.
-static string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys,
-                                     const vector<string> &aggregates,
-                                     const unordered_map<string, string> &group_sign_counts,
-                                     const unordered_map<string, string> &negative_zero_counts,
-                                     const unordered_map<string, string> &positive_zero_counts,
-                                     const std::function<LogicalType(const string &)> &key_type,
-                                     const string &group_count_column, const string &delta_rows, SqlDialect dialect) {
+string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &keys, const vector<string> &aggregates,
+                              const unordered_map<string, string> &group_sign_counts,
+                              const unordered_map<string, string> &negative_zero_counts,
+                              const unordered_map<string, string> &positive_zero_counts,
+                              const std::function<LogicalType(const string &)> &key_type,
+                              const string &group_count_column, const string &delta_rows, SqlDialect dialect,
+                              const DerivedKeyOutput &derive) {
 	vector<string> flips;
 	vector<string> assignments;
+	unordered_map<string, string> key_values;
 	for (auto &key : keys) {
 		auto quoted_key = SqlUtils::QuoteIdentifier(key, dialect);
+		key_values[key] = quoted_key;
 		auto negative_zeros = negative_zero_counts.find(quoted_key);
 		auto positive_zeros = positive_zero_counts.find(quoted_key);
 		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
@@ -1703,9 +1705,9 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, true) + ")";
 			auto to_negative = "(" + positive_zeros->second + " = 0 AND " +
 			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, false) + ")";
-			assignments.push_back(quoted_key + " = " +
-			                      SqlUtils::NestedZeroRepresentativeSQL(quoted_key, type, negative_zeros->second,
-			                                                            positive_zeros->second));
+			key_values[key] =
+			    SqlUtils::NestedZeroRepresentativeSQL(quoted_key, type, negative_zeros->second, positive_zeros->second);
+			assignments.push_back(quoted_key + " = " + key_values[key]);
 			flips.push_back(to_positive);
 			flips.push_back(to_negative);
 			continue;
@@ -1723,15 +1725,18 @@ static string BuildGroupSignFixupSQL(const string &data_table, const vector<stri
 		auto flip = "(" + quoted_key + " = 0 AND CASE WHEN " + negative + " = 0 THEN " + is_negative + " ELSE " +
 		            negative + " = " + SqlUtils::QuoteIdentifier(group_count_column, dialect) + " AND NOT " +
 		            is_negative + " END)";
-		assignments.push_back(quoted_key + " = CASE WHEN " + flip + " THEN -" + quoted_key + " ELSE " + quoted_key +
-		                      " END");
+		key_values[key] = "CASE WHEN " + flip + " THEN -" + quoted_key + " ELSE " + quoted_key + " END";
+		assignments.push_back(quoted_key + " = " + key_values[key]);
 		flips.push_back(flip);
 	}
 	if (flips.empty()) {
 		return "";
 	}
+	// An output derived from the keys takes its value from the repaired keys: the MERGE's write of it can be
+	// SQL-equal to the stored value, e.g. {'a': -0.0} over {'a': 0.0}, which an in-place update drops.
 	for (auto &column : aggregates) {
-		assignments.push_back(column + " = " + column);
+		auto value = derive ? derive(column, key_values) : string();
+		assignments.push_back(column + " = " + (value.empty() ? column : value));
 	}
 	OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] maintaining zero signs of %zu floating keys\n", flips.size());
 	return "UPDATE " + data_table + " AS openivm_target SET " + StringUtil::Join(assignments, ", ") + " WHERE (" +
@@ -2077,9 +2082,23 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	string sign_fixup;
 	if (!insert_only) {
 		auto delta_rows = delta_view + " openivm_touched WHERE " + (delta_ts_filter.empty() ? "TRUE" : delta_ts_filter);
-		sign_fixup =
-		    BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, negative_zero_counts,
-		                           positive_zero_counts, key_type, group_count_column, delta_rows, options.dialect);
+		auto derive = [&](const string &column, const unordered_map<string, string> &key_values) {
+			auto derived = quoted_derived_output_expressions.find(column);
+			if (derived == quoted_derived_output_expressions.end()) {
+				return string();
+			}
+			unordered_map<string, string> values;
+			for (auto &name : column_names) {
+				auto key_value = key_values.find(name);
+				values[name] = key_value != key_values.end() ? "(" + key_value->second + ")"
+				                                             : SqlUtils::QuoteIdentifier(name, options.dialect);
+			}
+			return options.render_derived_output ? options.render_derived_output(derived->second, values)
+			                                     : SubstituteDerivedOutputColumns(derived->second, values);
+		};
+		sign_fixup = BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, negative_zero_counts,
+		                                    positive_zero_counts, key_type, group_count_column, delta_rows,
+		                                    options.dialect, derive);
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {

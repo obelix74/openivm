@@ -198,6 +198,7 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
                                        const vector<string> &group_source_exprs, const string &distinct_col,
                                        const string &distinct_expr, const string &output_col,
                                        const string &count_star_col, const string &filter_sql,
+                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
                                        const string &catalog_prefix = "");
 string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const string &source_relation,
                                            const vector<string> &group_cols, const vector<string> &group_source_exprs,

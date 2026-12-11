@@ -1266,6 +1266,7 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
                                        const vector<string> &group_source_exprs, const string &distinct_col,
                                        const string &distinct_expr, const string &output_col,
                                        const string &count_star_col, const string &filter_sql,
+                                       const vector<string> &column_names, const vector<LogicalType> &column_types,
                                        const string &catalog_prefix) {
 	if (group_cols.empty() || group_cols.size() != group_source_exprs.size() || aux_table.empty() ||
 	    delta_source.empty() || last_update.empty() || distinct_col.empty() || distinct_expr.empty() ||
@@ -1289,14 +1290,63 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	string group_csv_i = SqlUtils::JoinQualifiedQuotedColumns(group_cols, "i");
 	BuildAliasedSourceLists(group_cols, group_source_exprs, group_select, group_by);
 
+	// Hidden zero-sign counts of floating group keys change with the rows a group holds, even when the group's row
+	// and distinct counts do not, e.g. when its only [-0.0] row is replaced by a [0.0] one.
+	auto group_sign_counts =
+	    DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX, SqlDialect::DUCKDB);
+	auto negative_zero_counts =
+	    DetectIndexedStateColumns(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX, SqlDialect::DUCKDB);
+	auto positive_zero_counts =
+	    DetectIndexedStateColumns(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX, SqlDialect::DUCKDB);
+	auto key_type = [&](const string &key) {
+		auto column = std::find(column_names.begin(), column_names.end(), key);
+		auto index = NumericCast<idx_t>(column - column_names.begin());
+		if (column == column_names.end() || index >= column_types.size()) {
+			throw InternalException("Floating group key %s has no stored type", key);
+		}
+		return column_types[index];
+	};
+	vector<string> sign_cols;
+	string sign_deltas;
+	string sign_selects;
+	string sign_sums;
+	string sign_changed;
+	string sign_delta_changed;
+	for (idx_t g = 0; g < group_cols.size(); g++) {
+		auto quoted_key = SqlUtils::QuoteIdentifier(group_cols[g]);
+		auto value = "(" + group_source_exprs[g] + ")";
+		auto add = [&](const unordered_map<string, string> &counts, const string &predicate) {
+			auto count = counts.find(quoted_key);
+			if (count == counts.end()) {
+				return;
+			}
+			sign_cols.push_back(count->second);
+			auto delta = "SUM(CASE WHEN " + predicate + " THEN " + mul + " ELSE 0 END)";
+			sign_deltas += ", " + delta + "::BIGINT AS " + count->second;
+			sign_delta_changed += " OR " + delta + " <> 0";
+			sign_selects += ", 0::BIGINT AS " + count->second;
+			sign_sums += ", SUM(" + count->second + ")::BIGINT AS " + count->second;
+			sign_changed += " OR SUM(" + count->second + ") <> 0";
+		};
+		add(group_sign_counts, SqlUtils::NegativeZeroSQL(value));
+		if (negative_zero_counts.count(quoted_key)) {
+			add(negative_zero_counts, SqlUtils::NestedSignedZeroSQL(value, key_type(group_cols[g]), true));
+			add(positive_zero_counts, SqlUtils::NestedSignedZeroSQL(value, key_type(group_cols[g]), false));
+		}
+	}
+	string sign_cols_dg;
+	for (auto &column : sign_cols) {
+		sign_cols_dg += ", " + column;
+	}
+
 	string sql;
 	sql += "CREATE OR REPLACE TEMP TABLE " + dinput_table + " AS\n  SELECT " + group_select + ", " + distinct_expr +
 	       " AS " + SqlUtils::QuoteIdentifier(distinct_col) + ", SUM(" + mul + ")::BIGINT AS dmult\n  FROM " + delta_q +
 	       "\n  WHERE " + base_filter + " AND " + distinct_expr + " IS NOT NULL\n  GROUP BY " + group_by + ", " +
 	       distinct_expr + "\n  HAVING SUM(" + mul + ") <> 0;\n\n";
 	sql += "CREATE OR REPLACE TEMP TABLE " + dgroups_table + " AS\n  SELECT " + group_select + ", SUM(" + mul +
-	       ")::BIGINT AS d_count_star\n  FROM " + delta_q + "\n  WHERE " + base_filter + "\n  GROUP BY " + group_by +
-	       "\n  HAVING SUM(" + mul + ") <> 0;\n\n";
+	       ")::BIGINT AS d_count_star" + sign_deltas + "\n  FROM " + delta_q + "\n  WHERE " + base_filter +
+	       "\n  GROUP BY " + group_by + "\n  HAVING SUM(" + mul + ") <> 0" + sign_delta_changed + ";\n\n";
 
 	vector<string> aux_match_cols = group_cols;
 	aux_match_cols.push_back(distinct_col);
@@ -1306,30 +1356,42 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	       "WHEN COALESCE(_aux._count, 0) > 0 AND COALESCE(_aux._count, 0) + i.dmult <= 0 THEN -1 ELSE 0 END AS dd\n"
 	       "  FROM " +
 	       dinput_table + " i LEFT JOIN " + aux_q + " _aux ON " + aux_match + "\n), dcount AS (\n  SELECT " +
+	       group_csv + ", SUM(dd)::BIGINT AS d_count_distinct, 0::BIGINT AS d_count_star" + sign_selects +
+	       "\n  FROM ddist WHERE dd <> 0 GROUP BY " + group_csv + "\n  UNION ALL\n  SELECT " + group_csv +
+	       ", 0::BIGINT AS d_count_distinct, d_count_star" + sign_cols_dg + " FROM " + dgroups_table + "\n)\nSELECT " +
 	       group_csv +
-	       ", SUM(dd)::BIGINT AS d_count_distinct, 0::BIGINT AS d_count_star\n  FROM ddist WHERE dd <> 0 GROUP BY " +
-	       group_csv + "\n  UNION ALL\n  SELECT " + group_csv + ", 0::BIGINT AS d_count_distinct, d_count_star FROM " +
-	       dgroups_table + "\n)\nSELECT " + group_csv +
-	       ", SUM(d_count_distinct)::BIGINT AS d_count_distinct, SUM(d_count_star)::BIGINT AS d_count_star\nFROM "
-	       "dcount GROUP BY " +
-	       group_csv + " HAVING SUM(d_count_distinct) <> 0 OR SUM(d_count_star) <> 0;\n\n";
+	       ", SUM(d_count_distinct)::BIGINT AS d_count_distinct, SUM(d_count_star)::BIGINT AS d_count_star" +
+	       sign_sums + "\nFROM dcount GROUP BY " + group_csv +
+	       " HAVING SUM(d_count_distinct) <> 0 OR SUM(d_count_star) <> 0" + sign_changed + ";\n\n";
 
 	string output_q = SqlUtils::QuoteIdentifier(output_col);
 	string mv_match = SqlUtils::BuildNullSafeMatch(group_cols, "v", "d");
 	string insert_cols = group_csv + ", " + output_q;
 	string insert_vals = SqlUtils::JoinQualifiedQuotedColumns(group_cols, "d") + ", d.d_count_distinct";
 	string update_set = output_q + " = COALESCE(v." + output_q + ", 0) + d.d_count_distinct";
+	vector<string> aggregates {output_q};
 	if (!count_star_col.empty()) {
 		string count_q = SqlUtils::QuoteIdentifier(count_star_col);
 		insert_cols += ", " + count_q;
 		insert_vals += ", d.d_count_star";
 		update_set += ", " + count_q + " = COALESCE(v." + count_q + ", 0) + d.d_count_star";
+		aggregates.push_back(count_q);
+	}
+	for (auto &column : sign_cols) {
+		insert_cols += ", " + column;
+		insert_vals += ", d." + column;
+		update_set += ", " + column + " = COALESCE(v." + column + ", 0) + d." + column;
+		aggregates.push_back(column);
 	}
 	sql += "MERGE INTO " + data_table + " v USING " + dagg_table + " d ON " + mv_match +
 	       "\nWHEN MATCHED THEN UPDATE SET " + update_set + "\nWHEN NOT MATCHED THEN INSERT (" + insert_cols +
 	       ") VALUES (" + insert_vals + ");\n\n";
 	auto emptied_group_col = count_star_col.empty() ? output_q : SqlUtils::QuoteIdentifier(count_star_col);
 	sql += "DELETE FROM " + data_table + " WHERE " + emptied_group_col + " <= 0;\n\n";
+	// A surviving zero key whose sign lost all support takes the sign its remaining rows hold.
+	sql += BuildGroupSignFixupSQL(data_table, group_cols, aggregates, group_sign_counts, negative_zero_counts,
+	                              positive_zero_counts, key_type, count_star_col,
+	                              dagg_table + " openivm_touched WHERE TRUE", SqlDialect::DUCKDB);
 	sql += "MERGE INTO " + aux_q + " _aux USING " + dinput_table + " i ON " + aux_match +
 	       "\nWHEN MATCHED THEN UPDATE SET _count = _aux._count + i.dmult\nWHEN NOT MATCHED AND i.dmult > 0 "
 	       "THEN INSERT (" +

@@ -1335,7 +1335,7 @@ query I
 SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
    AND string_agg(sql, ' ') LIKE '%array_contains(transform(%'
    AND NOT regexp_matches(string_agg(sql, ' '),
-       '(list_transform|list_contains|list_bool_or|list_aggr|struct_extract|struct_pack|signbit|lambda )')
+       '(list_transform|list_contains|list_bool_or|list_aggr|struct_extract|struct_pack|signbit|ascii|lambda )')
 FROM openivm_compile_with_facts('sph_nested_zero_{view}', '{"target_dialect":"spark","compile_only":true}')
 WHERE stmt_kind = 'data';
 ----
@@ -1396,6 +1396,69 @@ SELECT (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_list WHERE k = [
        (SELECT string_agg(k::VARCHAR, ',') FROM sph_nested_zero_aux WHERE k = [0.0::DOUBLE]);
 ----
 [0.0]	{'x': 0.0, 'y z': [0.0]}	[0.0]
+
+# A plain DOUBLE[] grouping key exports to every target. The zero-sign counts read a zero's sign from its text with
+# substring(), which Spark, Trino and PostgreSQL all have (ascii() is not a Trino function). PostgreSQL has no list
+# lambdas and the DuckDB-only key fix-up is never emitted there, so its program counts nothing for them.
+statement ok
+CREATE TABLE sph_dk(id INT, k DOUBLE[], v INT);
+
+statement ok
+INSERT INTO sph_dk VALUES (1, ['-0.0'::DOUBLE, 1.0], 1), (2, [2.0], 2), (3, [0.0, 1.0], 3);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_mv AS SELECT k, COUNT(*) c, SUM(v) s FROM sph_dk GROUP BY k;
+
+statement ok
+CREATE VIEW sph_dk_mv_expected AS SELECT k, COUNT(*) c, SUM(v) s FROM sph_dk GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_dk_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_dk VALUES (4, [0.0, 1.0], 4), (5, ['-0.0'::DOUBLE], 5), (6, [2.0], 6);
+
+statement ok
+DELETE FROM sph_dk WHERE id IN (1, 5);
+
+statement ok
+UPDATE sph_dk SET v = v + 10, k = [2.0] WHERE id = 3;
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%array_contains(transform(%'
+   AND string_agg(sql, ' ') ILIKE '%substring(%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|struct_extract|signbit)')
+FROM openivm_compile_with_facts('sph_dk_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%contains(transform(%'
+   AND string_agg(sql, ' ') ILIKE '%substr%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|list_transform|list_contains|struct_extract|signbit)')
+FROM openivm_compile_with_facts('sph_dk_mv', '{"target_dialect":"trino","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%openivm_group_neg_zero_count_0%'
+   AND NOT regexp_matches(string_agg(sql, ' '), '(ascii|transform|list_|contains|struct_extract|signbit|->)')
+FROM openivm_compile_with_facts('sph_dk_mv', '{"target_dialect":"postgres","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_dk_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dk_mv));
+----
+0
 
 # A struct field whose name matches a generated column name (field t0_g, column g) keeps its own name in Spark SQL:
 # the CTE column renaming leaves member names after a dereference alone.

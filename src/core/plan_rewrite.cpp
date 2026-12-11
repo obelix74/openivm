@@ -1940,16 +1940,18 @@ static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
 
 static constexpr const char *NESTED_VALUE_COLUMN = "openivm_value";
 
-// Binds a DuckDB SQL predicate over the column NESTED_VALUE_COLUMN, then substitutes `value` for that column.
+// Binds a DuckDB SQL predicate over the column NESTED_VALUE_COLUMN, then substitutes `value` for that column. The
+// column is a parameter carrying value's own type, since some types (e.g. unnamed STRUCTs) have no SQL spelling.
 static unique_ptr<Expression> BindValuePredicate(ClientContext &context, const string &predicate,
                                                  const Expression &value) {
-	auto statement =
-	    SqlUtils::TryParseSelect("SELECT " + predicate + " FROM (SELECT CAST(NULL AS " +
-	                             value.GetReturnType().ToString() + ") AS " + NESTED_VALUE_COLUMN + ") openivm_input");
+	auto statement = SqlUtils::TryParseSelect("SELECT " + predicate + " FROM (SELECT $1 AS " + NESTED_VALUE_COLUMN +
+	                                          ") openivm_input");
 	if (!statement) {
 		throw InternalException("OpenIVM could not parse the nested zero-sign predicate %s", predicate);
 	}
 	Planner planner(context);
+	const auto &type = value.GetReturnType();
+	planner.parameter_data.emplace(Identifier("1"), BoundParameterData(Value(type), type));
 	planner.CreatePlan(std::move(statement));
 	auto result = std::move(planner.plan->expressions[0]);
 	std::function<void(unique_ptr<Expression> &)> substitute = [&](unique_ptr<Expression> &expression) {
@@ -1961,6 +1963,56 @@ static unique_ptr<Expression> BindValuePredicate(ClientContext &context, const s
 	};
 	substitute(result);
 	return result;
+}
+
+// The operator in `op`'s subtree that defines `table` (a projection or an aggregate's aggregate index).
+static LogicalOperator *FindBindingSource(LogicalOperator &op, TableIndex table) {
+	if ((op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.Cast<LogicalProjection>().table_index == table) ||
+	    (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+	     op.Cast<LogicalAggregate>().aggregate_index == table)) {
+		return &op;
+	}
+	for (auto &child : op.children) {
+		if (auto *source = FindBindingSource(*child, table)) {
+			return source;
+		}
+	}
+	return nullptr;
+}
+
+void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &names) {
+	auto *top = &root;
+	if (top->type == LogicalOperatorType::LOGICAL_INSERT && !top->children.empty()) {
+		top = top->children[0].get();
+	}
+	auto bindings = top->GetColumnBindings();
+	for (idx_t i = 0; i < names.size() && i < bindings.size(); i++) {
+		if (!StringUtil::StartsWith(names[i], openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) &&
+		    !StringUtil::StartsWith(names[i], openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX)) {
+			continue;
+		}
+		auto binding = bindings[i];
+		// Follow column pass-throughs down to the count that defines the column.
+		while (auto *source = FindBindingSource(*top, binding.table_index)) {
+			auto &expressions = source->expressions;
+			if (binding.column_index.GetIndex() >= expressions.size()) {
+				break;
+			}
+			auto &expression = expressions[binding.column_index.GetIndex()];
+			if (expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				binding = expression->Cast<BoundColumnRefExpression>().Binding();
+				continue;
+			}
+			if (source->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+			    expression->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+				auto &count = expression->Cast<BoundAggregateExpression>();
+				if (count.Function().GetName().GetIdentifierName() == "count" && count.GetChildren().size() == 1) {
+					count.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+				}
+			}
+			break;
+		}
+	}
 }
 
 void InjectGroupSignCounts(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {

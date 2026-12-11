@@ -86,12 +86,13 @@ static bool ReachesFloatingLeaves(const LogicalType &type) {
 	}
 }
 
-// Uses only functions LPTS maps to Spark, Hive and Trino (list_transform, list_contains, struct_extract, ascii),
-// so the bound predicate and a stored expression rendered for those dialects stay valid there.
+// Uses only functions LPTS maps to Spark, Hive and Trino (list_transform, list_contains, struct field access), so
+// the bound predicate and a stored expression rendered for those dialects stay valid there. A zero's sign is the
+// first character of its text, read with substring(), which every target has.
 static string NestedSignedZero(const string &value, const LogicalType &type, bool negative, idx_t depth) {
 	if (type.IsFloating()) {
-		return "CASE WHEN " + value + " = 0 THEN ascii(CAST(" + value + " AS VARCHAR)) " + (negative ? "=" : "<>") +
-		       " 45 ELSE false END";
+		return "CASE WHEN " + value + " = 0 THEN substring(CAST(" + value + " AS VARCHAR), 1, 1) " +
+		       (negative ? "=" : "<>") + " '-' ELSE false END";
 	}
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
