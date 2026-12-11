@@ -2563,17 +2563,20 @@ UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM dl.other_observation.
 0
 
 # A full-refresh macro query resolves its internal names under the creation search path (#355).
+load {TEST_DIR}/macro_controller.db
+
 statement ok
+LOAD ducklake;
 ATTACH '{TEST_DIR}/macro_path.ducklake' AS macro_lake (TYPE ducklake, DATA_PATH '{TEST_DIR}/macro_path_files');
 CREATE TABLE macro_lake.facts AS SELECT range AS id, range % 3 AS g FROM range(10);
 CREATE TABLE macro_lake.source_ids AS SELECT 1::BIGINT AS id UNION ALL SELECT 4;
 CREATE MATERIALIZED VIEW macro_lake.reached AS SELECT id FROM macro_lake.source_ids;
-SET search_path = 'macro_lake.main,memory.main';
+SET search_path = 'macro_lake.main,macro_controller.main';
 
 statement ok
 CREATE MACRO macro_lake.lake_match(r) AS TABLE
   SELECT id, g FROM facts WHERE id IN (SELECT * FROM query_table(r));
-CREATE MACRO memory.main.native_match(r) AS TABLE
+CREATE MACRO macro_controller.main.native_match(r) AS TABLE
   SELECT id, g FROM facts WHERE id IN (SELECT * FROM query_table(r));
 
 statement ok
@@ -2581,10 +2584,10 @@ CREATE MATERIALIZED VIEW macro_lake.mv_lake_macro AS SELECT id AS x, g FROM lake
 
 statement ok
 CREATE MATERIALIZED VIEW macro_lake.mv_native_macro AS SELECT id AS x, g FROM native_match('reached');
-CREATE MATERIALIZED VIEW memory.main.mv_tx_macro AS SELECT id AS x, g FROM native_match('reached');
+CREATE MATERIALIZED VIEW macro_controller.main.mv_tx_macro AS SELECT id AS x, g FROM native_match('reached');
 
 statement ok
-USE memory;
+USE macro_controller;
 SET openivm_cascade_refresh = 'upstream';
 
 query TI
