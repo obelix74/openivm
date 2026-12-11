@@ -1349,3 +1349,82 @@ WHERE step_name = 'generate_refresh_sql.dispatch'
 
 statement ok
 RESET openivm_profile_refresh;
+
+# Recovery must consume the same rows in the result and in its auxiliary counts.
+statement ok
+SET openivm_stateful_auxstate = true;
+SET openivm_profile_refresh = true;
+CREATE TABLE expiry.stateful_vals(g INT, v INT);
+CREATE TABLE expiry.unrelated(i INT);
+INSERT INTO expiry.stateful_vals VALUES (1, -10);
+CREATE MATERIALIZED VIEW expiry.gap_distinct AS
+SELECT g, COUNT(DISTINCT v) AS c FROM expiry.stateful_vals GROUP BY g;
+CREATE MATERIALIZED VIEW expiry.gap_filtered_count AS
+SELECT COUNT(*) AS n FROM (SELECT g, SUM(v) AS total FROM expiry.stateful_vals GROUP BY g) q WHERE total > 0;
+CREATE VIEW gap_distinct_expected AS
+SELECT g, COUNT(DISTINCT v) AS c FROM expiry.stateful_vals GROUP BY g;
+CREATE VIEW gap_filtered_count_expected AS
+SELECT COUNT(*) AS n FROM (SELECT g, SUM(v) AS total FROM expiry.stateful_vals GROUP BY g) q WHERE total > 0;
+
+query TII
+SELECT view_sql_name, type, aggregate_decomposition_json IS NOT NULL FROM openivm_views
+WHERE view_sql_name IN ('gap_distinct', 'gap_filtered_count') ORDER BY view_sql_name;
+----
+gap_distinct	11	false
+gap_filtered_count	1	true
+
+statement ok
+INSERT INTO expiry.stateful_vals VALUES (1, 20);
+INSERT INTO expiry.unrelated VALUES (1);
+SET VARIABLE expired_unrelated = (SELECT id FROM expiry.current_snapshot());
+INSERT INTO expiry.unrelated VALUES (2);
+CALL ducklake_expire_snapshots('expiry', versions => [getvariable('expired_unrelated')]);
+
+foreach mv gap_distinct gap_filtered_count
+
+statement ok
+PRAGMA refresh('expiry.{mv}');
+
+query I
+SELECT count(*) FROM (
+    (FROM expiry.{mv} EXCEPT ALL FROM {mv}_expected)
+    UNION ALL
+    (FROM {mv}_expected EXCEPT ALL FROM expiry.{mv})
+);
+----
+0
+
+endloop
+
+# The duplicate contributes to SUM but does not introduce another distinct value or positive group.
+statement ok
+INSERT INTO expiry.stateful_vals VALUES (1, 20);
+
+foreach mv gap_distinct gap_filtered_count
+
+statement ok
+PRAGMA refresh('expiry.{mv}');
+
+query I
+SELECT count(*) FROM (
+    (FROM expiry.{mv} EXCEPT ALL FROM {mv}_expected)
+    UNION ALL
+    (FROM {mv}_expected EXCEPT ALL FROM expiry.{mv})
+);
+----
+0
+
+query II
+SELECT COUNT(*) FILTER (WHERE detail LIKE '%metadata_requires_full_refresh=true%'),
+       COUNT(*) FILTER (WHERE detail LIKE 'refresh_type=%')
+FROM openivm_refresh_profile
+WHERE step_name = 'generate_refresh_sql.dispatch'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = '{mv}');
+----
+1	1
+
+endloop
+
+statement ok
+RESET openivm_stateful_auxstate;
+RESET openivm_profile_refresh;
