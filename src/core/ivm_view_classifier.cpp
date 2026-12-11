@@ -708,10 +708,13 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	if (model.group_recompute_affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF &&
 	    !input.stored_query_has_top_k) {
 		auto key = DeriveDirectSourceGroupKey(*input.facts, *input.output_names);
-		if (!key.empty()) {
-			model.group_columns = {key};
+		if (!key.first.empty()) {
+			model.group_columns = {key.first};
+			if (!key.second.empty()) {
+				model.group_recompute_source_key = key.second;
+			}
 			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
-			OPENIVM_DEBUG_PRINT("[CREATE MV] Proven source-key-local GROUP_RECOMPUTE on '%s'\n", key.c_str());
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Proven source-key-local GROUP_RECOMPUTE on '%s'\n", key.first.c_str());
 		}
 	}
 }
