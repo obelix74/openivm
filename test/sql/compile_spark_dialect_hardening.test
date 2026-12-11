@@ -1482,3 +1482,48 @@ query I
 SELECT count(*) FROM ((SELECT * FROM sph_member_alias_mv EXCEPT ALL SELECT * FROM sph_member_alias_mv_expected) UNION ALL (SELECT * FROM sph_member_alias_mv_expected EXCEPT ALL SELECT * FROM sph_member_alias_mv));
 ----
 0
+
+# A string literal holding a quote and now() stays a literal in Spark SQL: the refresh rewrite that maps now() to
+# current_timestamp() tokenizes Spark's backslash-escaped literals, so it leaves 'a\'now()' alone.
+statement ok
+CREATE TABLE sph_now(id INT, note VARCHAR);
+
+statement ok
+INSERT INTO sph_now VALUES (1, 'a''now()'), (2, 'b'), (3, 'x''now()');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_now_mv AS
+    SELECT note, COUNT(*) c, MAX(concat(note, '-a''now()')) t FROM sph_now WHERE note <> 'x''now()' GROUP BY note;
+
+statement ok
+CREATE VIEW sph_now_mv_expected AS
+    SELECT note, COUNT(*) c, MAX(concat(note, '-a''now()')) t FROM sph_now WHERE note <> 'x''now()' GROUP BY note;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_now_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_now VALUES (4, 'a''now()'), (5, 'c'), (6, 'x''now()');
+
+statement ok
+DELETE FROM sph_now WHERE id = 2;
+
+statement ok
+UPDATE sph_now SET note = 'b' WHERE id = 5;
+
+query II
+SELECT bool_or(contains(sql, '''x\''now()''')) AND bool_or(contains(sql, '''-a\''now()''')),
+       bool_or(contains(sql, '\''current_timestamp()'))
+FROM openivm_compile_with_facts('sph_now_mv', '{"target_dialect":"spark","compile_only":true}');
+----
+true	false
+
+statement ok
+PRAGMA refresh('sph_now_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_now_mv EXCEPT ALL SELECT * FROM sph_now_mv_expected) UNION ALL (SELECT * FROM sph_now_mv_expected EXCEPT ALL SELECT * FROM sph_now_mv));
+----
+0
