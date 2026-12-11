@@ -1604,6 +1604,148 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd EXCEPT ALL SELE
 ----
 0
 
+# A forced full refresh renders the stored query for every target, so no DuckDB lambdas reach PostgreSQL or Trino.
+statement ok
+SET openivm_refresh_mode = 'full';
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda |struct_extract)'))
+FROM openivm_compile_with_facts('sph_dk_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+# The hidden zero-sign counts are found by their reserved output names. A STRUCT(x DOUBLE) key's counts use
+# struct_extract and no lambda, which PostgreSQL never sees; a user COUNT whose text mentions openivm_zero_ is kept.
+statement ok
+CREATE TABLE sph_sk(id INT, st STRUCT(x DOUBLE), g INT, s VARCHAR);
+
+statement ok
+INSERT INTO sph_sk VALUES (1, {'x': '-0.0'}, 1, 'openivm_zero_0'), (2, {'x': 1.0}, 1, 'a'), (3, {'x': '-0.0'}, 2, 'b');
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sk_mv AS SELECT st, COUNT(*) c FROM sph_sk GROUP BY st;
+
+statement ok
+CREATE VIEW sph_sk_mv_expected AS SELECT st, COUNT(*) c FROM sph_sk GROUP BY st;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sk_nullif AS SELECT g, COUNT(DISTINCT NULLIF(s, 'openivm_zero_0')) AS c FROM sph_sk GROUP BY g;
+
+statement ok
+CREATE VIEW sph_sk_nullif_expected AS SELECT g, COUNT(DISTINCT NULLIF(s, 'openivm_zero_0')) AS c FROM sph_sk GROUP BY g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'sph_sk_%' ORDER BY 1;
+----
+sph_sk_mv	0
+sph_sk_nullif	6
+
+statement ok
+INSERT INTO sph_sk VALUES (4, {'x': 0.0}, 2, 'openivm_zero_0'), (5, {'x': 7.0}, 3, 'c');
+
+statement ok
+DELETE FROM sph_sk WHERE id IN (1, 5);
+
+statement ok
+UPDATE sph_sk SET s = 'd', st = {'x': 0.0} WHERE id = 3;
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(struct_extract|list_|transform|lambda |signbit)'))
+FROM openivm_compile_with_facts('sph_sk_mv', '{"target_dialect":"postgres","compile_only":true}');
+----
+true
+
+foreach dialect spark trino
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(struct_extract|list_transform|lambda |signbit)'))
+FROM openivm_compile_with_facts('sph_sk_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+foreach dialect postgres trino spark
+
+query I
+SELECT bool_or(regexp_matches(sql, '(?i)count\(DISTINCT\s+(\(\s*)*(nullif\(|CASE WHEN \(?s\)? = )')) AND bool_or(contains(sql, 'openivm_zero_0'))
+FROM openivm_compile_with_facts('sph_sk_nullif', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+foreach view mv nullif
+
+statement ok
+PRAGMA refresh('sph_sk_${view}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sk_${view}));
+----
+0
+
+endloop
+
+# The COUNT(DISTINCT) aux path matches its sign counts by raw key name, so a key that needs quoting (select) still
+# gets its repair in every dialect.
+statement ok
+CREATE TABLE sph_sel(id INT, "select" DOUBLE, v INT);
+
+statement ok
+INSERT INTO sph_sel VALUES (1, '-0.0', 1), (2, 2.0, 2);
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sel_cd AS SELECT "select", count(DISTINCT v) n FROM sph_sel GROUP BY "select";
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_sel_cd_expected AS SELECT "select", count(DISTINCT v) n FROM sph_sel GROUP BY "select";
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_sel_cd';
+----
+11
+
+statement ok
+INSERT INTO sph_sel VALUES (3, 0.0, 1), (4, 5.0, 4);
+
+statement ok
+DELETE FROM sph_sel WHERE id IN (1, 4);
+
+statement ok
+UPDATE sph_sel SET v = 3 WHERE id = 2;
+
+foreach dialect duckdb spark trino postgres
+
+query I
+SELECT bool_or(regexp_matches(sql, '(?is)^UPDATE .*openivm_data.* SET .select. = CASE WHEN')) AND NOT bool_or(contains(sql, 'signbit') AND '${dialect}' <> 'duckdb')
+FROM openivm_compile_with_facts('sph_sel_cd', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_sel_cd');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_cd));
+----
+0
+
 # A struct field whose name matches a generated column name (field t0_g, column g) keeps its own name in Spark SQL:
 # the CTE column renaming leaves member names after a dereference alone.
 statement ok

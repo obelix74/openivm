@@ -1579,14 +1579,21 @@ const string &IndexedStateColumn(const vector<string> &columns, const string &st
 	return columns[index];
 }
 
-unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
-                                                        SqlDialect dialect) {
+unordered_map<string, string> IndexedStateColumnMap(const vector<string> &columns, const string &prefix) {
 	unordered_map<string, string> result;
 	for (auto &column : columns) {
 		if (StringUtil::StartsWith(column, prefix)) {
-			result[SqlUtils::QuoteIdentifier(IndexedStateColumn(columns, column, prefix), dialect)] =
-			    SqlUtils::QuoteIdentifier(column, dialect);
+			result[IndexedStateColumn(columns, column, prefix)] = column;
 		}
+	}
+	return result;
+}
+
+unordered_map<string, string> DetectIndexedStateColumns(const vector<string> &columns, const string &prefix,
+                                                        SqlDialect dialect) {
+	unordered_map<string, string> result;
+	for (auto &entry : IndexedStateColumnMap(columns, prefix)) {
+		result[SqlUtils::QuoteIdentifier(entry.first, dialect)] = SqlUtils::QuoteIdentifier(entry.second, dialect);
 	}
 	return result;
 }
@@ -1696,23 +1703,24 @@ string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &ke
 	for (auto &key : keys) {
 		auto quoted_key = SqlUtils::QuoteIdentifier(key, dialect);
 		key_values[key] = quoted_key;
-		auto negative_zeros = negative_zero_counts.find(quoted_key);
-		auto positive_zeros = positive_zero_counts.find(quoted_key);
+		auto negative_zeros = negative_zero_counts.find(key);
+		auto positive_zeros = positive_zero_counts.find(key);
 		if (negative_zeros != negative_zero_counts.end() && positive_zeros != positive_zero_counts.end() &&
 		    dialect == SqlDialect::DUCKDB) {
 			auto type = key_type(key);
-			auto to_positive = "(" + negative_zeros->second + " = 0 AND " +
-			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, true) + ")";
-			auto to_negative = "(" + positive_zeros->second + " = 0 AND " +
-			                   SqlUtils::NestedSignedZeroSQL(quoted_key, type, false) + ")";
-			key_values[key] =
-			    SqlUtils::NestedZeroRepresentativeSQL(quoted_key, type, negative_zeros->second, positive_zeros->second);
+			auto negative_count = SqlUtils::QuoteIdentifier(negative_zeros->second, dialect);
+			auto positive_count = SqlUtils::QuoteIdentifier(positive_zeros->second, dialect);
+			auto to_positive =
+			    "(" + negative_count + " = 0 AND " + SqlUtils::NestedSignedZeroSQL(quoted_key, type, true) + ")";
+			auto to_negative =
+			    "(" + positive_count + " = 0 AND " + SqlUtils::NestedSignedZeroSQL(quoted_key, type, false) + ")";
+			key_values[key] = SqlUtils::NestedZeroRepresentativeSQL(quoted_key, type, negative_count, positive_count);
 			assignments.push_back(quoted_key + " = " + key_values[key]);
 			flips.push_back(to_positive);
 			flips.push_back(to_negative);
 			continue;
 		}
-		auto count = group_sign_counts.find(quoted_key);
+		auto count = group_sign_counts.find(key);
 		if (count == group_sign_counts.end()) {
 			assignments.push_back(quoted_key + " = " + quoted_key);
 			continue;
@@ -1720,7 +1728,7 @@ string BuildGroupSignFixupSQL(const string &data_table, const vector<string> &ke
 		if (group_count_column.empty()) {
 			throw InternalException("Floating group key %s has no group count to anchor its sign", quoted_key);
 		}
-		auto &negative = count->second;
+		auto negative = SqlUtils::QuoteIdentifier(count->second, dialect);
 		auto is_negative = SqlUtils::NegativeZeroSQL(quoted_key, dialect);
 		auto flip = "(" + quoted_key + " = 0 AND CASE WHEN " + negative + " = 0 THEN " + is_negative + " ELSE " +
 		            negative + " = " + SqlUtils::QuoteIdentifier(group_count_column, dialect) + " AND NOT " +
@@ -2102,9 +2110,11 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			           : "CASE WHEN " + SqlUtils::QuoteIdentifier(group_count_column, options.dialect) + " > 0 THEN " +
 			                 rendered + " ELSE NULL END";
 		};
-		sign_fixup = BuildGroupSignFixupSQL(data_table, keys, aggregates, group_sign_counts, negative_zero_counts,
-		                                    positive_zero_counts, key_type, group_count_column, delta_rows,
-		                                    options.dialect, derive);
+		sign_fixup = BuildGroupSignFixupSQL(
+		    data_table, keys, aggregates, IndexedStateColumnMap(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX),
+		    IndexedStateColumnMap(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX),
+		    IndexedStateColumnMap(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX), key_type,
+		    group_count_column, delta_rows, options.dialect, derive);
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {

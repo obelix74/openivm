@@ -1965,22 +1965,120 @@ static unique_ptr<Expression> BindValuePredicate(ClientContext &context, const s
 	return result;
 }
 
-void NeutralizeNestedZeroCounts(LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-		for (auto &expression : op.expressions) {
-			if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-				continue;
-			}
-			auto &count = expression->Cast<BoundAggregateExpression>();
-			// The injected counts are the only ones binding a lambda over an openivm_zero_<depth> element.
-			if (count.Function().GetName().GetIdentifierName() == "count" && count.GetChildren().size() == 1 &&
-			    count.GetChildren()[0]->ToString().find(SqlUtils::NESTED_ZERO_ELEMENT_PREFIX) != string::npos) {
-				count.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+static bool IsNestedZeroCountName(const string &name) {
+	return StringUtil::StartsWith(name, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) ||
+	       StringUtil::StartsWith(name, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
+}
+
+// The operator in `op`'s subtree that defines `table` (a projection, or an aggregate's aggregate index).
+static LogicalOperator *FindBindingSource(LogicalOperator &op, TableIndex table) {
+	if ((op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.Cast<LogicalProjection>().table_index == table) ||
+	    (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+	     op.Cast<LogicalAggregate>().aggregate_index == table)) {
+		return &op;
+	}
+	for (auto &child : op.children) {
+		if (auto *source = FindBindingSource(*child, table)) {
+			return source;
+		}
+	}
+	return nullptr;
+}
+
+// The expression that defines `binding`, following column pass-throughs; nullptr when it is not a projection or
+// aggregate expression (e.g. a scan column or a group).
+static unique_ptr<Expression> *FindDefinition(LogicalOperator &root, ColumnBinding binding) {
+	while (auto *source = FindBindingSource(root, binding.table_index)) {
+		if (binding.column_index.GetIndex() >= source->expressions.size()) {
+			return nullptr;
+		}
+		auto &expression = source->expressions[binding.column_index.GetIndex()];
+		if (expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return &expression;
+		}
+		binding = expression->Cast<BoundColumnRefExpression>().Binding();
+	}
+	return nullptr;
+}
+
+static void CollectColumnBindings(const Expression &expression, vector<ColumnBinding> &bindings) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		bindings.push_back(expression.Cast<BoundColumnRefExpression>().Binding());
+	}
+	ExpressionIterator::EnumerateChildren(expression,
+	                                      [&](const Expression &child) { CollectColumnBindings(child, bindings); });
+}
+
+static idx_t CountBindingUses(LogicalOperator &op, ColumnBinding binding) {
+	idx_t uses = 0;
+	for (auto &expression : op.expressions) {
+		vector<ColumnBinding> bindings;
+		CollectColumnBindings(*expression, bindings);
+		uses += NumericCast<idx_t>(std::count(bindings.begin(), bindings.end(), binding));
+	}
+	for (auto &child : op.children) {
+		uses += CountBindingUses(*child, binding);
+	}
+	return uses;
+}
+
+// Make the hidden nested zero-sign count at `binding` count nothing, including an argument computed below it.
+static void NeutralizeNestedZeroCount(LogicalOperator &root, ColumnBinding binding) {
+	auto definition = FindDefinition(root, binding);
+	if (!definition || (*definition)->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+		return;
+	}
+	auto &count = (*definition)->Cast<BoundAggregateExpression>();
+	if (count.Function().GetName().GetIdentifierName() != "count" || count.GetChildren().size() != 1) {
+		return;
+	}
+	auto &argument = count.GetChildrenMutable()[0];
+	vector<ColumnBinding> inputs;
+	CollectColumnBindings(*argument, inputs);
+	argument = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+	// The optimizer may compute parts of the argument (e.g. struct_extract) in a projection below; drop those too
+	// once nothing else reads them.
+	for (auto &input : inputs) {
+		auto definition = FindDefinition(root, input);
+		if (definition && CountBindingUses(root, input) == 0) {
+			*definition = make_uniq<BoundConstantExpression>(Value((*definition)->GetReturnType()));
+		}
+	}
+}
+
+static void CollectNestedZeroCountOutputs(LogicalOperator &op, vector<ColumnBinding> &bindings) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	    op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto table = op.type == LogicalOperatorType::LOGICAL_PROJECTION ? op.Cast<LogicalProjection>().table_index
+		                                                                : op.Cast<LogicalAggregate>().aggregate_index;
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			if (IsNestedZeroCountName(op.expressions[i]->GetAlias().GetIdentifierName())) {
+				bindings.emplace_back(table, ProjectionIndex(i));
 			}
 		}
 	}
 	for (auto &child : op.children) {
-		NeutralizeNestedZeroCounts(*child);
+		CollectNestedZeroCountOutputs(*child, bindings);
+	}
+}
+
+void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &root_names) {
+	vector<ColumnBinding> counts;
+	// The hidden columns keep their reserved names: as named outputs of the plan, and as aliases wherever the stored
+	// query that defines them is planned (possibly wrapped, e.g. in an affected-key query).
+	auto *top = &root;
+	if (top->type == LogicalOperatorType::LOGICAL_INSERT && !top->children.empty()) {
+		top = top->children[0].get();
+	}
+	auto outputs = top->GetColumnBindings();
+	for (idx_t i = 0; i < root_names.size() && i < outputs.size(); i++) {
+		if (IsNestedZeroCountName(root_names[i])) {
+			counts.push_back(outputs[i]);
+		}
+	}
+	CollectNestedZeroCountOutputs(root, counts);
+	for (auto &binding : counts) {
+		NeutralizeNestedZeroCount(root, binding);
 	}
 }
 

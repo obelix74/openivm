@@ -101,7 +101,7 @@ static string NestedSignedZero(const string &value, const LogicalType &type, boo
 	}
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
-		auto element = string(SqlUtils::NESTED_ZERO_ELEMENT_PREFIX) + to_string(depth);
+		auto element = "openivm_zero_" + to_string(depth);
 		return "COALESCE(list_contains(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
 		       NestedSignedZero(element, child, negative, depth + 1) + ", false)), true), false)";
 	}
@@ -128,7 +128,7 @@ static string NestedZeroSign(const string &value, const LogicalType &type, bool 
 	}
 	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
 		auto &child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
-		auto element = string(SqlUtils::NESTED_ZERO_ELEMENT_PREFIX) + to_string(depth);
+		auto element = "openivm_zero_" + to_string(depth);
 		auto list = "list_transform(" + value + ", lambda " + element + ": " +
 		            NestedZeroSign(element, child, negative, depth + 1) + ")";
 		return type.id() == LogicalTypeId::LIST ? list : "CAST(" + list + " AS " + type.ToString() + ")";

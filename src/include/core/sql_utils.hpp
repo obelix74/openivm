@@ -38,8 +38,6 @@ public:
 	// DuckDB SQL testing whether a nested value holds a zero of the given sign at any floating leaf, written with
 	// functions LPTS renders for Spark, Hive and Trino. Empty when the type is not nested or reaches a floating
 	// leaf only through a MAP, UNION or VARIANT.
-	// Names the lambda elements of NestedSignedZeroSQL (with their depth); no other SQL OpenIVM binds uses it.
-	static constexpr const char *NESTED_ZERO_ELEMENT_PREFIX = "openivm_zero_";
 	static string NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative);
 	// Whether the target's SQL has list lambdas (transform/array_contains), which NestedSignedZeroSQL needs.
 	static bool DialectHasListLambdas(SqlDialect dialect);

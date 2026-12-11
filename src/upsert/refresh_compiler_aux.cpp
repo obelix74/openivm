@@ -1291,12 +1291,9 @@ string CompileCountDistinctIncremental(
 
 	// Hidden zero-sign counts of floating group keys change with the rows a group holds, even when the group's row
 	// and distinct counts do not, e.g. when its only [-0.0] row is replaced by a [0.0] one.
-	auto group_sign_counts =
-	    DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX, SqlDialect::DUCKDB);
-	auto negative_zero_counts =
-	    DetectIndexedStateColumns(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX, SqlDialect::DUCKDB);
-	auto positive_zero_counts =
-	    DetectIndexedStateColumns(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX, SqlDialect::DUCKDB);
+	auto group_sign_counts = IndexedStateColumnMap(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
+	auto negative_zero_counts = IndexedStateColumnMap(column_names, openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX);
+	auto positive_zero_counts = IndexedStateColumnMap(column_names, openivm::GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX);
 	auto key_type = [&](const string &key) {
 		auto column = std::find(column_names.begin(), column_names.end(), key);
 		auto index = NumericCast<idx_t>(column - column_names.begin());
@@ -1312,27 +1309,28 @@ string CompileCountDistinctIncremental(
 	string sign_changed;
 	string sign_delta_changed;
 	for (idx_t g = 0; g < group_cols.size(); g++) {
-		auto quoted_key = SqlUtils::QuoteIdentifier(group_cols[g]);
+		auto &key = group_cols[g];
 		auto value = "(" + group_source_exprs[g] + ")";
 		auto add = [&](const unordered_map<string, string> &counts, const string &predicate) {
-			auto count = counts.find(quoted_key);
-			if (count == counts.end()) {
+			auto entry = counts.find(key);
+			if (entry == counts.end()) {
 				return;
 			}
-			sign_cols.push_back(count->second);
+			auto count = SqlUtils::QuoteIdentifier(entry->second);
+			sign_cols.push_back(count);
 			auto delta = "SUM(CASE WHEN " + predicate + " THEN " + mul + " ELSE 0 END)";
-			sign_deltas += ", " + delta + "::BIGINT AS " + count->second;
+			sign_deltas += ", " + delta + "::BIGINT AS " + count;
 			sign_delta_changed += " OR " + delta + " <> 0";
-			sign_selects += ", 0::BIGINT AS " + count->second;
-			sign_sums += ", SUM(" + count->second + ")::BIGINT AS " + count->second;
-			sign_changed += " OR SUM(" + count->second + ") <> 0";
+			sign_selects += ", 0::BIGINT AS " + count;
+			sign_sums += ", SUM(" + count + ")::BIGINT AS " + count;
+			sign_changed += " OR SUM(" + count + ") <> 0";
 		};
 		add(group_sign_counts, SqlUtils::NegativeZeroSQL(value));
-		if (negative_zero_counts.count(quoted_key)) {
+		if (negative_zero_counts.count(key)) {
 			// The nested predicate needs list lambdas; render it for the target, which spells them its own way. A
 			// target without them never runs the native key repair, so its counts count nothing.
 			for (bool negative : {true, false}) {
-				auto predicate = SqlUtils::NestedSignedZeroSQL(value, key_type(group_cols[g]), negative);
+				auto predicate = SqlUtils::NestedSignedZeroSQL(value, key_type(key), negative);
 				if (!SqlUtils::DialectHasListLambdas(dialect)) {
 					predicate = "false";
 				} else if (render_input_expression) {

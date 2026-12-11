@@ -396,7 +396,11 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 			rewriter.VisitOperator(plan);
 		}
 		if (!SqlUtils::DialectHasListLambdas(dialect)) {
-			NeutralizeNestedZeroCounts(*plan);
+			vector<string> names;
+			for (auto &name : planner.names) {
+				names.push_back(name.GetIdentifierName());
+			}
+			NeutralizeNestedZeroCounts(*plan, names);
 		}
 		auto ast = LogicalPlanToAst(context, plan, dialect,
 		                            dialect == SqlDialect::DUCKDB ? SnapshotResolver() : time_travel_pins.Resolver(),
@@ -1176,7 +1180,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
 		auto aux_rebuild = rebuild_aux_state(source_sql);
-		if (target_dialect == SqlDialect::SPARK || (!view_time_travel_pins.Empty() && !duckdb_target)) {
+		// The stored query is DuckDB SQL (with list lambdas for nested zero-sign counts); render it for the target.
+		if (!duckdb_target) {
 			source_sql = RenderStoredViewQueryForDialect(
 			    con, source_sql, vector<string>(), target_dialect, view_time_travel_pins,
 			    /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
@@ -2313,7 +2318,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::FULL_REFRESH: {
 		string full_recompute_query = view_query_sql;
 		auto aux_rebuild = rebuild_aux_state(full_recompute_query);
-		if (target_dialect == SqlDialect::SPARK) {
+		if (!duckdb_target) {
 			full_recompute_query =
 			    RenderStoredViewQueryForDialect(con, full_recompute_query, SqlUtils::WithoutMultiplicity(column_names),
 			                                    target_dialect, view_time_travel_pins);
@@ -2504,7 +2509,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					PreserveBinaryCollationsForSerialization(*plan);
 				}
 				if (!SqlUtils::DialectHasListLambdas(dialect)) {
-					NeutralizeNestedZeroCounts(*plan);
+					NeutralizeNestedZeroCounts(*plan, column_names);
 				}
 				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
 				                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()
