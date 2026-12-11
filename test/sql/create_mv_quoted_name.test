@@ -1188,3 +1188,292 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# Filtered stars pass columns through like bare stars; stars are described by binding their whole SELECT, so
+# grouping and aggregates in REPLACE stay valid; an inner CTE shadows its outer namesake.
+statement ok
+CREATE TABLE on_w(id INT, "a,b" INT, ab INT, c INT);
+
+statement ok
+INSERT INTO on_w VALUES (1, 1, 2, 3), (2, 4, 5, 6), (3, NULL, 7, 8);
+
+statement ok
+CREATE TABLE on_g(k INT, v INT);
+
+statement ok
+INSERT INTO on_g VALUES (1, 1), (1, 2), (2, 5), (NULL, 7);
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_like AS SELECT * LIKE 'a%' FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_like AS SELECT * LIKE 'a%' FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_glob AS SELECT * GLOB 'a*', c + 1 FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_glob AS SELECT * GLOB 'a*', c + 1 AS c_1 FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_similar AS SELECT * SIMILAR TO 'a.*', c FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_similar AS SELECT * SIMILAR TO 'a.*', c FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_notlike AS SELECT * NOT LIKE 'a%', c + 1 FROM on_w;
+
+statement ok
+CREATE VIEW on_flt_pv_notlike AS SELECT * NOT LIKE 'a%', c + 1 AS c_1 FROM on_w;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_replaceagg AS SELECT * REPLACE (SUM(v) AS v), SUM(v) FROM on_g GROUP BY k;
+
+statement ok
+CREATE VIEW on_flt_pv_replaceagg AS SELECT * REPLACE (SUM(v) AS v), SUM(v) AS sum_v FROM on_g GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_flt_mv_shadow AS WITH c AS (SELECT v FROM on_g) (WITH c AS (SELECT k FROM on_g) SELECT *, k + 1 FROM c) UNION ALL SELECT k, k + 1 FROM on_g;
+
+statement ok
+CREATE VIEW on_flt_pv_shadow AS WITH c AS (SELECT v FROM on_g) (WITH c AS (SELECT k FROM on_g) SELECT *, k + 1 AS k_1 FROM c) UNION ALL SELECT k, k + 1 FROM on_g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_flt_mv_%' ORDER BY view_sql_name;
+----
+on_flt_mv_glob	2
+on_flt_mv_like	2
+on_flt_mv_notlike	2
+on_flt_mv_replaceagg	0
+on_flt_mv_shadow	2
+on_flt_mv_similar	2
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_like';
+----
+a,b | ab
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_glob';
+----
+a,b | ab | c_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_similar';
+----
+a,b | ab | c
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_notlike';
+----
+id | c | c_1
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_replaceagg';
+----
+k | v | sum_v
+
+query T
+SELECT string_agg(column_name, ' | ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'on_flt_mv_shadow';
+----
+k | k_1
+
+query I
+SELECT count(*) FROM (
+    SELECT replace(table_name, 'on_flt_mv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_flt_mv_%' GROUP BY ALL
+) mv FULL JOIN (
+    SELECT replace(table_name, 'on_flt_pv_', '') AS k, list(column_name ORDER BY ordinal_position) AS cols
+    FROM information_schema.columns WHERE table_name LIKE 'on_flt_pv_%' GROUP BY ALL
+) pv USING (k) WHERE mv.cols IS DISTINCT FROM pv.cols;
+----
+0
+
+query I
+SELECT count(*) FROM on_flt_mv_like WHERE "a,b" IS NOT NULL;
+----
+2
+
+statement ok
+INSERT INTO on_w VALUES (4, 9, 9, 9), (5, 1, 1, 1);
+
+statement ok
+UPDATE on_w SET "a,b" = "a,b" + 10, c = 0 WHERE id IN (1, 4);
+
+statement ok
+DELETE FROM on_w WHERE id IN (2, 5);
+
+statement ok
+INSERT INTO on_g VALUES (3, 4), (2, 6), (1, 9);
+
+statement ok
+UPDATE on_g SET v = v * 10, k = 3 WHERE v IN (1, 6);
+
+statement ok
+DELETE FROM on_g WHERE v IN (5, 9);
+
+statement ok
+PRAGMA refresh('on_flt_mv_like');
+
+statement ok
+PRAGMA refresh('on_flt_mv_glob');
+
+statement ok
+PRAGMA refresh('on_flt_mv_similar');
+
+statement ok
+PRAGMA refresh('on_flt_mv_notlike');
+
+statement ok
+PRAGMA refresh('on_flt_mv_replaceagg');
+
+statement ok
+PRAGMA refresh('on_flt_mv_shadow');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_like EXCEPT ALL SELECT * FROM on_flt_pv_like)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_like EXCEPT ALL SELECT * FROM on_flt_mv_like)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_glob EXCEPT ALL SELECT * FROM on_flt_pv_glob)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_glob EXCEPT ALL SELECT * FROM on_flt_mv_glob)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_similar EXCEPT ALL SELECT * FROM on_flt_pv_similar)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_similar EXCEPT ALL SELECT * FROM on_flt_mv_similar)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_notlike EXCEPT ALL SELECT * FROM on_flt_pv_notlike)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_notlike EXCEPT ALL SELECT * FROM on_flt_mv_notlike)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_replaceagg EXCEPT ALL SELECT * FROM on_flt_pv_replaceagg)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_replaceagg EXCEPT ALL SELECT * FROM on_flt_mv_replaceagg)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM on_flt_mv_shadow EXCEPT ALL SELECT * FROM on_flt_pv_shadow)
+    UNION ALL
+    (SELECT * FROM on_flt_pv_shadow EXCEPT ALL SELECT * FROM on_flt_mv_shadow)
+);
+----
+0
+
+# Replacing an incremental view by one stored from its original SQL (and back), with a dependent MV, publishes
+# and remaps the stored query's real columns.
+statement ok
+CREATE TABLE on_rp(k INT, v INT);
+
+statement ok
+INSERT INTO on_rp VALUES (1, 1), (1, 2), (2, 5);
+
+statement ok
+CREATE VIEW on_rp_expected AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW on_rp_child AS SELECT "K k", "S s" FROM on_rp_mv;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp WHERE random() < 1 GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rp_%' ORDER BY view_sql_name;
+----
+on_rp_child	2
+on_rp_mv	3
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rp_mv', 'on_rp_child');
+----
+on_rp_child: K k | on_rp_child: S s | on_rp_mv: K k | on_rp_mv: S s
+
+statement ok
+INSERT INTO on_rp VALUES (3, 4), (2, 6);
+
+statement ok
+UPDATE on_rp SET v = v + 10, k = 3 WHERE v IN (1, 6);
+
+statement ok
+DELETE FROM on_rp WHERE v = 5;
+
+statement ok
+PRAGMA refresh('on_rp_mv');
+
+statement ok
+PRAGMA refresh('on_rp_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rp_mv EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_mv)),
+       (SELECT count(*) FROM (FROM on_rp_child EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_child));
+----
+0	0	0	0
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW on_rp_mv AS SELECT k AS "K k", SUM(v) AS "S s" FROM on_rp GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'on_rp_%' ORDER BY view_sql_name;
+----
+on_rp_child	2
+on_rp_mv	0
+
+query T
+SELECT string_agg(table_name || ': ' || column_name, ' | ' ORDER BY table_name, ordinal_position)
+FROM information_schema.columns WHERE table_name IN ('on_rp_mv', 'on_rp_child');
+----
+on_rp_child: K k | on_rp_child: S s | on_rp_mv: K k | on_rp_mv: S s
+
+statement ok
+INSERT INTO on_rp VALUES (4, 1), (3, 2);
+
+statement ok
+UPDATE on_rp SET v = -v, k = 4 WHERE k = 1;
+
+statement ok
+DELETE FROM on_rp WHERE v = 2;
+
+statement ok
+PRAGMA refresh('on_rp_mv');
+
+statement ok
+PRAGMA refresh('on_rp_child');
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM on_rp_mv EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_mv)),
+       (SELECT count(*) FROM (FROM on_rp_child EXCEPT ALL FROM on_rp_expected)),
+       (SELECT count(*) FROM (FROM on_rp_expected EXCEPT ALL FROM on_rp_child));
+----
+0	0	0	0

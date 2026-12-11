@@ -28,6 +28,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
@@ -5668,60 +5669,127 @@ static bool ContainsStar(const ParsedExpression &expression) {
 	return false;
 }
 
-// Binds one select-list entry that expands a star (`*`, `t.*`, `* EXCLUDE`, `COLUMNS(...)`, `COLUMNS(*) + 1`)
-// against its SELECT's FROM clause and the CTEs in scope, and returns the output names it expands to.
-static vector<string> BindStarOutputNames(ClientContext &context, const SelectNode &select,
-                                          const ParsedExpression &expression,
-                                          const vector<const CommonTableExpressionMap *> &ctes) {
-	auto probe = make_uniq<SelectNode>();
-	for (auto *scope : ctes) {
-		for (auto &cte : scope->map) {
-			if (!probe->cte_map.map.contains(cte.first)) {
-				probe->cte_map.map.insert(cte.first, cte.second->Copy());
+// Whether a select-list entry passes source columns through under their own names: a bare star (`*`, `t.*`,
+// `* EXCLUDE/REPLACE/RENAME`, `COLUMNS(...)`) or a filtered star (`* LIKE 'a%'`, `* SIMILAR TO ...`, `* GLOB ...`,
+// optionally negated), which the binder turns into a COLUMNS star (TryTransformStarLike).
+static bool IsPassThroughStar(const ParsedExpression &expression) {
+	if (expression.GetExpressionClass() == ExpressionClass::STAR) {
+		return !StarExpression::IsColumnsUnpacked(expression);
+	}
+	auto *filter = &expression;
+	if (expression.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		auto &children = expression.Cast<OperatorExpression>().GetChildren();
+		if (children.size() != 1) {
+			return false;
+		}
+		filter = children[0].get();
+	}
+	if (filter->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &arguments = filter->Cast<FunctionExpression>().GetArguments();
+	if (arguments.size() < 2 || arguments.size() > 3) {
+		return false;
+	}
+	auto &input = arguments[0].GetExpression();
+	return input.GetExpressionClass() == ExpressionClass::STAR && !input.Cast<StarExpression>().IsColumns();
+}
+
+// Binds a SELECT on its own, under the CTE scopes that enclose it (outermost first), and returns its output names.
+// A CTE that an inner scope redefines stays shadowed: when names collide, each scope wraps the query in its own
+// WITH, as the binder scopes them; otherwise the scopes are flattened so names are not renamed by a wrapper.
+static vector<string> BindSelectOutputNames(ClientContext &context, unique_ptr<QueryNode> query,
+                                            const vector<const CommonTableExpressionMap *> &scopes) {
+	case_insensitive_set_t inner_names;
+	for (auto &cte : query->cte_map.map) {
+		inner_names.insert(cte.first.GetIdentifierName());
+	}
+	bool shadowed = false;
+	for (idx_t i = scopes.size(); i-- > 0 && !shadowed;) {
+		for (auto &cte : scopes[i]->map) {
+			shadowed = shadowed || !inner_names.insert(cte.first.GetIdentifierName()).second;
+		}
+	}
+	if (shadowed) {
+		for (idx_t i = scopes.size(); i-- > 0;) {
+			auto subquery = make_uniq<SelectStatement>();
+			subquery->node = std::move(query);
+			auto wrapper = make_uniq<SelectNode>();
+			wrapper->select_list.push_back(make_uniq<StarExpression>());
+			wrapper->from_table = make_uniq<SubqueryRef>(std::move(subquery));
+			wrapper->cte_map = scopes[i]->Copy();
+			query = std::move(wrapper);
+		}
+	} else {
+		CommonTableExpressionMap merged;
+		for (auto *scope : scopes) {
+			for (auto &cte : scope->map) {
+				merged.map.insert(cte.first, cte.second->Copy());
 			}
 		}
-	}
-	for (auto &cte : select.cte_map.map) {
-		if (!probe->cte_map.map.contains(cte.first)) {
-			probe->cte_map.map.insert(cte.first, cte.second->Copy());
+		for (auto &cte : query->cte_map.map) {
+			merged.map.insert(cte.first, cte.second->Copy());
 		}
+		query->cte_map = std::move(merged);
 	}
-	probe->from_table = select.from_table ? select.from_table->Copy() : nullptr;
-	probe->select_list.push_back(expression.Copy());
 	auto statement = make_uniq<SelectStatement>();
-	statement->node = std::move(probe);
+	statement->node = std::move(query);
 	Planner planner(context);
 	PlanWithSourceColumns(planner, std::move(statement));
 	return IdentifiersToStrings(planner.names);
 }
 
-// Lists a query node's outputs in binder order, binding every star-expanding entry for its exact outputs.
-// Positional set operations take their names from the first branch; UNION BY NAME appends each branch's unseen
-// names in branch order, and an output is derived only when every branch that produces it leaves it unaliased.
-// Throws or returns false when the node cannot be described.
+// Lists the outputs of a SELECT whose select list expands stars. The SELECT is bound whole, so grouping, aggregates
+// and CTE scope stay as written; each star's width is the number of outputs that a second copy of it, appended to
+// the select list, adds. Returns false when the widths do not account for the bound outputs.
+static bool CollectStarSelectSources(ClientContext &context, const SelectNode &select,
+                                     const vector<const CommonTableExpressionMap *> &scopes,
+                                     vector<OutputNameSource> &outputs) {
+	auto names = BindSelectOutputNames(context, select.Copy(), scopes);
+	idx_t position = 0;
+	idx_t total_width = 0;
+	for (auto &expression : select.select_list) {
+		auto expression_class = expression->GetExpressionClass();
+		bool unaliased = !expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF;
+		idx_t width = 1;
+		bool derived = unaliased;
+		if (ContainsStar(*expression)) {
+			auto probe = select.Copy();
+			probe->Cast<SelectNode>().select_list.push_back(expression->Copy());
+			width = BindSelectOutputNames(context, std::move(probe), scopes).size() - names.size();
+			derived = unaliased && !IsPassThroughStar(*expression);
+		}
+		total_width += width;
+		for (idx_t i = 0; i < width && position < names.size(); i++) {
+			outputs.push_back({names[position++], derived});
+		}
+	}
+	return total_width == names.size();
+}
+
+// Lists a query node's outputs in binder order. A SELECT without stars is read from its select list; one with stars
+// is bound to learn each star's outputs. Positional set operations take their names from the first branch; UNION BY
+// NAME appends each branch's unseen names in branch order, and an output is derived only when every branch that
+// produces it leaves it unaliased. Throws or returns false when the node cannot be described.
 static bool CollectOutputNameSources(ClientContext &context, const QueryNode &node,
                                      vector<const CommonTableExpressionMap *> &ctes,
                                      vector<OutputNameSource> &outputs) {
-	ctes.push_back(&node.cte_map);
-	bool described = true;
-	switch (node.type) {
-	case QueryNodeType::SELECT_NODE: {
+	if (node.type == QueryNodeType::SELECT_NODE) {
 		auto &select = node.Cast<SelectNode>();
-		ctes.pop_back();
+		if (std::any_of(select.select_list.begin(), select.select_list.end(),
+		                [](const unique_ptr<ParsedExpression> &expression) { return ContainsStar(*expression); })) {
+			return CollectStarSelectSources(context, select, ctes, outputs);
+		}
 		for (auto &expression : select.select_list) {
-			auto expression_class = expression->GetExpressionClass();
-			bool unaliased = !expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF;
-			if (!ContainsStar(*expression)) {
-				outputs.push_back({expression->GetName().GetIdentifierName(), unaliased});
-				continue;
-			}
-			// A bare star passes its columns through; an expression over COLUMNS(...) names each output after it.
-			for (auto &name : BindStarOutputNames(context, select, *expression, ctes)) {
-				outputs.push_back({name, unaliased && expression_class != ExpressionClass::STAR});
-			}
+			outputs.push_back(
+			    {expression->GetName().GetIdentifierName(),
+			     !expression->HasAlias() && expression->GetExpressionClass() != ExpressionClass::COLUMN_REF});
 		}
 		return true;
 	}
+	ctes.push_back(&node.cte_map);
+	bool described = true;
+	switch (node.type) {
 	case QueryNodeType::CTE_NODE: {
 		auto &child = node.Cast<CTENode>().child;
 		described = child && CollectOutputNameSources(context, *child, ctes, outputs);

@@ -609,6 +609,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<string> original_output_names;
 	vector<LogicalType> original_output_types;
 	vector<string> public_output_names; // the user-facing view's names for the visible outputs (#313)
+	vector<string> fallback_output_names;
+	vector<LogicalType> fallback_output_types;
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
 	string group_recompute_affected_query;
@@ -680,6 +682,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
 		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
+		// A view stored from the original SQL holds DuckDB's own (deduplicated) output names.
+		fallback_output_names = IdentifiersToStrings(
+		    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
+		fallback_output_types = select_planner.types;
 		if (target_is_ducklake || !top_k_order_suffix.empty() ||
 		    (window_reads_top_k && !post_rewrite_facts.ducklake_table_info.empty())) {
 			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
@@ -1452,8 +1458,15 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 
 	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
-	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
-	const auto &physical_output_types = use_original_output_layout ? original_output_types : output_types;
+	// Original-SQL storage (LPTS fallback) holds the query's own names, not the sanitized ones; a replacement
+	// publishes and remaps against those real columns.
+	const bool fallback_output_layout = lpts_fallback && !use_original_output_layout && !view_model.HasSemiAntiAux();
+	const auto &physical_output_names = use_original_output_layout ? original_output_names
+	                                    : fallback_output_layout   ? fallback_output_names
+	                                                               : output_names;
+	const auto &physical_output_types = use_original_output_layout ? original_output_types
+	                                    : fallback_output_layout   ? fallback_output_types
+	                                                               : output_types;
 	const bool restore_public_window_names = ducklake_backed_window && window_reads_top_k && !lpts_fallback;
 	// The data table stores the sanitized output names; the user-facing view restores the query's own (#313).
 	// Original-SQL layouts already store DuckDB's names, so they need no renaming.
