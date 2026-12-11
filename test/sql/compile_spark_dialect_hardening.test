@@ -1881,6 +1881,32 @@ endloop
 
 endloop
 
+# Spark's Atan2 adds 0.0 to its arguments (-0.0 becomes +0.0), so its programs test a scalar zero's sign by its
+# text (Java renders -0.0 as "-0.0"); PostgreSQL (C libm) and Trino (Math.atan2) keep the atan2 witness.
+foreach view d_agg d_dist d_min d_cd d_win
+
+query I
+SELECT NOT bool_or(contains(lower(sql), 'atan2')) AND bool_or(contains(sql, ') LIKE ''-%'''))
+FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"spark","compile_only":true}');
+----
+true
+
+endloop
+
+foreach view d_agg d_min
+
+foreach dialect postgres trino
+
+query I
+SELECT bool_or(contains(lower(sql), 'atan2('))
+FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
 statement ok
 SET openivm_refresh_mode = 'full';
 

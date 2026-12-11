@@ -121,6 +121,50 @@ string SparkPortableRefreshSQL(string sql) {
 	};
 	for (idx_t i = tokens.size(); i > 1; i--) {
 		auto &token = tokens[i - 1];
+		// The zero-sign witness atan2(v, -1.0) (-pi for -0.0 under IEEE 754) is portable except to Spark, whose
+		// Atan2 adds 0.0 to both arguments and so maps -0.0 to +0.0. Rewritten here, at the final dialect boundary,
+		// because DuckDB's optimizer would turn a text test in the stored plan into its own prefix(). The
+		// replacement has the same sign for every input: Spark casts doubles to text with Java's String.valueOf,
+		// which keeps "-0.0" and "-Infinity"; NaN and NULL pass through.
+		if (i < tokens.size() &&
+		    StringUtil::CIEquals(sql.substr(token.offset, tokens[i].offset - token.offset), "atan2") &&
+		    sql[tokens[i].offset] == '(') {
+			bool single_bound;
+			auto close = find_close(i + 1, single_bound);
+			idx_t comma = i + 1;
+			idx_t depth = 0;
+			for (; comma < close; comma++) {
+				auto op = sql[tokens[comma].offset];
+				if (tokens[comma].type == TokenType::OPERATOR && (op == '(' || op == ')')) {
+					depth += op == '(' ? 1 : -1;
+				} else if (tokens[comma].type == TokenType::OPERATOR && op == ',' && depth == 0) {
+					break;
+				}
+			}
+			if (single_bound || close >= tokens.size() || comma >= close) {
+				continue;
+			}
+			auto second = SqlUtils::TrimSQLFragment(
+			    sql.substr(tokens[comma].offset + 1, tokens[close].offset - tokens[comma].offset - 1));
+			if (second != "-1.0" && second != "-1" && !StringUtil::CIEquals(second, "CAST(-1.0 AS DOUBLE)")) {
+				continue;
+			}
+			// Include a qualification such as "system".main.atan2.
+			auto start = token.offset;
+			for (idx_t name = i - 1;
+			     name >= 2 && tokens[name - 1].type == TokenType::OPERATOR && sql[tokens[name - 1].offset] == '.';
+			     name -= 2) {
+				start = tokens[name - 2].offset;
+			}
+			auto argument_start = tokens[i].offset + 1;
+			auto value = "(" +
+			             SqlUtils::TrimSQLFragment(sql.substr(argument_start, tokens[comma].offset - argument_start)) +
+			             ")";
+			sql.replace(start, tokens[close].offset + 1 - start,
+			            "CASE WHEN isnan(" + value + ") THEN " + value + " WHEN CAST(" + value +
+			                " AS STRING) LIKE '-%' THEN -1.0 WHEN " + value + " IS NOT NULL THEN 1.0 END");
+			continue;
+		}
 		// Plan-level row repetition (top-k pre-delta bags) renders as UNNEST(range(n)), i.e. explode(range(n)).
 		if (i + 2 < tokens.size() &&
 		    StringUtil::CIEquals(SqlUtils::TrimSQLFragment(sql.substr(token.offset, tokens[i].offset - token.offset)),
