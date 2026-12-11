@@ -29,6 +29,7 @@
 #include "core/incremental_checker.hpp"
 #include "lpts_pipeline.hpp"
 #include "core/sql_utils.hpp"
+#include "core/spark_expression_marker.hpp"
 #include "core/time_travel_pins.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_compiler.hpp"
@@ -625,10 +626,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	vector<RefreshMetadata::FullOuterScope> full_outer_scopes;
 	bool has_computed_sum_aggregate_projection = false;
 	bool has_query_dependent_binding = false;
-	Value spark_markers;
-	const bool spark_expression_markers =
-	    context.TryGetCurrentSetting("openivm_spark_expression_markers", spark_markers) && !spark_markers.IsNull() &&
-	    spark_markers.GetValue<bool>();
+	const bool spark_expression_markers = SqlUtils::GetBoolSetting(context, "openivm_spark_expression_markers", false);
+	const bool spark_schema_only = SqlUtils::GetBoolSetting(context, OPENIVM_SPARK_SCHEMA_ONLY_SETTING, false);
+	const bool preserve_spark_names =
+	    spark_schema_only ||
+	    ParseSqlDialectSetting(SqlUtils::GetStringSetting(context, OPENIVM_INPUT_DIALECT_SETTING, "duckdb"),
+	                           OPENIVM_INPUT_DIALECT_SETTING) == SqlDialect::SPARK;
 	{
 		auto select_parse_plan_start = create_profile_now();
 		Planner select_planner(context);
@@ -654,13 +657,13 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		PlanRewrite(context, *select_planner.binder, select_plan, select_output_names, select_rewrite_needs);
 
 		// Hidden sort outputs need the same aggregate state as visible outputs.
-		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
+		output_names = PrepareOutputNames(select_plan.get(), select_output_names, preserve_spark_names);
 		StripPublicationModifiers(context, select_plan, output_names, top_k_suffix, top_k_order_suffix);
 		stored_query_has_top_k = TotalizeTopKOrders(context, *select_planner.binder, *select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
 		InjectDerivedAggregateInputs(select_plan, spark_expression_markers);
-		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
+		output_names = PrepareOutputNames(select_plan.get(), select_output_names, preserve_spark_names);
 		// Strip HAVING filter from plan — data table stores all groups.
 		// The predicate is extracted as SQL (using output aliases) for the VIEW WHERE clause.
 		having_predicate = StripHavingFilter(context, select_plan, output_names);
@@ -668,10 +671,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		InjectSumNonNullCounts(context, select_plan);
 		InjectGroupSignCounts(context, *select_planner.binder, select_plan);
 		InjectHiddenWindowPartitionKeys(*select_plan);
-		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
+		output_names = PrepareOutputNames(select_plan.get(), select_output_names, preserve_spark_names);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
-		public_output_names =
-		    PreparePublicOutputNames(context, *select_statement.node, select_output_names, visible_output_count);
+		public_output_names = PreparePublicOutputNames(context, *select_statement.node, select_output_names,
+		                                               visible_output_count, preserve_spark_names);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
@@ -1849,11 +1852,19 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	// metadata so refresh-time can find the source SQL, the column list, and the aux
 	// table name. The aux table is populated from the (DISTINCT-stripped) input SQL
 	// at CREATE time; refresh-time MERGE keeps it in sync with delta multiplicities.
+	// The private Spark compiler binds schemas, including auxiliary state that
+	// can produce rows even when every synthetic source table is empty.
+	auto emit_initial_ctas = [&](string sql) {
+		if (spark_schema_only) {
+			sql += " WITH NO DATA";
+		}
+		ddl.push_back(std::move(sql));
+	};
 	const bool replace_aux = parse_data_ref.is_replace && !staged_cross_catalog_replace;
 	auto emit_aux = [&](const string &step, const string &aux_table, const string &json_column, const string &json,
 	                    const std::function<string(const string &aux_target)> &build_create) {
 		add_profile_marker(step);
-		ddl.push_back(build_create(get_aux_state_target(aux_table)));
+		emit_initial_ctas(build_create(get_aux_state_target(aux_table)));
 		add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
 		aux_metadata_ddl.push_back(BuildUpdateViewJsonSQL(json_column, json, view_name));
 	};
@@ -1865,8 +1876,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		         });
 		if (!meta.SelectionTable().empty()) {
 			add_profile_marker("create_mv_distinct_selection");
-			ddl.push_back(BuildDistinctSelectionCreateSQL(get_aux_state_target(meta.SelectionTable()), meta,
-			                                              get_aux_state_target(meta.aux_table)));
+			emit_initial_ctas(BuildDistinctSelectionCreateSQL(get_aux_state_target(meta.SelectionTable()), meta,
+			                                                  get_aux_state_target(meta.aux_table)));
 			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix +
 			            SqlUtils::QuoteIdentifier(meta.SelectionTable()));
 		}
@@ -1906,8 +1917,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
 			auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source);
-			ddl.push_back(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), right_source, meta.right_alias,
-			                                               meta.right_filter, meta.null_aware_right_expr, replace_aux));
+			emit_initial_ctas(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), right_source,
+			                                                   meta.right_alias, meta.right_filter,
+			                                                   meta.null_aware_right_expr, replace_aux));
 			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(stats));
 		}
 	}
@@ -2097,10 +2109,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
 	// The original query has no OpenIVM helper columns, even when the normalized plan does.
+	// A schema-only Spark compilation binds its own backing relation.
 	bool share_native_storage =
-	    !parse_data_ref.is_replace && !metadata_spans_databases && facts.ducklake_table_info.empty() &&
-	    !stored_order_ordinal && Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
-	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
+	    !spark_schema_only && !parse_data_ref.is_replace && !metadata_spans_databases &&
+	    facts.ducklake_table_info.empty() && !stored_order_ordinal &&
+	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() && top_k_suffix.empty() &&
+	    top_k_order_suffix.empty() && having_predicate.empty() &&
 	    (lpts_fallback || std::none_of(physical_output_names.begin(), physical_output_names.end(),
 	                                   IncrementalTableNames::IsInternalColumn)) &&
 	    (refresh_type == RefreshType::FULL_REFRESH ||
@@ -2123,9 +2137,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	if (view_model.HasSemiAntiAux()) {
 		const auto &meta = view_model.semi_anti_aux;
 		string aux_target = get_aux_state_target(meta.aux_table);
-		ddl.push_back(BuildSemiAntiInitialDataSQL(initial_load_target, aux_target, meta.join_type, meta.left_cols,
-		                                          meta.output_cols, meta.null_aware, meta.null_aware_left_col,
-		                                          meta.distinct_output));
+		emit_initial_ctas(BuildSemiAntiInitialDataSQL(initial_load_target, aux_target, meta.join_type, meta.left_cols,
+		                                              meta.output_cols, meta.null_aware, meta.null_aware_left_col,
+		                                              meta.distinct_output));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
 		if (view_model.HasDistinctAux() &&
@@ -2140,8 +2154,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (share_native_storage) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Shared native publication storage for %s\n", view_name.c_str());
 			auto ordinal = SqlUtils::QuoteIdentifier(openivm::PUBLISHED_ORDINAL_COL);
-			ddl.push_back("CREATE TABLE " + published + " AS SELECT *, CAST(0 AS BIGINT) AS " + ordinal + " FROM (" +
-			              initial_query + ") openivm_initial");
+			emit_initial_ctas("CREATE TABLE " + published + " AS SELECT *, CAST(0 AS BIGINT) AS " + ordinal +
+			                  " FROM (" + initial_query + ") openivm_initial");
 			ddl.push_back("ALTER TABLE " + published + " ALTER COLUMN " + ordinal + " SET DEFAULT 0");
 			ddl.push_back("CREATE VIEW " + qdt + " AS SELECT * EXCLUDE (" + ordinal + ") FROM " + published);
 		} else {
@@ -2149,7 +2163,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				initial_query =
 				    DuckLakeInitialLoadQuery(std::move(initial_query), physical_output_names, physical_output_types);
 			}
-			ddl.push_back("create table " + initial_load_target + " as " + initial_query);
+			emit_initial_ctas("create table " + initial_load_target + " as " + initial_query);
 		}
 	}
 	if (staged_cross_catalog_replace) {

@@ -217,10 +217,13 @@ vector<RefreshMetadata::FullOuterScope> BuildFullOuterScopes(const CreateMVPlanF
 void ValidateMaterializedViewOutputNames(const vector<string> &original_names, const vector<string> &output_names,
                                          idx_t visible_count);
 vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names);
+vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<string> &planner_names,
+                                  bool preserve_spark_names);
 /// The user-facing view's column names: the query's own names, except that an expression written without an
 /// alias keeps its derived output name (`SUM(v)` -> `sum_v`). Internal tables keep the derived names throughout.
 vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode &query,
-                                        const vector<string> &planner_names, idx_t visible_count);
+                                        const vector<string> &planner_names, idx_t visible_count,
+                                        bool preserve_spark_names);
 bool IsPacLoaded(ClientContext &context);
 void ForwardPacSettingsIfLoaded(ClientContext &context, Connection &con);
 

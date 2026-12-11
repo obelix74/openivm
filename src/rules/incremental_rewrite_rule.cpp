@@ -196,6 +196,17 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		planner.plan = std::move(projection);
 		OPENIVM_DEBUG_PRINT("[IVM Rewrite] Retained raw state inputs for derived aggregate deltas\n");
 	}
+	// Match the naming used at CREATE even if this refresh targets a different dialect.
+	const auto planner_names = IdentifiersToStrings(planner.names);
+	const auto has_dollar = [](const string &name) {
+		return name.find('$') != string::npos;
+	};
+	bool preserve_dollar_names = false;
+	if (std::any_of(planner_names.begin(), planner_names.end(), has_dollar)) {
+		auto &delta = SqlUtils::GetTable(input.context, view_catalog, view_schema, SqlUtils::DeltaName(view));
+		const auto columns = delta.GetColumns().GetColumnNames();
+		preserve_dollar_names = std::any_of(columns.begin(), columns.end(), has_dollar);
+	}
 	vector<string> key_columns;
 	if (window_partition_keys) {
 		// The output filter or a pruned window result may disappear during optimization. Its input
@@ -204,7 +215,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 		for (auto &column : metadata.GetWindowPartitionColumns(view)) {
 			key_columns.push_back(RefreshMetadata::ParseWindowColumn(column).first);
 		}
-		auto output_names = PrepareOutputNames(planner.plan.get(), IdentifiersToStrings(planner.names));
+		auto output_names = PrepareOutputNames(planner.plan.get(), planner_names, preserve_dollar_names);
 		planner.plan = BuildWindowPartitionKeyPlan(*planner.binder, planner.plan, output_names, key_columns);
 	}
 	OPENIVM_DEBUG_PRINT("[REWRITE] CreatePlan done\n");
@@ -233,7 +244,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 
 	auto output_names = window_partition_keys
 	                        ? key_columns
-	                        : PrepareOutputNames(optimized_plan.get(), IdentifiersToStrings(planner.names));
+	                        : PrepareOutputNames(optimized_plan.get(), planner_names, preserve_dollar_names);
 	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names);
 	LogDeltaModelSummary(delta_model);
 

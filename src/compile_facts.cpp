@@ -166,8 +166,8 @@ struct CompileWithFactsGlobalState : public GlobalTableFunctionState {
 };
 
 // Pushes each top-level statement of a SQL fragment, tagged with `kind`, into the bind result.
-static void PushBucket(CompileWithFactsBindData &bd, const string &kind, const string &sql_block) {
-	for (auto &statement : SqlUtils::SplitSQLStatements(sql_block)) {
+static void PushBucket(CompileWithFactsBindData &bd, const string &kind, const string &sql_block, SqlDialect dialect) {
+	for (auto &statement : SqlUtils::SplitSQLStatements(sql_block, dialect)) {
 		bd.stmt_kinds.push_back(kind);
 		bd.stmt_sqls.push_back(statement + ";");
 	}
@@ -210,9 +210,10 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	result->refresh_type_name = string(RefreshTypeName(type));
 	result->default_collation = default_collation;
 
-	PushBucket(*result, "meta_pre", out_pre_meta);
-	PushBucket(*result, "data", sql);
-	PushBucket(*result, "meta_post", out_post_meta);
+	const auto dialect = facts_owned->target_dialect;
+	PushBucket(*result, "meta_pre", out_pre_meta, dialect);
+	PushBucket(*result, "data", sql, dialect);
+	PushBucket(*result, "meta_post", out_post_meta, dialect);
 
 	return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER,
 	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
