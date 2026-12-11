@@ -1138,10 +1138,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
-		if ((!view_time_travel_pins.Empty() && !duckdb_target) ||
-		    (native_shared_storage && target_dialect == SqlDialect::SPARK)) {
-			source_sql = RenderStoredViewQueryForDialect(con, view_query_sql, vector<string>(), target_dialect,
-			                                             view_time_travel_pins);
+		if (target_dialect == SqlDialect::SPARK || (!view_time_travel_pins.Empty() && !duckdb_target)) {
+			source_sql = RenderStoredViewQueryForDialect(
+			    con, view_query_sql, vector<string>(), target_dialect, view_time_travel_pins,
+			    /*infer_spark_case_null_type=*/target_dialect == SqlDialect::SPARK);
 		}
 		auto aux_rebuild = rebuild_aux_state(source_sql);
 		string ducklake_checkpoints;

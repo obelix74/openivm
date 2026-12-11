@@ -533,6 +533,19 @@ WHERE refresh_type_name != 'FULL_REFRESH';
 0
 
 statement ok
+CREATE MATERIALIZED VIEW marker_volatile_list AS
+SELECT random() AS r, list_value(id) AS ids, 'it''s now() * EXCLUDE' AS txt FROM marker_source;
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('marker_volatile_list',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE refresh_type_name = 'FULL_REFRESH'
+    AND contains(lower(sql), 'array(')
+    AND contains(sql, chr(39) || 'it' || chr(92) || chr(39) || 's now() * EXCLUDE' || chr(39));
+----
+1
+
+statement ok
 CREATE TABLE marker_extrema_input(k BIGINT, state BIGINT, n BIGINT);
 
 statement ok
