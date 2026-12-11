@@ -1878,6 +1878,194 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_ex_${view} EXCEPT ALL
 
 endloop
 
+# A maintained DISTINCT selection's stored query (a separate copy of the view query) goes through the same choke
+# point: a forced full refresh rebuilds from it for every target.
+statement ok
+CREATE TABLE sph_sel_dist(g INT, v INT);
+
+statement ok
+INSERT INTO sph_sel_dist VALUES (0, 1), (0, 1), (1, 2), (2, 3);
+
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_sel_dist_mv AS
+    SELECT [g::DOUBLE] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_sel_dist ORDER BY g, v LIMIT 10) d GROUP BY [g::DOUBLE];
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+statement ok
+CREATE VIEW sph_sel_dist_mv_expected AS
+    SELECT [g::DOUBLE] AS k, SUM(v) s FROM (SELECT DISTINCT g, v FROM sph_sel_dist ORDER BY g, v LIMIT 10) d GROUP BY [g::DOUBLE];
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_sel_dist_mv';
+----
+8
+
+statement ok
+INSERT INTO sph_sel_dist VALUES (3, 4), (0, 5), (1, 2);
+
+statement ok
+DELETE FROM sph_sel_dist WHERE g = 2;
+
+statement ok
+UPDATE sph_sel_dist SET v = v + 10 WHERE g = 0;
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda|struct_extract|signbit|ascii|openivm_zero_)'))
+FROM openivm_compile_with_facts('sph_sel_dist_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_sel_dist_mv');
+
+statement ok
+RESET openivm_refresh_mode;
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv));
+----
+0
+
+statement ok
+INSERT INTO sph_sel_dist VALUES (4, 6), (3, 4);
+
+statement ok
+DELETE FROM sph_sel_dist WHERE g = 1;
+
+statement ok
+PRAGMA refresh('sph_sel_dist_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_sel_dist_mv));
+----
+0
+
+# The emission check reads lexer tokens: string literals that merely spell a nested zero-sign lambda compile for
+# every target.
+statement ok
+CREATE TABLE sph_lit(id INT, v INT);
+
+statement ok
+INSERT INTO sph_lit VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_lit_mv AS
+    SELECT id, 'openivm_zero_0: x' AS label, 'openivm_zero_1 -> y' AS arrow, v FROM sph_lit;
+
+statement ok
+CREATE VIEW sph_lit_mv_expected AS
+    SELECT id, 'openivm_zero_0: x' AS label, 'openivm_zero_1 -> y' AS arrow, v FROM sph_lit;
+
+statement ok
+INSERT INTO sph_lit VALUES (3, 3), (4, 4);
+
+statement ok
+DELETE FROM sph_lit WHERE id = 1;
+
+statement ok
+UPDATE sph_lit SET v = 10 WHERE id IN (2, 3);
+
+foreach mode incremental full
+
+statement ok
+SET openivm_refresh_mode = '${mode}';
+
+foreach dialect postgres trino spark
+
+query I
+SELECT count(*) > 0 AND bool_or(contains(sql, 'openivm_zero_0: x'))
+FROM openivm_compile_with_facts('sph_lit_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+statement ok
+PRAGMA refresh('sph_lit_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv));
+----
+0
+
+# DuckDB binds equal aggregates once: a user COUNT with exactly the hidden negative-zero predicate shares its
+# definition, which then keeps counting for every target, so the user's count is never neutralized.
+statement ok
+CREATE TABLE sph_shared(id INT, k STRUCT(x DOUBLE));
+
+statement ok
+INSERT INTO sph_shared VALUES (1, {'x': '-0.0'}), (2, {'x': 1.0}), (3, {'x': '-0.0'});
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shared_mv AS
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN substring(CAST(struct_extract(k, 'x') AS VARCHAR), 1, 1) = '-' ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    FROM sph_shared GROUP BY k;
+
+statement ok
+CREATE VIEW sph_shared_mv_expected AS
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN substring(CAST(struct_extract(k, 'x') AS VARCHAR), 1, 1) = '-' ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    FROM sph_shared GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_shared_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_shared VALUES (4, {'x': 0.0}), (5, {'x': '-0.0'}), (6, {'x': 2.0});
+
+statement ok
+DELETE FROM sph_shared WHERE id IN (1, 6);
+
+statement ok
+UPDATE sph_shared SET k = {'x': '-0.0'} WHERE id IN (2, 4);
+
+foreach mode incremental full
+
+statement ok
+SET openivm_refresh_mode = '${mode}';
+
+foreach dialect postgres trino spark
+
+# The user's n keeps counting its predicate (never count(NULL)), wherever its program computes it.
+query I
+SELECT count(*) > 0 AND bool_or(regexp_matches(sql, '(?i)count\(\s*\(?\s*CASE WHEN'))
+FROM openivm_compile_with_facts('sph_shared_mv', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET openivm_refresh_mode;
+
+statement ok
+PRAGMA refresh('sph_shared_mv');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv));
+----
+0
+
 # Neutralizing the counts keeps every other use of their inputs: here the key COALESCE(a, b) is shared with the
 # count argument, and PostgreSQL must still group by it.
 statement ok

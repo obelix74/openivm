@@ -374,18 +374,24 @@ static void AddRepairScanGuard(AstNode &node, const string &guard) {
 	}
 }
 
-// Whether SQL binds a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in any dialect's syntax.
-static bool ContainsNestedZeroLambda(const string &sql) {
+// Whether a program binds a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in either lambda syntax.
+// Only unquoted identifier tokens count, so user literals and quoted names never match.
+static bool ContainsNestedZeroLambda(const string &sql, SqlDialect dialect) {
 	static const string ELEMENT = "openivm_zero_";
-	for (auto position = sql.find(ELEMENT); position != string::npos; position = sql.find(ELEMENT, position + 1)) {
-		auto end = position + ELEMENT.size();
-		while (end < sql.size() && StringUtil::CharacterIsDigit(sql[end])) {
-			end++;
+	if (sql.find(ELEMENT) == string::npos) {
+		return false;
+	}
+	auto tokens = SqlUtils::TokenizeSQL(sql, dialect);
+	for (idx_t i = 0; i + 1 < tokens.size(); i++) {
+		auto &text = tokens[i].text;
+		if (tokens[i].type == TokenType::STRING_LITERAL || !StringUtil::StartsWith(text, ELEMENT) ||
+		    text.size() == ELEMENT.size() ||
+		    !std::all_of(text.begin() + NumericCast<int64_t>(ELEMENT.size()), text.end(),
+		                 [](char c) { return StringUtil::CharacterIsDigit(c); })) {
+			continue;
 		}
-		auto rest = sql.substr(end, 3);
-		if (end > position + ELEMENT.size() &&
-		    (StringUtil::StartsWith(rest, ":") || StringUtil::StartsWith(rest, " ->") ||
-		     StringUtil::StartsWith(rest, "->"))) {
+		auto &next = tokens[i + 1].text;
+		if (next == ":" || next == "->" || (next == "-" && i + 2 < tokens.size() && tokens[i + 2].text == ">")) {
 			return true;
 		}
 	}
@@ -1020,7 +1026,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
-		if (!duckdb_target && ContainsNestedZeroLambda(refresh_sql)) {
+		if (!duckdb_target && ContainsNestedZeroLambda(refresh_sql, target_dialect)) {
 			throw InternalException("OpenIVM emitted DuckDB-only nested zero-sign state into a %s program for '%s'",
 			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
 		}
@@ -1093,8 +1099,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			query += BuildDistinctSelectionCreateSQL(aux_table_sql(meta.SelectionTable()), meta,
 			                                         aux_table_sql(meta.aux_table)) +
 			         ";\n";
-			source_sql = SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected",
-			                                              aux_table_sql(meta.SelectionTable()));
+			// Stored SQL like the view query: the same target choke point applies.
+			source_sql = target_view_query(SqlUtils::ReplaceTableReferences(
+			    meta.selected_view_sql, "openivm_distinct_selected", aux_table_sql(meta.SelectionTable())));
 		}
 		return query;
 	};
