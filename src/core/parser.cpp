@@ -1483,9 +1483,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	                                    : fallback_output_layout   ? fallback_output_types
 	                                                               : output_types;
 	const bool restore_public_window_names = ducklake_backed_window && window_reads_top_k && !lpts_fallback;
-	// The data table stores the sanitized output names; the user-facing view restores the query's own (#313).
-	// Original-SQL layouts already store DuckDB's names, so they need no renaming.
-	const bool restore_public_output_names = !use_original_output_layout && !lpts_fallback;
+	// When the stored layout uses the sanitized output names (incremental storage, and semi/anti auxiliary state even
+	// under the LPTS fallback), the user-facing view restores the query's own names (#313). Original-SQL layouts
+	// already store DuckDB's names, so they need no renaming.
+	const bool restore_public_output_names = !use_original_output_layout && !fallback_output_layout;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());

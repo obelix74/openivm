@@ -5758,10 +5758,10 @@ public:
 
 private:
 	// Binds the SELECT as written and again with each entry DuckDB names after its text tagged by its position
-	// (`openivm_derived_output:<i>`). Tagged outputs are derived; every other output must keep its name, so the two
-	// binds line up output by output. Result modifiers are dropped from the tagged copy: they never change output
-	// names or widths. Column references (`v`, `#1`) and entries that expand the select list stay untagged, since
-	// DuckDB names their outputs after the source columns or the entry's alias.
+	// (`openivm_derived_output:<i>`). A tag never changes a SELECT's width, so the two binds line up by position, and
+	// an output is derived when its tagged counterpart carries a tag. Result modifiers are dropped from the tagged
+	// copy: they never change output names or widths. Column references (`v`, `#1`) and entries that expand the select
+	// list stay untagged, since DuckDB names their outputs after the source columns or the entry's alias.
 	bool DescribeSelect(const SelectNode &select, vector<OutputProvenance> &outputs) {
 		auto names = BindNames(select.Copy());
 		auto tagged = select.Copy();
@@ -5780,11 +5780,7 @@ private:
 			return false;
 		}
 		for (idx_t i = 0; i < names.size(); i++) {
-			bool derived = StringUtil::StartsWith(tagged_names[i], DERIVED_OUTPUT_MARKER);
-			if (!derived && !StringUtil::CIEquals(tagged_names[i], names[i])) {
-				return false;
-			}
-			outputs.push_back({names[i], derived});
+			outputs.push_back({names[i], StringUtil::StartsWith(tagged_names[i], DERIVED_OUTPUT_MARKER)});
 		}
 		return true;
 	}
@@ -5827,27 +5823,21 @@ private:
 		return !set_operation.children.empty();
 	}
 
-	// Binds a node under the CTE scopes that enclose it and returns its output names. Each enclosing WITH becomes a
-	// UNION ALL of the node with a copy of itself that carries that WITH, mirroring the original nesting, so DuckDB
-	// resolves every CTE in its own lexical scope. A positional set operation keeps its first child's labels as they
-	// are. The copies double per level, so deeply nested scopes are not described.
+	// Binds a node under the CTE scopes that enclose it and returns its output names. Each enclosing WITH wraps the
+	// node in `SELECT * FROM (<node>)` carrying that WITH, mirroring the original nesting, so DuckDB resolves every
+	// CTE in its own lexical scope. The wrapper deduplicates repeated labels (`k`, `k_1`); callers compare binds by
+	// position and never by those labels, except UNION BY NAME branches, which cannot repeat a name.
 	vector<string> BindNames(unique_ptr<QueryNode> node) {
-		static constexpr idx_t MAX_SCOPE_LEVELS = 8;
-		idx_t levels = 0;
 		for (idx_t i = scopes.size(); i-- > 0;) {
 			if (scopes[i]->map.empty()) {
 				continue;
 			}
-			if (++levels > MAX_SCOPE_LEVELS) {
-				throw BinderException("Too many nested WITH scopes to describe output names");
-			}
-			auto scope = make_uniq<SetOperationNode>();
-			scope->setop_type = SetOperationType::UNION;
-			scope->setop_all = true;
+			auto subquery = make_uniq<SelectStatement>();
+			subquery->node = std::move(node);
+			auto scope = make_uniq<SelectNode>();
+			scope->select_list.push_back(make_uniq<StarExpression>());
+			scope->from_table = make_uniq<SubqueryRef>(std::move(subquery));
 			scope->cte_map = scopes[i]->Copy();
-			auto copy = node->Copy();
-			scope->children.push_back(std::move(node));
-			scope->children.push_back(std::move(copy));
 			node = std::move(scope);
 		}
 		auto statement = make_uniq<SelectStatement>();
@@ -5872,11 +5862,20 @@ vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode 
 		described = OutputProvenanceBinder(context).Describe(query, outputs) && outputs.size() == count;
 	} catch (std::exception &) {
 	}
+	// A description bound under a WITH carries the scope wrapper's deduplicated labels.
+	vector<Identifier> query_names;
+	for (idx_t i = 0; i < count; i++) {
+		query_names.emplace_back(planner_names[i]);
+	}
+	auto deduplicated =
+	    IdentifiersToStrings(BindContext::AliasColumnNames(Identifier("openivm_query"), query_names, {}));
 	vector<string> names;
 	for (idx_t i = 0; i < count; i++) {
 		// Explicit aliases and pass-through columns keep DuckDB's own name, as a plain view would. An output whose
 		// description does not match the query's own name has no provenance and keeps it too.
-		bool derived = described && outputs[i].derived && StringUtil::CIEquals(outputs[i].name, planner_names[i]);
+		bool derived = described && outputs[i].derived &&
+		               (StringUtil::CIEquals(outputs[i].name, planner_names[i]) ||
+		                StringUtil::CIEquals(outputs[i].name, deduplicated[i]));
 		names.push_back(derived ? SanitizeOutputName(planner_names[i], preserve_spark_names) : planner_names[i]);
 	}
 	DeduplicateOutputNames(names);
