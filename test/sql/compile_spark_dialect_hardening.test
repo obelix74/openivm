@@ -1231,3 +1231,45 @@ query I
 SELECT count(*) FROM ((SELECT * FROM sph_member_mv EXCEPT ALL SELECT * FROM sph_member_mv_expected) UNION ALL (SELECT * FROM sph_member_mv_expected EXCEPT ALL SELECT * FROM sph_member_mv));
 ----
 0
+
+# A backtick-quoted member that reads like an alias (`x AS x`) stays intact in Spark SQL.
+statement ok
+CREATE TABLE sph_member_alias(id INTEGER, s STRUCT("x AS x" INTEGER, x INTEGER));
+
+statement ok
+INSERT INTO sph_member_alias VALUES (1, {'x AS x': 1, 'x': 10}), (2, {'x AS x': 2, 'x': 20});
+
+statement ok
+CREATE MATERIALIZED VIEW sph_member_alias_mv AS SELECT s."x AS x" AS v, COUNT(*) c FROM sph_member_alias GROUP BY ALL;
+
+statement ok
+CREATE VIEW sph_member_alias_mv_expected AS SELECT s."x AS x" AS v, COUNT(*) c FROM sph_member_alias GROUP BY ALL;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_member_alias_mv';
+----
+0
+
+statement ok
+INSERT INTO sph_member_alias VALUES (3, {'x AS x': 1, 'x': 30}), (4, {'x AS x': 4, 'x': 1});
+
+statement ok
+DELETE FROM sph_member_alias WHERE id = 2;
+
+statement ok
+UPDATE sph_member_alias SET s = {'x AS x': 5, 'x': 1} WHERE id = 4;
+
+query I
+SELECT string_agg(sql, ' ') LIKE '%.`x AS x`%' AND string_agg(sql, ' ') NOT LIKE '%struct_extract%'
+FROM openivm_compile_with_facts('sph_member_alias_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('sph_member_alias_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_member_alias_mv EXCEPT ALL SELECT * FROM sph_member_alias_mv_expected) UNION ALL (SELECT * FROM sph_member_alias_mv_expected EXCEPT ALL SELECT * FROM sph_member_alias_mv));
+----
+0
