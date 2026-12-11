@@ -396,11 +396,7 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 			rewriter.VisitOperator(plan);
 		}
 		if (!SqlUtils::DialectHasListLambdas(dialect)) {
-			vector<string> names;
-			for (auto &name : planner.names) {
-				names.push_back(name.GetIdentifierName());
-			}
-			NeutralizeNestedZeroCounts(*plan, names);
+			NeutralizeNestedZeroCounts(*plan);
 		}
 		auto ast = LogicalPlanToAst(context, plan, dialect,
 		                            dialect == SqlDialect::DUCKDB ? SnapshotResolver() : time_travel_pins.Resolver(),
@@ -1610,7 +1606,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		output.indexed = indexed;
 		output.publication_scope = scope_publication ? &retained_publication_scope : nullptr;
-		if (indexed || target_dialect == SqlDialect::SPARK) {
+		if (indexed || !duckdb_target) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		}
 		if (indexed && std::any_of(column_types.begin(), column_types.end(),
@@ -1621,7 +1617,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				}
 			}
 		}
-		if (target_dialect == SqlDialect::SPARK) {
+		if (!duckdb_target) {
 			output.render_query = render_spark_group_query;
 		}
 		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
@@ -2280,9 +2276,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::GROUP_RECOMPUTE: {
 		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
 		GroupRecomputeOutputOptions output;
-		if (target_dialect == SqlDialect::SPARK &&
-		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
-		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
+		if (!duckdb_target && (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
+		                       affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
+			// The stored query is DuckDB SQL (with list lambdas for nested zero-sign counts); render it for the target.
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}
@@ -2487,7 +2483,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					PreserveBinaryCollationsForSerialization(*plan);
 				}
 				if (!SqlUtils::DialectHasListLambdas(dialect)) {
-					NeutralizeNestedZeroCounts(*plan, column_names);
+					NeutralizeNestedZeroCounts(*plan);
 				}
 				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
 				                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()

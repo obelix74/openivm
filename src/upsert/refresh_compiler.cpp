@@ -2993,8 +2993,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const GroupRecomputeOutputOptions &output) {
 	auto dialect = identity.dialect;
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
-	D_ASSERT(!output.render_query || (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
-	                                  (!emit_cascade_delta || dialect == SqlDialect::SPARK)));
+	// A renderer translates the stored DuckDB query for a non-DuckDB target; the cascade statements around it are
+	// shared by every target.
+	D_ASSERT(!output.render_query ||
+	         (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS && dialect != SqlDialect::DUCKDB));
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than

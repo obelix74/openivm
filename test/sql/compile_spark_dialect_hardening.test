@@ -1481,10 +1481,18 @@ RESET openivm_stateful_auxstate;
 statement ok
 CREATE VIEW sph_dk_cd_expected AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
 
+# Without aux state, COUNT(DISTINCT) recomputes affected groups from the stored query, rendered for every target.
+statement ok
+CREATE MATERIALIZED VIEW sph_dk_cdr AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
+statement ok
+CREATE VIEW sph_dk_cdr_expected AS SELECT k, count(DISTINCT v) n FROM sph_dk GROUP BY k;
+
 query II
-SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_dk_min', 'sph_dk_cd') ORDER BY 1;
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_dk_min', 'sph_dk_cd', 'sph_dk_cdr') ORDER BY 1;
 ----
 sph_dk_cd	11
+sph_dk_cdr	6
 sph_dk_min	0
 
 statement ok
@@ -1496,7 +1504,7 @@ DELETE FROM sph_dk WHERE id IN (4, 9);
 statement ok
 UPDATE sph_dk SET v = 1 WHERE id = 2;
 
-foreach view min cd
+foreach view min cd cdr
 
 query I
 SELECT string_agg(sql, ' ') LIKE '%array_contains(transform(%'
@@ -1531,6 +1539,70 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dk_{view} EXCEPT ALL 
 0
 
 endloop
+
+# A forced view-delta cascade wraps the rendered recompute query in statements every target shares.
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(list_transform|list_contains|lambda |signbit)'))
+FROM openivm_compile_with_facts('sph_dk_min', '{"target_dialect":"trino","compile_only":true,"force_view_delta_cascade":true}');
+----
+true
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(transform|list_|contains|lambda |signbit|->)'))
+FROM openivm_compile_with_facts('sph_dk_min', '{"target_dialect":"postgres","compile_only":true,"force_view_delta_cascade":true}');
+----
+true
+
+# A scalar DOUBLE key on the COUNT(DISTINCT) aux path repairs its stored key with the target's portable sign check.
+statement ok
+CREATE TABLE sph_dd(id INT, d DOUBLE, v INT);
+
+statement ok
+INSERT INTO sph_dd VALUES (1, '-0.0', 1), (2, 2.0, 2);
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_dd_cd AS SELECT d, count(DISTINCT v) n FROM sph_dd GROUP BY d;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_dd_cd_expected AS SELECT d, count(DISTINCT v) n FROM sph_dd GROUP BY d;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'sph_dd_cd';
+----
+11
+
+statement ok
+INSERT INTO sph_dd VALUES (3, 0.0, 1), (4, 5.0, 4);
+
+statement ok
+DELETE FROM sph_dd WHERE id IN (1, 4);
+
+statement ok
+UPDATE sph_dd SET v = 3 WHERE id = 2;
+
+foreach dialect spark trino postgres
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(signbit|ascii|list_transform|lambda )'))
+FROM openivm_compile_with_facts('sph_dd_cd', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('sph_dd_cd');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sph_dd_cd));
+----
+0
 
 # A struct field whose name matches a generated column name (field t0_g, column g) keeps its own name in Spark SQL:
 # the CTE column renaming leaves member names after a dereference alone.

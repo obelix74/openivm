@@ -37,10 +37,9 @@ LogicalAggregate *SpineAggregate(const OutputSpine &spine);
 void VisitSpineAggregateInputs(const OutputSpine &spine, TableIndex aggregate_index,
                                const std::function<void(ColumnBinding, bool)> &visit);
 
-/// For targets without list lambdas, where the nested-key zero-sign fix-up is not emitted: make the hidden nested
-/// zero-sign counts among `names` (the outputs of `root`, or of the child of an INSERT root) count nothing, so the
-/// exported program needs no list lambdas for them.
-void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &names);
+/// For targets without list lambdas, where the nested-key zero-sign fix-up is not emitted: make every hidden nested
+/// zero-sign count in the plan count nothing, so the exported program needs no list lambdas for them.
+void NeutralizeNestedZeroCounts(LogicalOperator &op);
 
 /// Keep the first usable projection refresh key whose lineage stays on
 /// preserved inputs; search its preserved subtree when that key is unsafe.

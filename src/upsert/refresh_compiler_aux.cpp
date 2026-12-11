@@ -1402,7 +1402,7 @@ string CompileCountDistinctIncremental(
 	sql += BuildGroupSignFixupSQL(data_table, group_cols, aggregates, group_sign_counts,
 	                              dialect == SqlDialect::DUCKDB ? negative_zero_counts : no_counts,
 	                              dialect == SqlDialect::DUCKDB ? positive_zero_counts : no_counts, key_type,
-	                              count_star_col, dagg_table + " openivm_touched WHERE TRUE", SqlDialect::DUCKDB);
+	                              count_star_col, dagg_table + " openivm_touched WHERE TRUE", dialect);
 	sql += "MERGE INTO " + aux_q + " _aux USING " + dinput_table + " i ON " + aux_match +
 	       "\nWHEN MATCHED THEN UPDATE SET _count = _aux._count + i.dmult\nWHEN NOT MATCHED AND i.dmult > 0 "
 	       "THEN INSERT (" +
