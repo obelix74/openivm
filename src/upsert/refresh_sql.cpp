@@ -2262,7 +2262,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		GroupRecomputeOutputOptions output;
 		if (target_dialect == SqlDialect::SPARK &&
 		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||
-		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER)) {
+		     affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER ||
+		     affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF)) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 			output.render_query = render_spark_group_query;
 		}

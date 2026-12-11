@@ -1818,3 +1818,95 @@ SELECT (SELECT COUNT(*) FROM (SELECT * FROM ua_full_key_mv EXCEPT ALL SELECT * F
        (SELECT COUNT(*) FROM (SELECT * FROM ua_full_key_expected EXCEPT ALL SELECT * FROM ua_full_key_mv));
 ----
 0	0
+
+# An input row's delta cannot name the old and new aggregate values used as outer group keys.
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE rec301_t(g INT, v INT);
+CREATE TABLE rec301_h(g INT);
+INSERT INTO rec301_t VALUES (1, 10), (2, 10), (3, 20), (NULL, NULL);
+INSERT INTO rec301_h VALUES (1), (2), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW rec301_sum AS
+SELECT s, count(*) AS n FROM (SELECT g, sum(v) AS s FROM rec301_t GROUP BY g) GROUP BY s;
+
+statement ok
+CREATE VIEW rec301_sum_expected AS
+SELECT s, count(*) AS n FROM (SELECT g, sum(v) AS s FROM rec301_t GROUP BY g) GROUP BY s;
+
+statement ok
+CREATE MATERIALIZED VIEW rec301_count AS
+SELECT c, count(*) AS n FROM (SELECT g, count(*) AS c FROM rec301_h GROUP BY g) GROUP BY c;
+
+statement ok
+CREATE VIEW rec301_count_expected AS
+SELECT c, count(*) AS n FROM (SELECT g, count(*) AS c FROM rec301_h GROUP BY g) GROUP BY c;
+
+statement ok
+CREATE MATERIALIZED VIEW rec301_union AS
+SELECT s, count(*) AS n FROM (
+    SELECT 0 AS g, 0 AS s UNION ALL SELECT g, sum(v) FROM rec301_t GROUP BY g
+) GROUP BY s;
+
+statement ok
+CREATE VIEW rec301_union_expected AS
+SELECT s, count(*) AS n FROM (
+    SELECT 0 AS g, 0 AS s UNION ALL SELECT g, sum(v) FROM rec301_t GROUP BY g
+) GROUP BY s;
+
+query TIT
+SELECT view_sql_name, type, group_recompute_affected_mode
+FROM openivm_views WHERE view_sql_name IN ('rec301_sum', 'rec301_count', 'rec301_union') ORDER BY view_sql_name;
+----
+rec301_count	6	current_diff
+rec301_sum	6	current_diff
+rec301_union	6	current_diff
+
+statement ok
+UPDATE rec301_t SET v = 20 WHERE g = 1;
+INSERT INTO rec301_h VALUES (1);
+
+foreach mv rec301_sum rec301_count rec301_union
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {mv} EXCEPT ALL FROM {mv}_expected)),
+       (SELECT count(*) FROM (FROM {mv}_expected EXCEPT ALL FROM {mv}));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = '{mv}')
+  AND sql LIKE 'CREATE OR REPLACE TEMP TABLE openivm_current_%';
+----
+1
+
+endloop
+
+statement ok
+INSERT INTO rec301_t VALUES (1, 20), (4, 17), (NULL, 5);
+UPDATE rec301_t SET v = 30 WHERE g = 1;
+DELETE FROM rec301_t WHERE g = 4 OR (g IS NULL AND v IS NULL);
+INSERT INTO rec301_h VALUES (2), (4), (NULL);
+UPDATE rec301_h SET g = 1 WHERE g = 2;
+DELETE FROM rec301_h WHERE g = 4 OR g IS NULL;
+
+foreach mv rec301_sum rec301_count rec301_union
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM {mv} EXCEPT ALL FROM {mv}_expected)),
+       (SELECT count(*) FROM (FROM {mv}_expected EXCEPT ALL FROM {mv}));
+----
+0	0
+
+endloop
