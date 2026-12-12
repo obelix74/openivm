@@ -2448,3 +2448,141 @@ query I
 SELECT count(*) FROM ((SELECT * FROM sph_now_mv EXCEPT ALL SELECT * FROM sph_now_mv_expected) UNION ALL (SELECT * FROM sph_now_mv_expected EXCEPT ALL SELECT * FROM sph_now_mv));
 ----
 0
+
+# Every nested kind that can hold a floating leaf keeps its zero sign: tuples (DuckDB binds row(...) as TUPLE), tuples
+# in lists and structs, lists in tuples, map keys and values (also tuples in map values), and unions (also in lists).
+# Each key's only source row is replaced by its other-signed zero in one batch, a zero-net change for the group.
+statement ok
+CREATE TABLE nk(id INT, k DOUBLE, i INT);
+
+statement ok
+INSERT INTO nk VALUES (1, '-0.0', 1), (2, 0.0, 2), (3, 1.5, 3), (4, '-0.0', 4);
+
+statement ok
+CREATE MATERIALIZED VIEW nk_tuple AS SELECT row(k, i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_tuple_expected AS SELECT row(k, i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_ltuple AS SELECT [row(k, i)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_ltuple_expected AS SELECT [row(k, i)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_stuple AS SELECT {'a': row(k, i)} r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_stuple_expected AS SELECT {'a': row(k, i)} r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_tlist AS SELECT row([k], i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_tlist_expected AS SELECT row([k], i) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_mapv AS SELECT map([i], [k]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_mapv_expected AS SELECT map([i], [k]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_mapk AS SELECT map([k], [i]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_mapk_expected AS SELECT map([k], [i]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_mapt AS SELECT map([i], [row(k, i)]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_mapt_expected AS SELECT map([i], [row(k, i)]) r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_union AS
+    SELECT CASE WHEN i = 3 THEN union_value(b := i)::UNION(a DOUBLE, b INT) ELSE union_value(a := k)::UNION(a DOUBLE, b INT) END r,
+           i, COUNT(*) c FROM nk GROUP BY r, i;
+
+statement ok
+CREATE VIEW nk_union_expected AS
+    SELECT CASE WHEN i = 3 THEN union_value(b := i)::UNION(a DOUBLE, b INT) ELSE union_value(a := k)::UNION(a DOUBLE, b INT) END r,
+           i, COUNT(*) c FROM nk GROUP BY r, i;
+
+statement ok
+CREATE MATERIALIZED VIEW nk_lunion AS SELECT [union_value(a := k)::UNION(a DOUBLE, b INT), union_value(b := i)::UNION(a DOUBLE, b INT)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+statement ok
+CREATE VIEW nk_lunion_expected AS SELECT [union_value(a := k)::UNION(a DOUBLE, b INT), union_value(b := i)::UNION(a DOUBLE, b INT)] r, COUNT(*) c, SUM(i) s FROM nk GROUP BY r;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'nk\_%' ESCAPE '\' ORDER BY 1;
+----
+nk_ltuple	0
+nk_lunion	0
+nk_mapk	0
+nk_mapt	0
+nk_mapv	0
+nk_stuple	0
+nk_tlist	0
+nk_tuple	0
+nk_union	0
+
+# Zero-net sign replacements, a fresh key and a key that comes and goes, all in one batch.
+statement ok
+DELETE FROM nk WHERE id = 1;
+INSERT INTO nk VALUES (5, 0.0, 1), (6, '-0.0', 2), (7, '-0.0', 9);
+DELETE FROM nk WHERE id IN (2, 7);
+UPDATE nk SET k = '-0.0' WHERE id = 3;
+DELETE FROM nk WHERE id = 4;
+INSERT INTO nk VALUES (8, 0.0, 4);
+
+foreach kind tuple ltuple stuple tlist mapv mapk mapt union lunion
+
+statement ok
+PRAGMA refresh('nk_${kind}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM nk_${kind} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}));
+----
+0
+
+endloop
+
+# And back, again in one batch.
+statement ok
+DELETE FROM nk WHERE id IN (5, 6);
+INSERT INTO nk VALUES (9, '-0.0', 1), (10, 0.0, 2), (11, 0.0, 4);
+DELETE FROM nk WHERE id = 8;
+UPDATE nk SET k = 1.5 WHERE id = 3;
+
+foreach kind tuple ltuple stuple tlist mapv mapk mapt union lunion
+
+statement ok
+PRAGMA refresh('nk_${kind}');
+
+query I
+SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM nk_${kind} EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected) UNION ALL (SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}_expected EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM nk_${kind}));
+----
+0
+
+endloop
+
+# The tuple key compiles for every other target under the leak guard: its nested zero-sign state stays DuckDB-only.
+statement ok
+INSERT INTO nk VALUES (12, '-0.0', 12);
+
+foreach dialect spark trino postgres
+
+foreach cascade false true
+
+query I
+SELECT count(*) > 0 AND NOT bool_or(regexp_matches(sql, '(openivm_neg_sign|openivm_zero_|list_transform|struct_extract|~~)'))
+FROM openivm_compile_with_facts('nk_tuple', '{"target_dialect":"${dialect}","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
+endloop

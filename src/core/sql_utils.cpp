@@ -64,8 +64,20 @@ static bool HasFloatingLeaf(const LogicalType &type) {
 	return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
 }
 
-// Lists, arrays and structs reach their leaves without MAP, UNION or VARIANT.
+// A map is walked as its entries: a list of (key, value) structs.
+static LogicalType MapEntriesType(const LogicalType &type) {
+	return LogicalType::LIST(
+	    LogicalType::STRUCT({{"key", MapType::KeyType(type)}, {"value", MapType::ValueType(type)}}));
+}
+
+// Whether the nested SQL below can reach every floating leaf of `type`: lists, arrays, structs, tuples, maps and
+// unions at any depth. A floating leaf under any other kind cannot be walked in SQL, so it fails loudly instead of
+// leaving a zero's sign unmaintained. (VARIANT has no typed leaves; DuckDB groups it by a sort key, which OpenIVM
+// maintains by full refresh.)
 static bool ReachesFloatingLeaves(const LogicalType &type) {
+	if (!HasFloatingLeaf(type)) {
+		return false;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
@@ -74,15 +86,24 @@ static bool ReachesFloatingLeaves(const LogicalType &type) {
 		return ReachesFloatingLeaves(ListType::GetChildType(type));
 	case LogicalTypeId::ARRAY:
 		return ReachesFloatingLeaves(ArrayType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return ReachesFloatingLeaves(MapEntriesType(type));
 	case LogicalTypeId::STRUCT:
-		for (auto &field : StructType::GetChildTypes(type)) {
-			if (HasFloatingLeaf(field.second) && !ReachesFloatingLeaves(field.second)) {
+	case LogicalTypeId::TUPLE:
+		return std::all_of(StructType::GetChildTypes(type).begin(), StructType::GetChildTypes(type).end(),
+		                   [](const child_list_t<LogicalType>::value_type &field) {
+			                   return !HasFloatingLeaf(field.second) || ReachesFloatingLeaves(field.second);
+		                   });
+	case LogicalTypeId::UNION:
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (HasFloatingLeaf(member) && !ReachesFloatingLeaves(member)) {
 				return false;
 			}
 		}
-		return HasFloatingLeaf(type);
+		return true;
 	default:
-		return false;
+		throw NotImplementedException("OpenIVM cannot maintain the sign of floating zeros inside %s", type.ToString());
 	}
 }
 
@@ -100,7 +121,24 @@ static string NestedSignedZero(const string &value, const LogicalType &type, boo
 		return "COALESCE(list_contains(list_transform(" + value + ", lambda " + element + ": COALESCE(" +
 		       NestedSignedZero(element, child, negative, depth + 1) + ", false)), true), false)";
 	}
+	if (type.id() == LogicalTypeId::MAP) {
+		return NestedSignedZero("map_entries(" + value + ")", MapEntriesType(type), negative, depth);
+	}
 	vector<string> fields;
+	if (type.id() == LogicalTypeId::UNION) {
+		// union_extract is NULL unless the member is the value's tag.
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (HasFloatingLeaf(member)) {
+				auto name = Value(UnionType::GetMemberName(type, i).GetIdentifierName()).ToSQLString();
+				fields.push_back(
+				    "COALESCE(" +
+				    NestedSignedZero("union_extract(" + value + ", " + name + ")", member, negative, depth) +
+				    ", false)");
+			}
+		}
+		return "(" + StringUtil::Join(fields, " OR ") + ")";
+	}
 	auto &children = StructType::GetChildTypes(type);
 	const bool unnamed = StructType::IsUnnamed(type);
 	for (idx_t i = 0; i < children.size(); i++) {
@@ -127,6 +165,27 @@ static string NestedZeroSign(const string &value, const LogicalType &type, bool 
 		auto list = "list_transform(" + value + ", lambda " + element + ": " +
 		            NestedZeroSign(element, child, negative, depth + 1) + ")";
 		return type.id() == LogicalTypeId::LIST ? list : "CAST(" + list + " AS " + type.ToString() + ")";
+	}
+	if (type.id() == LogicalTypeId::MAP) {
+		return "CASE WHEN " + value + " IS NULL THEN NULL ELSE map_from_entries(" +
+		       NestedZeroSign("map_entries(" + value + ")", MapEntriesType(type), negative, depth) + ") END";
+	}
+	if (type.id() == LogicalTypeId::UNION) {
+		// Rebuild the active member; a union of that one member casts back to the full union type.
+		string cases;
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+			auto &member = UnionType::GetMemberType(type, i);
+			if (!HasFloatingLeaf(member)) {
+				continue;
+			}
+			auto &name = UnionType::GetMemberName(type, i).GetIdentifierName();
+			auto literal = Value(name).ToSQLString();
+			cases += " WHEN union_tag(" + value + ") = " + literal + " THEN CAST(union_value(" +
+			         SqlUtils::QuoteIdentifier(name) +
+			         " := " + NestedZeroSign("union_extract(" + value + ", " + literal + ")", member, negative, depth) +
+			         ") AS " + type.ToString() + ")";
+		}
+		return "CASE WHEN " + value + " IS NULL THEN NULL" + cases + " ELSE " + value + " END";
 	}
 	vector<string> fields;
 	auto &children = StructType::GetChildTypes(type);
