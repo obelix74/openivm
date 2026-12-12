@@ -2291,6 +2291,23 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	case RefreshType::GROUP_RECOMPUTE: {
 		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
+		if (target_dialect == SqlDialect::SPARK && affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
+			// DIRECT_SOURCE_KEYS rewrites the stored DuckDB query text and cannot render it for Spark.
+			// A non-DISTINCT view whose key is renamed on its way to the output (#367) keeps the
+			// rendered CURRENT_DIFF plan it had. Grouped DISTINCT partitions (stored with a distinct count)
+			// keep their scoped plan.
+			bool renamed_key = false;
+			for (auto &occurrence : metadata.GetGroupRecomputeSourceOccurrences(view_name)) {
+				if (!occurrence.source_key.empty() &&
+				    std::find(group_cols.begin(), group_cols.end(), occurrence.source_key) == group_cols.end()) {
+					renamed_key = true;
+				}
+			}
+			auto distinct_count = std::find(column_names.begin(), column_names.end(), openivm::DISTINCT_COUNT_COL);
+			if (renamed_key && distinct_count == column_names.end()) {
+				affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
+			}
+		}
 		GroupRecomputeOutputOptions output;
 		if (target_dialect == SqlDialect::SPARK &&
 		    (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA ||

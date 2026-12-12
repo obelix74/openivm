@@ -2530,16 +2530,14 @@ pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &fac
 	return partition;
 }
 
-string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
+pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
 	if (!facts.root) {
-		return "";
+		return {};
 	}
 	auto *root = SelectRoot(facts.root);
 	// Inductive invariant: output partition k reads only source partition k.
 	// Selection/projection preserve it; aggregation must group by k; joins must
 	// equate k on both arms. Global aggregates, windows and cross-key joins fail.
-	// Requiring the original source name at the output avoids new lineage
-	// metadata.
 	auto outputs = root->GetColumnBindings();
 	for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
 		if (IncrementalTableNames::IsInternalColumn(output_names[i])) {
@@ -2548,10 +2546,34 @@ string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<s
 		TableCatalogEntry *source = nullptr;
 		auto keys = DirectSourceKeyBindings(*root, facts, output_names[i], source);
 		if (HasKeyBinding(keys, outputs[i])) {
-			return output_names[i];
+			// Same name at the source and the output: no source key to record.
+			return {output_names[i], ""};
 		}
 	}
-	return "";
+	// The key can be renamed on its way to the output (SELECT uid AS id). Try each source column and record its
+	// name, so refresh reads the source column and projects it under the output name (#367).
+	if (facts.source_occurrences.empty()) {
+		return {};
+	}
+	auto scan_it = facts.gets_by_index.find(facts.source_occurrences.front().table_index);
+	if (scan_it == facts.gets_by_index.end()) {
+		return {};
+	}
+	auto &scan = *scan_it->second;
+	for (auto &binding : scan.GetColumnBindings()) {
+		string column;
+		if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
+			continue;
+		}
+		TableCatalogEntry *source = nullptr;
+		auto keys = DirectSourceKeyBindings(*root, facts, column, source);
+		for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
+			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
+				return {output_names[i], column};
+			}
+		}
+	}
+	return {};
 }
 
 static BoundColumnRefExpression *NullableTrimLookupRef(Expression &expr, string &spec);

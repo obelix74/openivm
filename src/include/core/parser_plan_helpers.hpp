@@ -204,9 +204,9 @@ void InjectHiddenWindowPartitionKeys(LogicalOperator &root);
 vector<string> TopKWindowPartitionColumns(LogicalOperator &root, const vector<string> &output_names);
 bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                RefreshMetadata::ProjectionKeyLineage &out);
-/// A same-named source/output key for a single-source, key-local plan; empty if
-/// unproven.
-string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
+/// The output key and, when it is renamed, the source column it reads, for a single-source,
+/// key-local plan; empty if unproven. The source column is empty when both names match.
+pair<string, string> DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts, const vector<string> &output_names);
 bool BuildLeftJoinKeySource(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinKeySource &out);
 bool BuildLeftJoinNullableSources(const CreateMVPlanFacts &facts, RefreshMetadata::LeftJoinNullableSources &out);
