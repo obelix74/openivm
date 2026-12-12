@@ -3007,6 +3007,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// shared by every target.
 	D_ASSERT(!output.render_query || (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	                                  (!emit_cascade_delta || dialect == SqlDialect::SPARK)));
+	vector<GroupRecomputeScanGuard> scan_guards;
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than
@@ -3046,6 +3047,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected, affected_keys,
 					                                    group_columns, catalog_prefix, dialect);
 				}
+				render_queries(affected_keys);
 				// Spark lowers the UNION affected-key table to a session-local view.
 				auto match =
 				    SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.", "openivm_tgt.", dialect);
@@ -3155,6 +3157,27 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			// The key-locality proof allows restriction of every source occurrence,
 			// including below aggregates; do not rely on backend semi-join pushdown.
 			const string &source_full = spec.source_sql;
+			if (output.render_guarded_query) {
+				// The target renders the stored query itself; each scan of the source gets the same restriction.
+				auto source = ParseTableRef(source_full);
+				if (!source || source->type != TableReferenceType::BASE_TABLE) {
+					throw InternalException("Group-recompute source %s is not a table", source_full);
+				}
+				GroupRecomputeScanGuard guard;
+				for (auto &part : source->Cast<BaseTableRef>().GetQualifiedName().Path()) {
+					guard.source_path.push_back(part.GetIdentifierName());
+				}
+				guard.predicate = [&, spec, output_key](const string &qualifier) {
+					auto match = spec.source_key.empty()
+					                 ? SqlUtils::BuildNullSafeKeyPredicate(group_columns, "openivm_aff.",
+					                                                       qualifier + ".", dialect)
+					                 : "openivm_aff." + output_key + " IS NOT DISTINCT FROM " + qualifier + "." +
+					                       SqlUtils::QuoteIdentifier(spec.source_key, dialect);
+					return "EXISTS (SELECT 1 FROM " + affected_temp_table + " AS openivm_aff WHERE " + match + ")";
+				};
+				scan_guards.push_back(std::move(guard));
+				continue;
+			}
 			string source_ref = SqlUtils::FindTableReference(view_query_sql, source_full);
 			if (source_ref.empty()) {
 				source_ref = SqlUtils::FindTableReference(view_query_sql, SqlUtils::QuoteIdentifier(base));
@@ -3260,6 +3283,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source deltas, cascade delta: %s\n",
 	                    group_columns.size(), delta_table_specs.size(), emit_cascade_delta ? "enabled" : "disabled");
 	render_queries(affected_subquery);
+	if (output.render_guarded_query && affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
+		recompute_query = output.render_guarded_query(view_query_sql, output.data_columns, scan_guards);
+		affected_subquery = output.render_guarded_query(affected_subquery, group_columns, {});
+	}
 	if (!emit_cascade_delta) {
 		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
 		                                      affected_temp_table, group_columns, output, dialect);

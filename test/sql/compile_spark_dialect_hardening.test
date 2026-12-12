@@ -1891,6 +1891,21 @@ WHERE view_sql_name IN ('sph_ex_d_agg', 'sph_ex_d_dist', 'sph_ex_d_min');
 ----
 true
 
+# GROUP_RECOMPUTE over direct source keys (sph_ex_d_dist) renders its stored query for Spark too, restricting each
+# source scan to the affected keys in the rendered plan: the lowered witness is Spark's LIKE, never DuckDB's ~~ or
+# count_star(), incrementally and as a forced cascade. (finalize_refresh_sql rejects ~~ in any Spark program.)
+foreach cascade false true
+
+query I
+SELECT NOT bool_or(contains(sql, '~~')) AND NOT bool_or(contains(lower(sql), 'count_star('))
+   AND bool_or(regexp_matches(sql, 'LIKE CAST\(''-%'' AS STRING\)'))
+   AND bool_or(regexp_matches(sql, 'EXISTS \(SELECT 1 FROM \S+openivm_affected_\S+ AS openivm_aff WHERE openivm_aff\.d\s+<=>\s+`sph_ex`\.`d`\)'))
+FROM openivm_compile_with_facts('sph_ex_d_dist', '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":${cascade}}');
+----
+true
+
+endloop
+
 foreach view d_agg d_dist d_min d_cd d_win
 
 query I
