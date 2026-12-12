@@ -1881,12 +1881,21 @@ endloop
 
 endloop
 
-# Spark's Atan2 adds 0.0 to its arguments (-0.0 becomes +0.0), so its programs test a scalar zero's sign by its
-# text (Java renders -0.0 as "-0.0"); PostgreSQL (C libm) and Trino (Math.atan2) keep the atan2 witness.
+# The stored zero-sign witness is the reserved openivm_neg_sign (the sign bit), which only DuckDB evaluates. Every other
+# target gets its own form in the plan before rendering: Spark's Atan2 adds 0.0 to its arguments (-0.0 becomes +0.0),
+# so Spark tests a zero's sign by its text (Java renders -0.0 as "-0.0"); PostgreSQL (C libm) and Trino (Math.atan2)
+# test atan2(v, -1) < 0 (-pi for -0.0).
+query I
+SELECT bool_and(contains(sql_string, 'openivm_neg_sign(')) FROM openivm_views
+WHERE view_sql_name IN ('sph_ex_d_agg', 'sph_ex_d_dist', 'sph_ex_d_min');
+----
+true
+
 foreach view d_agg d_dist d_min d_cd d_win
 
 query I
-SELECT NOT bool_or(contains(lower(sql), 'atan2')) AND bool_or(contains(sql, ') LIKE ''-%'''))
+SELECT NOT bool_or(contains(lower(sql), 'atan2')) AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+   AND bool_or(regexp_matches(sql, '\) LIKE (CAST\()?''-%'''))
 FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"spark","compile_only":true}');
 ----
 true
@@ -1898,7 +1907,8 @@ foreach view d_agg d_min
 foreach dialect postgres trino
 
 query I
-SELECT bool_or(contains(lower(sql), 'atan2('))
+SELECT bool_or(regexp_matches(lower(sql), 'atan2\([^,()]+, -1\.0\)\) < \(0\.0\)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
 FROM openivm_compile_with_facts('sph_ex_${view}', '{"target_dialect":"${dialect}","compile_only":true}');
 ----
 true
@@ -2066,8 +2076,9 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_lit_mv EXCEPT ALL SEL
 ----
 0
 
-# DuckDB binds equal aggregates once: a user COUNT with exactly the hidden negative-zero predicate shares its
-# definition, which then keeps counting for every target, so the user's count is never neutralized.
+# DuckDB's optimizer keeps equal aggregates once: a user COUNT with exactly the hidden negative-zero predicate
+# (openivm_neg_sign is callable) shares its definition, which then keeps counting for every target, so the user's
+# count is never neutralized; only the unshared positive-zero count becomes count(NULL).
 statement ok
 CREATE TABLE sph_shared(id INT, k STRUCT(x DOUBLE));
 
@@ -2076,12 +2087,12 @@ INSERT INTO sph_shared VALUES (1, {'x': '-0.0'}), (2, {'x': 1.0}), (3, {'x': '-0
 
 statement ok
 CREATE MATERIALIZED VIEW sph_shared_mv AS
-    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN atan2(CAST(struct_extract(k, 'x') AS DOUBLE), -1) < 0 ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN openivm_neg_sign(CAST(struct_extract(k, 'x') AS DOUBLE)) ELSE false END, false) THEN 1 ELSE NULL END) AS n
     FROM sph_shared GROUP BY k;
 
 statement ok
 CREATE VIEW sph_shared_mv_expected AS
-    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN atan2(CAST(struct_extract(k, 'x') AS DOUBLE), -1) < 0 ELSE false END, false) THEN 1 ELSE NULL END) AS n
+    SELECT k, COUNT(CASE WHEN COALESCE(CASE WHEN struct_extract(k, 'x') = 0 THEN openivm_neg_sign(CAST(struct_extract(k, 'x') AS DOUBLE)) ELSE false END, false) THEN 1 ELSE NULL END) AS n
     FROM sph_shared GROUP BY k;
 
 query I
@@ -2108,6 +2119,7 @@ foreach dialect postgres trino spark
 # The user's n keeps counting its predicate (never count(NULL)), wherever its program computes it.
 query I
 SELECT count(*) > 0 AND bool_or(regexp_matches(sql, '(?i)count\(\s*\(?\s*CASE WHEN'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
 FROM openivm_compile_with_facts('sph_shared_mv', '{"target_dialect":"${dialect}","compile_only":true}');
 ----
 true
@@ -2119,6 +2131,15 @@ endloop
 statement ok
 RESET openivm_refresh_mode;
 
+# The incremental delta shares the user's COUNT with the hidden negative-zero count: one count(CASE ...) over the
+# delta, and one count(NULL) for the positive-zero count alone (two if the negative-zero count were not shared).
+query II
+SELECT sum(len(regexp_extract_all(sql, '(?i)count\(CASE WHEN COALESCE'))),
+       sum(len(regexp_extract_all(sql, '(?i)count\(CAST\(NULL AS INTEGER\)\)')))
+FROM openivm_compile_with_facts('sph_shared_mv', '{"target_dialect":"spark","compile_only":true}')
+----
+1	1
+
 statement ok
 PRAGMA refresh('sph_shared_mv');
 
@@ -2127,8 +2148,9 @@ SELECT count(*) FROM ((SELECT COLUMNS(*)::VARCHAR FROM sph_shared_mv EXCEPT ALL 
 ----
 0
 
-# Only the generated witness, atan2(v, -0.0625) < 0, becomes Spark's text sign test; user atan2 calls, as values or
-# in comparisons, keep their meaning in every program, while the scalar DOUBLE key still gets the text test.
+# Only the generated witness (openivm_neg_sign in the plan) becomes Spark's text sign test; user atan2 calls, as values,
+# in comparisons or under other functions, with any constant, keep their exact text in every program (also on the
+# COUNT(DISTINCT) aux path, which pastes the user's filter), while the scalar DOUBLE key still gets the text test.
 statement ok
 CREATE TABLE sph_atan(id INT, v DOUBLE, d DOUBLE);
 
@@ -2137,21 +2159,41 @@ INSERT INTO sph_atan VALUES (1, 1.0, '-0.0'), (2, -2.0, 0.0), (3, 0.5, 1.0);
 
 statement ok
 CREATE MATERIALIZED VIEW sph_atan_mv AS
-    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg FROM sph_atan GROUP BY d;
+    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg,
+           COUNT(*) FILTER (WHERE atan2(v, -0.0625) < 0) neg_w, SUM(sin(atan2(v, -0.0625))) sine
+    FROM sph_atan GROUP BY d;
 
 statement ok
 CREATE VIEW sph_atan_mv_expected AS
-    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg FROM sph_atan GROUP BY d;
+    SELECT d, COUNT(*) c, SUM(atan2(v, -1.0)) angle, COUNT(*) FILTER (WHERE atan2(v, -1) < 0) neg,
+           COUNT(*) FILTER (WHERE atan2(v, -0.0625) < 0) neg_w, SUM(sin(atan2(v, -0.0625))) sine
+    FROM sph_atan GROUP BY d;
 
 statement ok
-CREATE MATERIALIZED VIEW sph_atan_proj AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below FROM sph_atan;
+CREATE MATERIALIZED VIEW sph_atan_proj AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below, atan2(v, -0.0625) < 0 AS below_w FROM sph_atan;
 
 statement ok
-CREATE VIEW sph_atan_proj_expected AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below FROM sph_atan;
+CREATE VIEW sph_atan_proj_expected AS SELECT id, atan2(v, -1.0) AS angle, atan2(v, -1) < 0 AS below, atan2(v, -0.0625) < 0 AS below_w FROM sph_atan;
+
+statement ok
+SET openivm_stateful_auxstate = true;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_atan_cd AS
+    SELECT id % 2 AS p, COUNT(DISTINCT v) AS n FROM sph_atan WHERE sin(atan2(v, -0.0625)) < 0 GROUP BY id % 2;
+
+statement ok
+RESET openivm_stateful_auxstate;
+
+statement ok
+CREATE VIEW sph_atan_cd_expected AS
+    SELECT id % 2 AS p, COUNT(DISTINCT v) AS n FROM sph_atan WHERE sin(atan2(v, -0.0625)) < 0 GROUP BY id % 2;
 
 query II
-SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_atan_mv', 'sph_atan_proj') ORDER BY 1;
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('sph_atan_mv', 'sph_atan_proj', 'sph_atan_cd')
+ORDER BY 1;
 ----
+sph_atan_cd	11
 sph_atan_mv	0
 sph_atan_proj	2
 
@@ -2169,27 +2211,45 @@ foreach mode incremental full
 statement ok
 SET openivm_refresh_mode = '${mode}';
 
-# The user's atan2 calls (second argument -1) stay atan2 for Spark; the generated witness (-0.0625) does not.
+# The user's atan2 calls stay as written for Spark, including atan2(v, -0.0625) < 0 alone and under sin(); only the
+# key's generated witness becomes the text test, and nothing rewrites a user expression into one.
 query I
-SELECT bool_or(contains(lower(sql), 'atan2('))
-   AND NOT bool_or(contains(sql, '-0.0625'))
-   AND bool_or(contains(sql, ') LIKE ''-%'''))
+SELECT bool_or(contains(lower(sql), 'atan2(v, -1'))
+   AND bool_or(regexp_matches(lower(sql), 'atan2\(v, -0\.0625\)\) < '))
+   AND bool_or(regexp_matches(lower(sql), 'sin\((atan2\(v, -0\.0625\)|t\d+_scalar_\d+)\)'))
+   AND bool_or(regexp_matches(sql, '\) LIKE (CAST\()?''-%'''))
+   AND NOT bool_or(contains(lower(sql), 'cast((v) as string)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
 FROM openivm_compile_with_facts('sph_atan_mv', '{"target_dialect":"spark","compile_only":true}');
 ----
 true
 
 query I
-SELECT bool_or(contains(lower(sql), 'atan2(v, -1.0)')) AND NOT bool_or(contains(sql, '-0.0625'))
+SELECT bool_or(contains(lower(sql), 'atan2(v, -1.0)'))
+   AND bool_or(regexp_matches(lower(sql), 'atan2\(v, -0\.0625\)\) < '))
+   AND NOT bool_or(contains(lower(sql), 'cast((v) as string)'))
 FROM openivm_compile_with_facts('sph_atan_proj', '{"target_dialect":"spark","compile_only":true}');
 ----
 true
+
+foreach dialect spark postgres trino
+
+query I
+SELECT bool_or(contains(lower(sql), 'sin(atan2(v, -0.0625))'))
+   AND NOT bool_or(contains(lower(sql), 'cast((v) as string)'))
+   AND NOT bool_or(contains(lower(sql), 'openivm_neg_sign'))
+FROM openivm_compile_with_facts('sph_atan_cd', '{"target_dialect":"${dialect}","compile_only":true}');
+----
+true
+
+endloop
 
 endloop
 
 statement ok
 RESET openivm_refresh_mode;
 
-foreach view mv proj
+foreach view mv proj cd
 
 statement ok
 PRAGMA refresh('sph_atan_${view}');

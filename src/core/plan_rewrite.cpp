@@ -18,6 +18,7 @@
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -2103,6 +2104,57 @@ static void CollectNestedZeroCounts(LogicalOperator &op, vector<OutputDefinition
 	for (auto &child : op.children) {
 		CollectNestedZeroCounts(*child, counts);
 	}
+}
+
+void LowerNegativeSignWitness(ClientContext &context, LogicalOperator &root, SqlDialect dialect) {
+	if (dialect == SqlDialect::DUCKDB) {
+		return;
+	}
+	FunctionBinder binder(context);
+	auto bind = [&](const char *name, unique_ptr<Expression> left, unique_ptr<Expression> right) {
+		vector<unique_ptr<Expression>> children;
+		children.push_back(std::move(left));
+		children.push_back(std::move(right));
+		ErrorData error;
+		auto bound =
+		    binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(name), std::move(children), error);
+		if (error.HasError()) {
+			error.Throw();
+		}
+		return bound;
+	};
+	std::function<void(unique_ptr<Expression> &)> lower = [&](unique_ptr<Expression> &expression) {
+		ExpressionIterator::EnumerateChildren(*expression, lower);
+		if (expression->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return;
+		}
+		auto &function = expression->Cast<BoundFunctionExpression>();
+		if (function.Function().GetName().GetIdentifierName() != openivm::NEGATIVE_SIGN_FUNCTION) {
+			return;
+		}
+		auto value = std::move(function.GetChildrenMutable()[0]);
+		auto alias = expression->GetAlias();
+		if (dialect == SqlDialect::SPARK) {
+			expression = bind("~~", BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR),
+			                  make_uniq<BoundConstantExpression>(Value("-%")));
+			// Rendered infix, as the binder marks `x LIKE p`.
+			expression->Cast<BoundFunctionExpression>().IsOperatorMutable() = true;
+		} else {
+			expression = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_LESSTHAN,
+			    bind("atan2", std::move(value), make_uniq<BoundConstantExpression>(Value::DOUBLE(-1))),
+			    make_uniq<BoundConstantExpression>(Value::DOUBLE(0)));
+		}
+		expression->SetAlias(alias);
+	};
+	std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+		LogicalOperatorVisitor::EnumerateExpressions(op,
+		                                             [&](unique_ptr<Expression> *expression) { lower(*expression); });
+		for (auto &child : op.children) {
+			visit(*child);
+		}
+	};
+	visit(root);
 }
 
 void NeutralizeNestedZeroCounts(LogicalOperator &root, const vector<string> &root_names) {

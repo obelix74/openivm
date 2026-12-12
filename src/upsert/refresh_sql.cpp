@@ -119,89 +119,8 @@ string SparkPortableRefreshSQL(string sql) {
 		}
 		return close;
 	};
-	auto token_text_at = [&](idx_t index) {
-		return sql.substr(tokens[index].offset, tokens[index].length);
-	};
 	for (idx_t i = tokens.size(); i > 1; i--) {
 		auto &token = tokens[i - 1];
-		// The generated zero-sign witness atan2(v, ZERO_SIGN_WITNESS_X) < 0 (true exactly for negative values and
-		// -0.0 under IEEE 754) is portable except to Spark, whose Atan2 adds 0.0 to both arguments and so maps -0.0
-		// to +0.0. Here, at the final dialect boundary, the whole comparison becomes the equivalent text test (Spark
-		// casts doubles with Java's String.valueOf, which keeps "-0.0" and "-Infinity"; NaN and NULL stay false and
-		// NULL). The stored plan cannot hold that test: DuckDB's optimizer turns it into its own prefix(). Only this
-		// exact comparison with the distinctive OpenIVM constant matches, so user atan2 calls are never touched.
-		if (i < tokens.size() &&
-		    StringUtil::CIEquals(sql.substr(token.offset, tokens[i].offset - token.offset), "atan2") &&
-		    sql[tokens[i].offset] == '(') {
-			bool single_bound;
-			auto close = find_close(i + 1, single_bound);
-			idx_t comma = i + 1;
-			idx_t depth = 0;
-			for (; comma < close; comma++) {
-				auto op = sql[tokens[comma].offset];
-				if (tokens[comma].type == TokenType::OPERATOR && (op == '(' || op == ')')) {
-					depth += op == '(' ? 1 : -1;
-				} else if (tokens[comma].type == TokenType::OPERATOR && op == ',' && depth == 0) {
-					break;
-				}
-			}
-			if (single_bound || close >= tokens.size() || comma >= close) {
-				continue;
-			}
-			auto second = SqlUtils::TrimSQLFragment(
-			    sql.substr(tokens[comma].offset + 1, tokens[close].offset - tokens[comma].offset - 1));
-			const string witness = openivm::ZERO_SIGN_WITNESS_X_SQL;
-			if (second != witness && !StringUtil::CIEquals(second, "CAST(" + witness + " AS DOUBLE)")) {
-				continue;
-			}
-			// Include a qualification such as "system".main.atan2, and parentheses around the call.
-			idx_t first = i - 1;
-			while (first >= 2 && tokens[first - 1].type == TokenType::OPERATOR &&
-			       sql[tokens[first - 1].offset] == '.') {
-				first -= 2;
-			}
-			auto is_operator = [&](idx_t index, char op) {
-				return index < tokens.size() && tokens[index].type == TokenType::OPERATOR &&
-				       sql[tokens[index].offset] == op && tokens[index].length == 1;
-			};
-			idx_t last = close;
-			while (first >= 1 && is_operator(first - 1, '(') && is_operator(last + 1, ')')) {
-				first--;
-				last++;
-			}
-			// The comparison `< 0.0` (possibly parenthesized) completes the witness.
-			if (!is_operator(last + 1, '<')) {
-				continue;
-			}
-			// The right side is zero, however rendered: 0, 0.0, CAST(0.0 AS DOUBLE), possibly parenthesized.
-			idx_t zero = last + 2;
-			if (zero >= tokens.size()) {
-				continue;
-			}
-			idx_t end = zero;
-			bool group_single;
-			if (is_operator(zero, '(')) {
-				end = find_close(zero + 1, group_single);
-			} else if (StringUtil::CIEquals(token_text_at(zero), "CAST") && is_operator(zero + 1, '(')) {
-				end = find_close(zero + 2, group_single);
-			}
-			if (end >= tokens.size()) {
-				continue;
-			}
-			auto operand = SqlUtils::TrimSQLFragment(
-			    sql.substr(tokens[zero].offset, tokens[end].offset + tokens[end].length - tokens[zero].offset));
-			while (operand.size() > 2 && operand.front() == '(' && operand.back() == ')') {
-				operand = SqlUtils::TrimSQLFragment(operand.substr(1, operand.size() - 2));
-			}
-			if (operand != "0" && operand != "0.0" && !StringUtil::CIEquals(operand, "CAST(0.0 AS DOUBLE)")) {
-				continue;
-			}
-			auto argument_start = tokens[i].offset + 1;
-			auto value = SqlUtils::TrimSQLFragment(sql.substr(argument_start, tokens[comma].offset - argument_start));
-			sql.replace(tokens[first].offset, tokens[end].offset + tokens[end].length - tokens[first].offset,
-			            "(CAST((" + value + ") AS STRING) LIKE '-%')");
-			continue;
-		}
 		// Plan-level row repetition (top-k pre-delta bags) renders as UNNEST(range(n)), i.e. explode(range(n)).
 		if (i + 2 < tokens.size() &&
 		    StringUtil::CIEquals(SqlUtils::TrimSQLFragment(sql.substr(token.offset, tokens[i].offset - token.offset)),
@@ -455,23 +374,30 @@ static void AddRepairScanGuard(AstNode &node, const string &guard) {
 	}
 }
 
-// Whether a program binds a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in either lambda syntax.
-// Only unquoted identifier tokens count, so user literals and quoted names never match.
-static bool ContainsNestedZeroLambda(const string &sql, SqlDialect dialect) {
+// Whether a program still holds DuckDB-only zero-sign state: a call of the reserved openivm_neg_sign (lowered for every
+// other target before rendering), or a lambda over a NestedSignedZeroSQL element (openivm_zero_<depth>), in either
+// lambda syntax. Only unquoted identifier tokens count, so user literals and quoted names never match.
+static bool ContainsDuckDBOnlyZeroSign(const string &sql, SqlDialect dialect) {
 	static const string ELEMENT = "openivm_zero_";
-	if (sql.find(ELEMENT) == string::npos) {
+	const string sign_function = openivm::NEGATIVE_SIGN_FUNCTION;
+	if (!StringUtil::Contains(StringUtil::Lower(sql), "openivm_")) {
 		return false;
 	}
 	auto tokens = SqlUtils::TokenizeSQL(sql, dialect);
 	for (idx_t i = 0; i + 1 < tokens.size(); i++) {
 		auto &text = tokens[i].text;
-		if (tokens[i].type == TokenType::STRING_LITERAL || !StringUtil::StartsWith(text, ELEMENT) ||
-		    text.size() == ELEMENT.size() ||
+		auto &next = tokens[i + 1].text;
+		if (tokens[i].type == TokenType::STRING_LITERAL) {
+			continue;
+		}
+		if (StringUtil::CIEquals(text, sign_function) && next == "(") {
+			return true;
+		}
+		if (!StringUtil::StartsWith(text, ELEMENT) || text.size() == ELEMENT.size() ||
 		    !std::all_of(text.begin() + NumericCast<int64_t>(ELEMENT.size()), text.end(),
 		                 [](char c) { return StringUtil::CharacterIsDigit(c); })) {
 			continue;
 		}
-		auto &next = tokens[i + 1].text;
 		if (next == ":" || next == "->" || (next == "-" && i + 2 < tokens.size() && tokens[i + 2].text == ">")) {
 			return true;
 		}
@@ -483,7 +409,7 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
                                               const vector<string> &output_names, SqlDialect dialect,
                                               const openivm::TimeTravelPins &time_travel_pins,
                                               bool infer_spark_case_null_type = false, const string &scan_guard = "",
-                                              bool without_nested_zero_counts = false) {
+                                              SqlDialect program_dialect = SqlDialect::DUCKDB) {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
 		auto &context = *con.context;
@@ -501,13 +427,16 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 			InferSparkCaseNullType rewriter;
 			rewriter.VisitOperator(plan);
 		}
-		if (dialect != SqlDialect::DUCKDB || without_nested_zero_counts) {
+		// DuckDB text embedded in another dialect's program takes that program's zero-sign forms.
+		auto sign_dialect = dialect == SqlDialect::DUCKDB ? program_dialect : dialect;
+		if (sign_dialect != SqlDialect::DUCKDB) {
 			vector<string> names;
 			for (auto &name : planner.names) {
 				names.push_back(name.GetIdentifierName());
 			}
 			NeutralizeNestedZeroCounts(*plan, names);
 		}
+		LowerNegativeSignWitness(context, *plan, sign_dialect);
 		auto ast = LogicalPlanToAst(context, plan, dialect,
 		                            dialect == SqlDialect::DUCKDB ? SnapshotResolver() : time_travel_pins.Resolver(),
 		                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
@@ -989,15 +918,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto view_time_travel_pins =
 	    PrepareViewQuerySources(con, view_name, view_query_sql, delta_sources, view_catalog_name, view_schema_name,
 	                            attached_db_catalog_name, attached_db_schema_name);
-	// Nested zero-sign state is DuckDB-only: only the native program repairs nested keys from it. Every other target
-	// starts from a stored query whose nested zero-sign counts count nothing, so no path can carry their DuckDB-only
-	// list and struct functions into its program (finalize_refresh_sql checks this).
+	// Zero-sign state is partly DuckDB-only: only the native program repairs nested keys from the nested counts, and
+	// only DuckDB evaluates the openivm_neg_sign witness. Every other target starts from a stored query whose nested
+	// zero-sign counts count nothing and whose witness is the target's own expression (in the bound plan, not by
+	// editing SQL text), so no path can carry DuckDB-only state into its program (finalize_refresh_sql checks this).
 	auto target_view_query = [&](const string &query) {
-		if (duckdb_target || query.find(openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) == string::npos) {
+		if (duckdb_target || (query.find(openivm::GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX) == string::npos &&
+		                      !StringUtil::Contains(query, openivm::NEGATIVE_SIGN_FUNCTION))) {
 			return query;
 		}
 		return RenderStoredViewQueryForDialect(con, query, {}, SqlDialect::DUCKDB, view_time_travel_pins, false, "",
-		                                       /*without_nested_zero_counts=*/true);
+		                                       target_dialect);
 	};
 	view_query_sql = target_view_query(view_query_sql);
 	// Text-only refresh paths still need restoration. Plan-based paths already carry typed snapshots;
@@ -1107,8 +1038,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		return snapshot + refresh_sql + publish + (direct_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
-		if (!duckdb_target && ContainsNestedZeroLambda(refresh_sql, target_dialect)) {
-			throw InternalException("OpenIVM emitted DuckDB-only nested zero-sign state into a %s program for '%s'",
+		if (!duckdb_target && ContainsDuckDBOnlyZeroSign(refresh_sql, target_dialect)) {
+			throw InternalException("OpenIVM emitted DuckDB-only zero-sign state into a %s program for '%s'",
 			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
 		}
 		if (publish) {
@@ -1859,6 +1790,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
 		Optimizer optimizer(*planner.binder, planning_context);
 		auto plan = optimizer.Optimize(std::move(planner.plan));
+		LowerNegativeSignWitness(planning_context, *plan, target_dialect);
 		con.Rollback();
 		if (!duckdb_target) {
 			NeutralizeNestedZeroCounts(*plan);

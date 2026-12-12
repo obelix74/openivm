@@ -18,6 +18,7 @@
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -169,6 +170,14 @@ static void CandidateValueKey(DataChunk &input, ExpressionState &, Vector &resul
 
 ScalarFunction CandidateValueKeyFunction() {
 	return ScalarFunction("openivm_internal_value_key", {LogicalType::ANY}, LogicalType::BLOB, CandidateValueKey);
+}
+
+ScalarFunction NegativeSignFunction() {
+	return ScalarFunction(openivm::NEGATIVE_SIGN_FUNCTION, {LogicalType::DOUBLE}, LogicalType::BOOLEAN,
+	                      [](DataChunk &input, ExpressionState &, Vector &result) {
+		                      UnaryExecutor::Execute<double, bool>(input.data[0], result, input.size(),
+		                                                           [](double value) { return std::signbit(value); });
+	                      });
 }
 
 TableFunction SourceColumnsFunction() {

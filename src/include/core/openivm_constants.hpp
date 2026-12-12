@@ -70,11 +70,10 @@ constexpr const char *NAN_COUNT_COL_PREFIX = "openivm_nan_count_";
 constexpr const char *GROUP_SIGN_COUNT_COL_PREFIX = "openivm_group_sign_count_";
 // A nested group key can hold zeros of both signs, so it counts the rows holding any -0.0 and any +0.0 leaf.
 constexpr const char *GROUP_NEGATIVE_ZERO_COUNT_COL_PREFIX = "openivm_group_neg_zero_count_";
-// Second argument of the zero-sign witness atan2(v, ZERO_SIGN_WITNESS_X) < 0 (true exactly for negative values and
-// -0.0 under IEEE 754). Any negative value works; this one is distinctive, so a dialect renderer can recognize the
-// generated witness without touching user atan2 calls, and exact in decimal, so it renders the same everywhere.
-constexpr double ZERO_SIGN_WITNESS_X = -0.0625;
-constexpr const char *ZERO_SIGN_WITNESS_X_SQL = "-0.0625";
+// Reserved scalar function openivm_neg_sign(DOUBLE) -> BOOLEAN: the IEEE 754 sign bit, the zero-sign witness. DuckDB
+// evaluates it natively and its optimizer leaves it alone; other targets get an equivalent expression in its place
+// (LowerNegativeSignWitness) once their plan is final.
+constexpr const char *NEGATIVE_SIGN_FUNCTION = "openivm_neg_sign";
 constexpr const char *GROUP_POSITIVE_ZERO_COUNT_COL_PREFIX = "openivm_group_pos_zero_count_";
 constexpr const char *POS_INF_COUNT_COL_PREFIX = "openivm_pos_inf_count_";
 constexpr const char *NEG_INF_COUNT_COL_PREFIX = "openivm_neg_inf_count_";
