@@ -73,3 +73,42 @@ SELECT * FROM rk_renamed ORDER BY 1;
 1	5
 2	9
 3	8
+
+# Spark cannot take the DuckDB query text that DIRECT_SOURCE_KEYS rewrites, so a renamed key
+# compiles to the rendered CURRENT_DIFF plan there: strftime must come out as date_format.
+statement ok
+CREATE TABLE rk_d (uid BIGINT, ver BIGINT, d DATE);
+
+statement ok
+INSERT INTO rk_d VALUES (1, 1, DATE '2024-01-01'), (1, 2, DATE '2025-01-01'), (2, 1, DATE '2026-01-01');
+
+statement ok
+CREATE MATERIALIZED VIEW rk_spark AS
+SELECT st.uid AS id, strftime(st.d, '%Y') AS y FROM rk_d st
+JOIN (SELECT uid, max(ver) AS k FROM rk_d GROUP BY uid) l ON st.uid = l.uid AND st.ver = l.k;
+
+query T
+SELECT group_recompute_affected_mode FROM openivm_views WHERE view_sql_name = 'rk_spark';
+----
+direct_source_keys
+
+statement ok
+INSERT INTO rk_d VALUES (2, 2, DATE '2027-01-01');
+
+query I
+SELECT CASE WHEN string_agg(sql, ' ' ORDER BY stmt_order) LIKE '%date_format(%'
+             AND string_agg(sql, ' ' ORDER BY stmt_order) NOT LIKE '%strftime(%'
+            THEN 1 ELSE 0 END
+FROM openivm_compile_with_facts('rk_spark', '{"target_dialect":"spark","compile_only":true}');
+----
+1
+
+# DuckDB keeps the direct source-key plan and stays exact.
+statement ok
+PRAGMA refresh('rk_spark');
+
+query II
+SELECT * FROM rk_spark ORDER BY 1;
+----
+1	2025
+2	2027
