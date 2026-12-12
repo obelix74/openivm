@@ -37,8 +37,9 @@ public:
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
 	// DuckDB SQL testing whether a nested value holds a zero of the given sign at any floating leaf; only DuckDB
-	// programs maintain nested zero-sign state. Empty when the type is not nested or reaches a floating leaf only
-	// through a MAP, UNION or VARIANT.
+	// programs maintain nested zero-sign state. It walks LIST, ARRAY, STRUCT, TUPLE, MAP (keys and values) and UNION
+	// members recursively. Empty when the type is not nested or has no floating leaf (VARIANT has no typed leaves);
+	// throws NotImplementedException for a floating leaf under any other nested kind.
 	static string NestedSignedZeroSQL(const string &value, const LogicalType &type, bool negative);
 	// The nested value with every floating zero leaf given the sign (DuckDB SQL); pairs with NestedSignedZeroSQL.
 	static string NestedZeroSignSQL(const string &value, const LogicalType &type, bool negative);
