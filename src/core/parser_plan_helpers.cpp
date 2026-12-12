@@ -27,6 +27,9 @@
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/main/settings.hpp"
@@ -35,6 +38,8 @@
 #include "duckdb/parser/tableref/bound_ref_wrapper.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/bind_context.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -5672,6 +5677,211 @@ vector<string> PrepareOutputNames(LogicalOperator *select_plan, const vector<str
 	}
 	DeduplicateOutputNames(output_names);
 	return output_names;
+}
+
+// Alias that tags a select-list entry DuckDB names after its own text (`SUM(v)` -> `sum(v)`), followed by that name.
+static const string DERIVED_OUTPUT_MARKER = "openivm_derived_output:";
+
+// Whether an entry expands into several select-list outputs (`*`, `t.*`, `COLUMNS(...)`, a filtered star such as
+// `* LIKE 'a%'`), following Binder::FindStarExpression. DuckDB names those outputs after the source columns or the
+// entry's alias. An unpacked `*COLUMNS(...)` only expands function arguments, the star of `COUNT(t.*)` is rewritten
+// with the aggregate, and a star in an aggregate or window FILTER expands the predicate. Iterative, since expressions
+// can nest past the native stack.
+static bool ExpandsSelectList(const ParsedExpression &expression) {
+	vector<const ParsedExpression *> pending {&expression};
+	while (!pending.empty()) {
+		auto *current = pending.back();
+		pending.pop_back();
+		if (StarExpression::IsColumnsUnpacked(*current)) {
+			continue;
+		}
+		if (current->GetExpressionClass() == ExpressionClass::STAR) {
+			return true;
+		}
+		const ParsedExpression *skipped = nullptr, *filter = nullptr;
+		if (current->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &function = current->Cast<FunctionExpression>();
+			filter = function.Filter().get();
+			if (Binder::IsQualifiedCountStar(*current)) {
+				skipped = &function.GetArguments()[0].GetExpression();
+			}
+		} else if (current->GetExpressionClass() == ExpressionClass::WINDOW) {
+			auto &window = current->Cast<WindowExpression>();
+			filter = window.Filter().get();
+			if (Binder::IsQualifiedCountStar(*current)) {
+				skipped = &window.GetArguments()[0].GetExpression();
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*current, [&](const ParsedExpression &child) {
+			if (&child != skipped && &child != filter) {
+				pending.push_back(&child);
+			}
+		});
+	}
+	return false;
+}
+
+// One output of a query node: DuckDB's name for it, and whether DuckDB named it after an expression's text.
+struct OutputProvenance {
+	string name;
+	bool derived;
+};
+
+// Describes the outputs of a query node by binding each SELECT that names them on its own, under the CTE scopes that
+// enclose it. Only the first branch of a positional set operation names outputs; UNION BY NAME merges its branches
+// by name in branch order, and an output is derived only when every branch that produces it derives it.
+class OutputProvenanceBinder {
+public:
+	explicit OutputProvenanceBinder(ClientContext &context) : context(context) {
+	}
+
+	bool Describe(const QueryNode &node, vector<OutputProvenance> &outputs) {
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			return DescribeSelect(node.Cast<SelectNode>(), outputs);
+		}
+		scopes.push_back(&node.cte_map);
+		bool described = false;
+		if (node.type == QueryNodeType::CTE_NODE) {
+			auto &child = node.Cast<CTENode>().child;
+			described = child && Describe(*child, outputs);
+		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			auto &set_operation = node.Cast<SetOperationNode>();
+			bool by_name = set_operation.setop_type == SetOperationType::UNION_BY_NAME;
+			described = by_name ? DescribeUnionByName(set_operation, outputs)
+			                    : !set_operation.children.empty() && Describe(*set_operation.children[0], outputs);
+			scopes.pop_back();
+			return described && TakeBoundNames(node, by_name, outputs);
+		}
+		scopes.pop_back();
+		return described;
+	}
+
+private:
+	// Binds the SELECT as written and again with each entry DuckDB names after its text tagged by its position
+	// (`openivm_derived_output:<i>`). A tag never changes a SELECT's width, so the two binds line up by position, and
+	// an output is derived when its tagged counterpart carries a tag. Result modifiers are dropped from the tagged
+	// copy: they never change output names or widths. Column references (`v`, `#1`) and entries that expand the select
+	// list stay untagged, since DuckDB names their outputs after the source columns or the entry's alias.
+	bool DescribeSelect(const SelectNode &select, vector<OutputProvenance> &outputs) {
+		auto names = BindNames(select.Copy());
+		auto tagged = select.Copy();
+		tagged->modifiers.clear();
+		auto &select_list = tagged->Cast<SelectNode>().select_list;
+		for (idx_t i = 0; i < select_list.size(); i++) {
+			auto &expression = select_list[i];
+			auto expression_class = expression->GetExpressionClass();
+			if (!expression->HasAlias() && expression_class != ExpressionClass::COLUMN_REF &&
+			    expression_class != ExpressionClass::POSITIONAL_REFERENCE && !ExpandsSelectList(*expression)) {
+				expression->SetAlias(Identifier(DERIVED_OUTPUT_MARKER + to_string(i)));
+			}
+		}
+		auto tagged_names = BindNames(std::move(tagged));
+		if (tagged_names.size() != names.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			outputs.push_back({names[i], StringUtil::StartsWith(tagged_names[i], DERIVED_OUTPUT_MARKER)});
+		}
+		return true;
+	}
+
+	// Takes a set operation's names from DuckDB itself, which can relabel them (a set operation with modifiers is
+	// wrapped in a subquery that deduplicates its labels). Positional outputs line up by position; merged BY NAME
+	// outputs must also keep their names.
+	bool TakeBoundNames(const QueryNode &node, bool by_name, vector<OutputProvenance> &outputs) {
+		auto names = BindNames(node.Copy());
+		if (names.size() != outputs.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (by_name && !StringUtil::CIEquals(names[i], outputs[i].name)) {
+				return false;
+			}
+			outputs[i].name = names[i];
+		}
+		return true;
+	}
+
+	// Merges the branches as Binder::BuildUnionByNameInfo does: case-insensitively, in order of first appearance.
+	bool DescribeUnionByName(const SetOperationNode &set_operation, vector<OutputProvenance> &outputs) {
+		case_insensitive_map_t<idx_t> positions;
+		for (auto &child : set_operation.children) {
+			vector<OutputProvenance> branch;
+			if (!Describe(*child, branch)) {
+				return false;
+			}
+			for (auto &output : branch) {
+				auto existing = positions.find(output.name);
+				if (existing != positions.end()) {
+					outputs[existing->second].derived &= output.derived;
+				} else {
+					positions.emplace(output.name, outputs.size());
+					outputs.push_back(output);
+				}
+			}
+		}
+		return !set_operation.children.empty();
+	}
+
+	// Binds a node under the CTE scopes that enclose it and returns its output names. Each enclosing WITH wraps the
+	// node in `SELECT * FROM (<node>)` carrying that WITH, mirroring the original nesting, so DuckDB resolves every
+	// CTE in its own lexical scope. The wrapper deduplicates repeated labels (`k`, `k_1`); callers compare binds by
+	// position and never by those labels, except UNION BY NAME branches, which cannot repeat a name.
+	vector<string> BindNames(unique_ptr<QueryNode> node) {
+		for (idx_t i = scopes.size(); i-- > 0;) {
+			if (scopes[i]->map.empty()) {
+				continue;
+			}
+			auto subquery = make_uniq<SelectStatement>();
+			subquery->node = std::move(node);
+			auto scope = make_uniq<SelectNode>();
+			scope->select_list.push_back(make_uniq<StarExpression>());
+			scope->from_table = make_uniq<SubqueryRef>(std::move(subquery));
+			scope->cte_map = scopes[i]->Copy();
+			node = std::move(scope);
+		}
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(node);
+		Planner planner(context);
+		PlanWithSourceColumns(planner, std::move(statement));
+		return IdentifiersToStrings(planner.names);
+	}
+
+	ClientContext &context;
+	vector<const CommonTableExpressionMap *> scopes;
+};
+
+vector<string> PreparePublicOutputNames(ClientContext &context, const QueryNode &query,
+                                        const vector<string> &planner_names, idx_t visible_count,
+                                        bool preserve_spark_names) {
+	// The plan rewrite can append hidden outputs (openivm_distinct_count); the query itself has `visible_count`.
+	idx_t count = MinValue<idx_t>(visible_count, planner_names.size());
+	vector<OutputProvenance> outputs;
+	bool described = false;
+	try {
+		described = OutputProvenanceBinder(context).Describe(query, outputs) && outputs.size() == count;
+	} catch (std::exception &) {
+	}
+	// A description bound under a WITH carries the scope wrapper's deduplicated labels.
+	vector<Identifier> query_names;
+	for (idx_t i = 0; i < count; i++) {
+		query_names.emplace_back(planner_names[i]);
+	}
+	auto deduplicated =
+	    IdentifiersToStrings(BindContext::AliasColumnNames(Identifier("openivm_query"), query_names, {}));
+	vector<string> names;
+	for (idx_t i = 0; i < count; i++) {
+		// Explicit aliases and pass-through columns keep DuckDB's own name, as a plain view would. An output whose
+		// description does not match the query's own name has no provenance and keeps it too.
+		bool derived = described && outputs[i].derived &&
+		               (StringUtil::CIEquals(outputs[i].name, planner_names[i]) ||
+		                StringUtil::CIEquals(outputs[i].name, deduplicated[i]));
+		names.push_back(derived ? SanitizeOutputName(planner_names[i], preserve_spark_names) : planner_names[i]);
+	}
+	DeduplicateOutputNames(names);
+	OPENIVM_DEBUG_PRINT("[CREATE MV] Public output names (%s): %s\n", described ? "bound" : "unresolved",
+	                    StringUtil::Join(names, ", ").c_str());
+	return names;
 }
 
 static bool IsAggregateFunctionUnsupportedByLpts(const string &fn_name) {
