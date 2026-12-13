@@ -1393,8 +1393,16 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		// incompatible schema must not be discovered after earlier nodes have committed.
 		// Binding finds those errors, so the check stops there: optimizing and building a
 		// physical plan, as EXPLAIN does, can cost far more on large generated SQL (#358).
+		// The refresh loop reuses the locations read here: refreshing a node never moves another.
+		vector<ViewLocation> locations;
+		auto current_database = SqlUtils::CurrentDatabase(con);
 		for (auto &node : order) {
+			// One read of the node's metadata row serves its location, name and definition (#369).
+			metadata.LoadView(node);
 			auto location = metadata.GetStoredViewLocation(node, target.view_catalog_name, target.view_schema_name);
+			locations.push_back({location.catalog_name, location.schema_name,
+			                     !location.catalog_name.empty() && !current_database.empty() &&
+			                         location.catalog_name != current_database});
 			Value search_path;
 			auto query = metadata.GetViewQuery(node, search_path);
 			auto public_query = "SELECT * FROM " + SqlUtils::FullName(location.catalog_name, location.schema_name,
@@ -1406,8 +1414,10 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			}
 			BindQueryOrThrow(con, public_query, display_name);
 		}
-		for (auto &node : order) {
-			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
+		metadata.UseView(nullptr);
+		for (idx_t i = 0; i < order.size(); i++) {
+			auto &node = order[i];
+			auto &location = locations[i];
 			OPENIVM_DEBUG_PRINT("[PIPELINE] Refreshing '%s'\n", node.c_str());
 			RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,
 			                     "", "");
