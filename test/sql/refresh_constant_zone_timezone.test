@@ -33,6 +33,10 @@ SELECT date_trunc('DAY', timezone('US/Pacific', tz)) AS day, count(*) AS n FROM 
 statement ok
 CREATE MATERIALIZED VIEW czt_date AS SELECT id, timezone('UTC', timezone('US/Pacific', d)) AS x FROM czt;
 
+# A downstream view, to check what a zone rules change publishes.
+statement ok
+CREATE MATERIALIZED VIEW czt_down AS SELECT date_trunc('DAY', x) AS day, count(*) AS n FROM czt_utc GROUP BY 1;
+
 # A zone from a column, and TIME WITH TIME ZONE (whose offset depends on the current date), stay on full refresh.
 statement ok
 CREATE MATERIALIZED VIEW czt_colzone AS SELECT id, timezone(zone, ts) AS x FROM czt;
@@ -47,8 +51,18 @@ czt_at	false	true
 czt_colzone	true	false
 czt_date	false	true
 czt_day	false	true
+czt_down	false	true
 czt_timetz	true	false
 czt_utc	false	true
+
+# The Calendar is recorded for every view, and the zone rules version only where a constant-zone timezone() is used.
+query TTT
+SELECT view_sql_name, creation_calendar, zone_rules_version IS NOT NULL FROM openivm_views
+WHERE view_sql_name IN ('czt_utc', 'czt_down', 'czt_colzone') ORDER BY 1;
+----
+czt_colzone	gregorian	false
+czt_down	gregorian	false
+czt_utc	gregorian	true
 
 statement ok
 INSERT INTO czt
@@ -63,9 +77,13 @@ DELETE FROM czt WHERE id IN (3, 4, 5);
 statement ok
 UPDATE czt SET ts = ts + INTERVAL 5 HOUR, tz = tz + INTERVAL 5 HOUR WHERE id = 10;
 
-# Refresh from a session in another time zone: the maintained rows still match the defining queries.
+# Refresh from a session in another time zone and calendar. The views keep the Calendar they were created with,
+# so the maintained rows still match the defining queries under it.
 statement ok
 SET TimeZone = 'Asia/Tokyo';
+
+statement ok
+SET Calendar = 'japanese';
 
 statement ok
 PRAGMA refresh('czt_utc');
@@ -78,6 +96,9 @@ PRAGMA refresh('czt_day');
 
 statement ok
 PRAGMA refresh('czt_date');
+
+statement ok
+SET Calendar = 'gregorian';
 
 statement ok
 SET TimeZone = 'UTC';
@@ -122,3 +143,41 @@ query I
 SELECT count(*) FROM czt_utc;
 ----
 53
+
+# Simulate a change of zone rules: the next refresh recomputes czt_utc even with no source changes, records the
+# current rules, and publishes only rows that differ, so the downstream view stays exact.
+statement ok
+PRAGMA refresh('czt_down');
+
+statement ok
+UPDATE openivm_views SET zone_rules_version = 'icu/v0.0.0' WHERE view_sql_name = 'czt_utc';
+
+statement ok
+PRAGMA refresh('czt_utc');
+
+query I
+SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) FROM openivm_views
+WHERE view_sql_name = 'czt_utc';
+----
+true
+
+statement ok
+PRAGMA refresh('czt_down');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_down EXCEPT ALL SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_down)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0

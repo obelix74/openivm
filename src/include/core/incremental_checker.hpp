@@ -7,6 +7,11 @@
 namespace duckdb {
 
 bool IsVolatileExpression(const Expression &expr);
+// ICU's timezone(zone, value) with a constant zone and a date or timestamp value (also AT TIME ZONE). Its result
+// depends on the zone's rules and the session Calendar, which views record at CREATE (#383).
+bool IsConstantZoneTimezoneExpression(const Expression &expr);
+// Identifies the time zone rules ICU applies: they ship with DuckDB's ICU extension. Empty without ICU.
+string CurrentZoneRulesVersion(ClientContext &context);
 
 // Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
 // ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.
@@ -57,6 +62,7 @@ struct PlanAnalysis {
 	bool found_positional_join = false;
 	bool found_sample = false;
 	bool found_window = false;
+	bool found_constant_zone_timezone = false; // #383: record the zone rules version and Calendar
 	bool found_count_distinct = false;   // COUNT(DISTINCT x) — handled via group-recompute
 	bool found_grouping_sets = false;    // ROLLUP/CUBE/GROUPING SETS — handled via RECOMPUTE
 	bool found_nested_aggregate = false; // outer aggregate over inner aggregate (CTE re-agg); COUNT(*) in outer is

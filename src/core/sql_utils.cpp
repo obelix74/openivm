@@ -322,6 +322,19 @@ void SqlUtils::CopyExpressionDepth(ClientContext &from, ClientContext &to) {
 	}
 }
 
+void SqlUtils::SetSessionSetting(ClientContext &to, const string &name, const Value &value) {
+	auto &db_config = DBConfig::GetConfig(to);
+	ExtensionOption option;
+	if (!db_config.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+		return;
+	}
+	if (value.IsNull()) {
+		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	} else {
+		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
+	}
+}
+
 void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
 	auto &db_config = DBConfig::GetConfig(to);
 	ExtensionOption option;

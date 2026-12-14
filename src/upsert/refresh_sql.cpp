@@ -819,6 +819,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
+	if (owned_connection) {
+		// Plan under the Calendar the view was created with (#383).
+		SqlUtils::SetSessionSetting(planning_context, "Calendar", metadata.GetRefreshCalendar(view_name, context));
+	}
+	// #383: results of a constant-zone timezone() computed under other zone rules are recomputed once. The
+	// recompute publishes only the rows that differ, so downstream views see an ordinary delta.
+	const bool zone_rules_changed = !active_facts.compile_only && metadata.ZoneRulesChanged(view_name, context);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
@@ -1379,7 +1386,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	bool has_downstream = metadata.HasDownstreamViews(view_name, false);
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
 	bool use_full_recompute = force_full_refresh || metadata_requires_full_refresh ||
-	                          view_query_type == RefreshType::FULL_REFRESH || adaptive_recompute;
+	                          view_query_type == RefreshType::FULL_REFRESH || adaptive_recompute || zone_rules_changed;
 	RefreshMetadata::SemiAntiAuxMeta semi_anti_meta;
 	// The empty-refresh probe already found the aux state current for a direct refresh. A compiled
 	// program (transaction, pipeline) runs in the caller's transaction, where an earlier full refresh
@@ -2857,6 +2864,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// until commit by BuildDeltaCleanupSQL.
 	string meta_post_sql = update_timestamp_query + snapshot_update_query + "\n" + delete_from_delta_table_query +
 	                       scalar_outputs_metadata_sql + distinct_collations_metadata_sql +
+	                       (zone_rules_changed ? "UPDATE " + views_metadata_table + " SET zone_rules_version = " +
+	                                                 DialectQuoteString(CurrentZoneRulesVersion(context), target_dialect) +
+	                                                 " WHERE " +
+	                                                 RefreshMetadata::ViewKeyPredicate(view_name, "view_name",
+	                                                                                   target_dialect) +
+	                                                 ";\n"
+	                                           : "") +
 	                       (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());

@@ -29,6 +29,7 @@
 #include "duckdb/planner/logical_operator_repeatability.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -307,6 +308,19 @@ static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
 	return value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull();
 }
 
+bool IsConstantZoneTimezoneExpression(const Expression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	       IsConstantZoneTimezone(expr.Cast<BoundFunctionExpression>());
+}
+
+string CurrentZoneRulesVersion(ClientContext &context) {
+	if (!context.db->ExtensionIsLoaded("icu")) {
+		return "";
+	}
+	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use.
+	return "icu/" + string(DuckDB::LibraryVersion());
+}
+
 bool IsVolatileExpression(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -405,7 +419,8 @@ static bool IsNonFoldableUnnestExpression(const Expression &expr) {
 // Safety facts that propagate from a materialized CTE body regardless of how the outer query consumes it.
 // Unsupported constructs propagate through incremental_compatible instead.
 static bool PlanAnalysis::*const NON_LOCAL_FACTS[] = {
-    &PlanAnalysis::found_asof_join, &PlanAnalysis::found_positional_join, &PlanAnalysis::found_sample};
+    &PlanAnalysis::found_asof_join, &PlanAnalysis::found_positional_join, &PlanAnalysis::found_sample,
+    &PlanAnalysis::found_constant_zone_timezone};
 
 // Query-shape facts a pass-through CTE consumer inherits from the body.
 static bool PlanAnalysis::*const SHAPE_FACTS[] = {&PlanAnalysis::found_aggregation,
@@ -432,6 +447,9 @@ void AnalyzePlanOperator(LogicalOperator &op, PlanAnalysis &result) {
 	auto *node = &op;
 	// Join predicates and sort keys are stored outside op.expressions.
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+		if (AnyExpression(*root, IsConstantZoneTimezoneExpression)) {
+			result.found_constant_zone_timezone = true;
+		}
 		if (AnyExpression(*root, IsVolatileExpression)) {
 			auto text = (*root)->ToString();
 			result.MarkIncompatible("non-deterministic expression " +

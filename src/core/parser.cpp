@@ -1762,6 +1762,9 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    original_has_table_function && (refresh_type == RefreshType::FULL_REFRESH || lpts_fallback)
 	        ? SearchPathSetting::GetSetting(context)
 	        : Value();
+	// #383: pin the Calendar for refresh, and record the zone rules a constant-zone timezone() was computed with.
+	auto creation_calendar = SqlUtils::GetStringSetting(context, "Calendar");
+	auto zone_rules_version = analysis.found_constant_zone_timezone ? CurrentZoneRulesVersion(context) : string();
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -1790,7 +1793,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
 	    "full_outer_join_cols, internal_schema, default_collation, reclassification_query, classification_version, "
-	    "full_refresh_plan, full_refresh_reason, creation_search_path) "
+	    "full_refresh_plan, full_refresh_reason, creation_search_path, creation_calendar, zone_rules_version) "
 	    "values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
@@ -1808,7 +1811,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(OpenivmExtension().Version()).ToSQLString() : "null") +
 	    ", " + full_refresh_plan_sql + ", " +
 	    (refresh_type == RefreshType::FULL_REFRESH ? Value(view_model.full_refresh_reason).ToSQLString() : "null") +
-	    ", " + creation_search_path.ToSQLString() + ")";
+	    ", " + creation_search_path.ToSQLString() + ", " + optional_text(creation_calendar) + ", " +
+	    optional_text(zone_rules_version) + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);

@@ -1,6 +1,7 @@
 #include "core/metadata_json.hpp"
 #include "core/refresh_metadata.hpp"
 
+#include "core/incremental_checker.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/parser_ddl.hpp"
@@ -1370,6 +1371,23 @@ Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 		return GetWindowCreationCollation(view_name);
 	}
 	return collation;
+}
+
+Value RefreshMetadata::GetRefreshCalendar(const string &view_name, ClientContext &caller) {
+	auto calendar = ReadViewValue(view_name, "creation_calendar", true);
+	if (!calendar.IsNull()) {
+		return calendar;
+	}
+	Value current;
+	if (caller.TryGetCurrentSetting(Identifier("Calendar"), current)) {
+		return current;
+	}
+	return Value();
+}
+
+bool RefreshMetadata::ZoneRulesChanged(const string &view_name, ClientContext &context) {
+	auto recorded = ReadViewValue(view_name, "zone_rules_version", true);
+	return !recorded.IsNull() && recorded.ToString() != CurrentZoneRulesVersion(context);
 }
 
 Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {

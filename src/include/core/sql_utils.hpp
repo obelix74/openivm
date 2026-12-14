@@ -163,6 +163,8 @@ public:
 	}
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
+	// Set a registered extension setting on a helper connection to a given value; NULL clears it.
+	static void SetSessionSetting(ClientContext &to, const string &name, const Value &value);
 	// Copies max_expression_depth, a built-in setting that CopySessionSetting (extension options only) skips.
 	static void CopyExpressionDepth(ClientContext &from, ClientContext &to);
 	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);

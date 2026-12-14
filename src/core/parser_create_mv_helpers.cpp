@@ -160,7 +160,12 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      {"classification_version varchar default null", ADDED},
 	      {"full_refresh_plan varchar default null", ADDED},
 	      {"full_refresh_reason varchar default null", ADDED},
-	      {"creation_search_path varchar default null", ADDED}}},
+	      {"creation_search_path varchar default null", ADDED},
+	      // The session Calendar at CREATE, pinned on refresh; NULL for views created before it was recorded (#383).
+	      {"creation_calendar varchar default null", ADDED},
+	      // For views with a constant-zone timezone(): the zone rules they were computed with. A refresh under
+	      // different rules recomputes the view and publishes only the rows that changed (#383).
+	      {"zone_rules_version varchar default null", ADDED}}},
 	    {openivm::REFRESH_HOOKS_TABLE,
 	     {"view_name varchar primary key, hook_sql varchar not null, mode varchar not null default 'after'"}},
 	    {openivm::DELTA_TABLES_TABLE,
