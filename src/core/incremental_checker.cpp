@@ -294,12 +294,12 @@ static bool IsTimestampLike(const LogicalType &type) {
 // session TimeZone, and refresh connections copy Calendar from the caller like TimeZone, so the view can be
 // maintained incrementally. TIME WITH TIME ZONE stays volatile: its offset depends on the current date.
 static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
-	if (!StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") ||
-	    bound.children.size() != 2 || !IsTimestampLike(bound.children[1]->GetReturnType()) ||
-	    !IsTimestampLike(bound.GetReturnType())) {
+	auto &children = bound.GetChildren();
+	if (!StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") || children.size() != 2 ||
+	    !IsTimestampLike(children[1]->GetReturnType()) || !IsTimestampLike(bound.GetReturnType())) {
 		return false;
 	}
-	auto &zone = *bound.children[0];
+	auto &zone = *children[0];
 	if (zone.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return false;
 	}
