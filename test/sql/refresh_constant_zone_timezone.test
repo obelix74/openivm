@@ -17,7 +17,7 @@ statement ok
 INSERT INTO czt
 SELECT i, TIMESTAMP '2026-03-07 22:00:00' + INTERVAL (i) HOUR,
        TIMESTAMPTZ '2026-10-31 22:00:00+00' + INTERVAL (i) HOUR,
-       DATE '2026-03-01' + i, CASE WHEN i % 2 = 0 THEN 'US/Pacific' ELSE 'Asia/Kolkata' END, TIMETZ '10:00:00+05'
+       DATE '2026-03-01' + i::INTEGER, CASE WHEN i % 2 = 0 THEN 'US/Pacific' ELSE 'Asia/Kolkata' END, TIMETZ '10:00:00+05'
 FROM range(48) r(i);
 
 statement ok
