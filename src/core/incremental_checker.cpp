@@ -418,9 +418,9 @@ static bool IsNonFoldableUnnestExpression(const Expression &expr) {
 
 // Safety facts that propagate from a materialized CTE body regardless of how the outer query consumes it.
 // Unsupported constructs propagate through incremental_compatible instead.
-static bool PlanAnalysis::*const NON_LOCAL_FACTS[] = {
-    &PlanAnalysis::found_asof_join, &PlanAnalysis::found_positional_join, &PlanAnalysis::found_sample,
-    &PlanAnalysis::found_constant_zone_timezone};
+static bool PlanAnalysis::*const NON_LOCAL_FACTS[] = {&PlanAnalysis::found_asof_join,
+                                                      &PlanAnalysis::found_positional_join, &PlanAnalysis::found_sample,
+                                                      &PlanAnalysis::found_constant_zone_timezone};
 
 // Query-shape facts a pass-through CTE consumer inherits from the body.
 static bool PlanAnalysis::*const SHAPE_FACTS[] = {&PlanAnalysis::found_aggregation,
