@@ -705,6 +705,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
+	SqlUtils::CopySessionSetting(context, *exec_con.context, "Calendar");
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
@@ -1477,6 +1478,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 			return false;
 		}
 		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+		SqlUtils::CopySessionSetting(context, *con.context, "Calendar");
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
 		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
 		if (ReadFullRefreshPlanSignature(con, metadata, view_name, target.view_catalog_name) != *full_refresh_plan) {
@@ -1835,6 +1837,7 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+	SqlUtils::CopySessionSetting(context, *con.context, "Calendar");
 	SqlUtils::CopyDefaultCollation(context, *con.context);
 	// The pipeline preflight binds each stored query on this connection.
 	SqlUtils::CopyExpressionDepth(context, *con.context);

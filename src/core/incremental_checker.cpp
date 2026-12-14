@@ -276,6 +276,37 @@ static optional<bool> TimestampLiteralVolatility(const BoundFunctionExpression &
 	return {};
 }
 
+static bool IsTimestampLike(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// ICU's timezone(zone, value) (and AT TIME ZONE) is registered CONSISTENT_WITHIN_QUERY because it reads the
+// session Calendar. With a constant zone and a date or timestamp argument the result does not depend on the
+// session TimeZone, and refresh connections copy Calendar from the caller like TimeZone, so the view can be
+// maintained incrementally. TIME WITH TIME ZONE stays volatile: its offset depends on the current date.
+static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
+	if (!StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") ||
+	    bound.children.size() != 2 || !IsTimestampLike(bound.children[1]->GetReturnType()) ||
+	    !IsTimestampLike(bound.GetReturnType())) {
+		return false;
+	}
+	auto &zone = *bound.children[0];
+	if (zone.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = zone.Cast<BoundConstantExpression>().GetValue();
+	return value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull();
+}
+
 bool IsVolatileExpression(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -289,6 +320,9 @@ bool IsVolatileExpression(const Expression &expr) {
 	}
 	if (auto timestamp_volatility = TimestampLiteralVolatility(bound)) {
 		return *timestamp_volatility;
+	}
+	if (IsConstantZoneTimezone(bound)) {
+		return false;
 	}
 	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
 }
@@ -352,6 +386,7 @@ string FullRefreshPlanSignature(ClientContext &context, const string &query,
 		sha256(*context.db->GetMbedTLSUtil(false), stream.GetData(), stream.GetPosition(), digest);
 		hex256(digest, encoded);
 		return string(DuckDB::LibraryVersion()) + "/" + SqlUtils::GetStringSetting(context, "TimeZone") + "/" +
+		       SqlUtils::GetStringSetting(context, "Calendar") + "/" +
 		       string(reinterpret_cast<const char *>(encoded), sizeof(encoded));
 	} catch (const Exception &ex) {
 		OPENIVM_DEBUG_PRINT("[REFRESH] Could not prove a repeatable full-refresh binding: %s\n", ex.what());

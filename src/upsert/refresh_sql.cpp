@@ -308,6 +308,7 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 	    "openivm_skip_empty_deltas",       "openivm_fk_pruning",
 	    "openivm_ducklake_nterm",          "openivm_regular_nterm",
 	    "openivm_regular_nterm_left",      "TimeZone",
+	    "Calendar",
 	    "openivm_late_append_window_trim", "openivm_spark_expression_markers",
 	    OPENIVM_SPARK_SCHEMA_ONLY_SETTING,
 	};
