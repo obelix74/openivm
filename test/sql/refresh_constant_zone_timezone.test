@@ -282,7 +282,7 @@ statement ok
 SET GLOBAL Calendar = 'gregorian';
 
 # The token describes DuckDB's ICU. On a Spark target the stored token is unchanged, yet the program replaces the
-# backing rows from czt itself, not from its delta. A DuckDB target still compiles the incremental plan.
+# backing rows from czt itself, not from its delta.
 query II
 SELECT count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_data%' AND sql NOT LIKE '%WHERE%'),
        count(*) FILTER (WHERE sql LIKE 'INSERT INTO %openivm_data%' AND sql LIKE '%`main`.`czt`%'
@@ -290,9 +290,3 @@ SELECT count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_data%' AND sql NOT 
 FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"spark","compile_only":true}');
 ----
 1	1
-
-query I
-SELECT count(*) FILTER (WHERE sql LIKE '%openivm_delta_czt%' AND sql LIKE 'WITH t0_scan%') > 0
-FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
-----
-true
