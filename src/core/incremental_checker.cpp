@@ -316,12 +316,12 @@ bool IsConstantZoneTimezoneExpression(const Expression &expr) {
 	       IsConstantZoneTimezone(expr.Cast<BoundFunctionExpression>());
 }
 
-string TryCurrentZoneRulesVersion(ClientContext &context) {
+static string TryCurrentZoneRulesVersion(ClientContext &context) {
 	if (!context.db->ExtensionIsLoaded("icu") && !ExtensionHelper::TryAutoLoadExtension(context, "icu")) {
 		return "";
 	}
 	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use. The
-	// Calendar changes the result too. ZoneRulesTokenSQL computes the same string in SQL.
+	// Calendar changes the result too. ZoneRulesGuardSQL computes the same string in SQL.
 	return "icu/" + string(DuckDB::LibraryVersion()) + "/" + SqlUtils::GetStringSetting(context, "Calendar");
 }
 
@@ -337,10 +337,16 @@ string CurrentZoneRulesVersion(ClientContext &context) {
 string ZoneRulesGuardSQL(const string &expected) {
 	// Runs where the program runs, so an exported or replayed program fails under other rules or another Calendar
 	// rather than mixing results.
-	return "SELECT CASE WHEN 'icu/' || library_version || '/' || current_setting('Calendar') <> " +
+	// SET VARIABLE returns no rows, so the guard also works inside a multi-statement PRAGMA expansion.
+	return "SET VARIABLE openivm_zone_rules_guard = CASE WHEN 'icu/' || version() || '/' || "
+	       "current_setting('Calendar') <> " +
 	       Value(expected).ToSQLString() +
 	       " THEN error('OpenIVM: the time zone rules or Calendar differ from the ones this refresh was compiled "
-	       "under; refresh again') END FROM pragma_version()";
+	       "under; refresh again') END";
+}
+
+string ZoneRulesGuardResetSQL() {
+	return "RESET VARIABLE openivm_zone_rules_guard";
 }
 
 bool IsVolatileExpression(const Expression &expr) {

@@ -2168,6 +2168,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	if (!zone_rules_version.empty() && !spark_schema_only) {
 		// #383: the rows above were bound under the session's rules and Calendar, which must match the token.
 		ddl.push_back(ZoneRulesGuardSQL(zone_rules_version));
+		ddl.push_back(ZoneRulesGuardResetSQL());
 	}
 	if (staged_cross_catalog_replace) {
 		// DuckDB cannot make the DuckLake objects and native metadata atomic

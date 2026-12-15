@@ -299,6 +299,10 @@ string SparkPortableRefreshSQL(string sql) {
 }
 
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
+	if (&from == &to) {
+		// Copying onto the caller would turn inherited settings such as Calendar into session overrides.
+		return;
+	}
 	// Per-call compile context (target dialect, compile_only, cascade hints) is
 	// carried by CompileFacts — see compile_facts.hpp. Only the remaining
 	// session-scoped planning settings and TimeZone (which can be folded into
@@ -824,7 +828,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// for a program compiled for the caller's transaction too, which commits the recompute and the token together.
 	const auto stored_zone_rules = metadata.GetZoneRulesVersion(view_name);
 	const auto zone_rules = stored_zone_rules.IsNull() ? string() : CurrentZoneRulesVersion(context);
-	const bool zone_rules_changed = !stored_zone_rules.IsNull() && stored_zone_rules.ToString() != zone_rules;
+	// The token and guard describe DuckDB's ICU. Another engine applies its own zone rules, so a view with a token
+	// is recomputed in full whenever the refresh runs on a non-DuckDB target.
+	const bool zone_rules_changed =
+	    !stored_zone_rules.IsNull() && (!duckdb_target || stored_zone_rules.ToString() != zone_rules);
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
@@ -1062,7 +1069,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		}
 		if (duckdb_target && !stored_zone_rules.IsNull()) {
 			// #383: an exported or replayed program fails under other zone rules or another Calendar.
-			refresh_sql = ZoneRulesGuardSQL(zone_rules) + ";\n" + refresh_sql;
+			refresh_sql = ZoneRulesGuardSQL(zone_rules) + ";\n" + ZoneRulesGuardResetSQL() + ";\n" + refresh_sql;
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
@@ -1291,12 +1298,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                                      shared_storage ? data_table : string());
 		if (cross_system && out_pre_meta && out_post_meta) {
 			*out_pre_meta = in_progress_sql(true);
-			*out_post_meta += in_progress_sql(false) + zone_rules_sql();
+			*out_post_meta += zone_rules_sql() + in_progress_sql(false);
 		} else {
+			query += zone_rules_sql();
 			if (recovering) {
 				query += "\n" + in_progress_sql(false);
 			}
-			query += zone_rules_sql();
 		}
 		return split_storage_sql + query;
 	};

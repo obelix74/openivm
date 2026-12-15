@@ -1714,10 +1714,8 @@ static PipelineSkipCandidates ReadPipelineSkipCandidates(ClientContext &context,
 	    " AND v.refresh_in_progress IS FALSE AND v.pending_after_hook IS NOT TRUE"
 	    " AND v.distinct_aux_meta_json IS NULL AND v.count_distinct_aux_meta_json IS NULL"
 	    " AND v.aggregate_decomposition_json IS NULL AND v.semi_anti_aux_meta_json IS NULL"
-	    // #383: a view computed under other zone rules or Calendar refreshes even without source changes.
-	    " AND (v.zone_rules_version IS NULL OR v.zone_rules_version = " +
-	    Value(TryCurrentZoneRulesVersion(context)).ToSQLString() +
-	    ")"
+	    // #383: a view with a zone rules token takes the regular refresh path, which checks the token.
+	    " AND v.zone_rules_version IS NULL"
 	    // Hooks can run arbitrary SQL and alter another node's refresh metadata mid-pipeline.
 	    " AND NOT EXISTS (SELECT 1 FROM " +
 	    location.Table(openivm::REFRESH_HOOKS_TABLE) + ")");

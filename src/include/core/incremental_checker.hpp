@@ -13,10 +13,10 @@ bool IsConstantZoneTimezoneExpression(const Expression &expr);
 // The zone rules token: ICU's rules (they ship with DuckDB's ICU extension) and the session Calendar. Loads ICU if
 // needed and throws if it cannot.
 string CurrentZoneRulesVersion(ClientContext &context);
-// As above, but empty when ICU cannot be loaded.
-string TryCurrentZoneRulesVersion(ClientContext &context);
-// A statement (without a terminator) that fails unless the token where it runs equals `expected`.
+// A statement (without a terminator) that fails unless the token where it runs equals `expected`. It sets a
+// variable and returns no rows; ZoneRulesGuardResetSQL clears the variable afterwards.
 string ZoneRulesGuardSQL(const string &expected);
+string ZoneRulesGuardResetSQL();
 
 // Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
 // ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.
