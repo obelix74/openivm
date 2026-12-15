@@ -290,3 +290,27 @@ SELECT count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_data%' AND sql NOT 
 FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"spark","compile_only":true}');
 ----
 1	1
+
+# An unchanged token keeps a DuckDB target on the delta path: with a pending insert, the program reads the source
+# delta into the view's delta and does not rebuild the backing rows.
+statement ok
+INSERT INTO czt (id, d) VALUES (901, DATE '2026-03-09');
+
+query II
+SELECT count(*) FILTER (WHERE sql LIKE '%FROM%openivm_delta_czt%' AND sql LIKE '%INSERT INTO%openivm_delta___openivm_mv%'),
+       count(*) FILTER (WHERE sql LIKE 'DELETE FROM %openivm_data%' AND sql NOT LIKE '%WHERE%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1	0
+
+statement ok
+PRAGMA refresh('czt_date');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
