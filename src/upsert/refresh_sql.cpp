@@ -1264,8 +1264,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			return "";
 		}
 		return "UPDATE " + views_metadata_table +
-		       " SET zone_rules_version = " + DialectQuoteString(zone_rules, target_dialect) +
-		       " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
+		       " SET zone_rules_version = " + DialectQuoteString(zone_rules, target_dialect) + " WHERE " +
+		       RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
 	};
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
@@ -2882,8 +2882,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// remove only rows consumed by all views. Cross-catalog cleanup remains deferred
 	// until commit by BuildDeltaCleanupSQL.
 	string meta_post_sql = update_timestamp_query + snapshot_update_query + "\n" + delete_from_delta_table_query +
-	                       scalar_outputs_metadata_sql + distinct_collations_metadata_sql +
-	                       zone_rules_sql() +
+	                       scalar_outputs_metadata_sql + distinct_collations_metadata_sql + zone_rules_sql() +
 	                       (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());

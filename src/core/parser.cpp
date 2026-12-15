@@ -1367,8 +1367,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		    !replaced_shared_storage && replaced_sources.size() == 1 && facts.source_table_info.size() == 1 &&
 		    facts.source_occurrences.size() == 1 && time_travel_pins.Empty() && top_k_suffix.empty() &&
 		    // #383: rows kept from before carry no zone rules token, so a constant-zone timezone() rebuilds.
-		    !analysis.found_constant_zone_timezone &&
-		    output_names.size() == visible_output_count && metadata.GetViewQuery(view_name) == original_view_query &&
+		    !analysis.found_constant_zone_timezone && output_names.size() == visible_output_count &&
+		    metadata.GetViewQuery(view_name) == original_view_query &&
 		    std::all_of(facts.plan_nodes_post_order.begin(), facts.plan_nodes_post_order.end(), [](const auto &node) {
 			    auto type = node->type;
 			    return type == LogicalOperatorType::LOGICAL_CREATE_TABLE ||
