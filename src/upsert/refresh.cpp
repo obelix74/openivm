@@ -2293,11 +2293,17 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			Value creation_collation, creation_search_path;
 			auto node_program = BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
 			                                                     creation_collation, creation_search_path);
+			// #383: a view with a zone rules token was compiled under the caller's Calendar. Keep it until the view's
+			// last statement, so a concurrent SET GLOBAL can't move it after the guard has passed.
+			Value calendar;
+			if (!metadata.GetZoneRulesVersion(node).IsNull()) {
+				calendar = Value(SqlUtils::GetStringSetting(context, "Calendar"));
+			}
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
-			    !creation_search_path.IsNull()) {
-				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString(),
-				                                                                    std::move(creation_search_path));
+			    !creation_search_path.IsNull() || !calendar.IsNull()) {
+				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(
+				    creation_collation.ToString(), std::move(creation_search_path), std::move(calendar));
 				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
 			}
 			program += toggle + node_program + '\n' + toggle;

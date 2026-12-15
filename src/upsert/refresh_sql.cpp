@@ -1069,7 +1069,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		}
 		if (duckdb_target && !stored_zone_rules.IsNull()) {
 			// #383: an exported or replayed program fails under other zone rules or another Calendar.
-			refresh_sql = ZoneRulesGuardSQL(zone_rules) + ";\n" + ZoneRulesGuardResetSQL() + ";\n" + refresh_sql;
+			refresh_sql = ZoneRulesGuardSQL(zone_rules) + ";\n" + refresh_sql;
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;

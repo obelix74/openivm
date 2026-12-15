@@ -201,8 +201,12 @@ SELECT
 true	true
 
 # A refresh in the caller's transaction checks the token too, and commits the recompute and the new token together.
+# The guard leaves a caller's variable of the same name as it was.
 statement ok
 SET Calendar = 'gregorian';
+
+statement ok
+SET VARIABLE openivm_zone_rules_guard = 42;
 
 statement ok
 BEGIN;
@@ -223,6 +227,11 @@ SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_versio
 WHERE view_sql_name = 'czt_utc';
 ----
 true
+
+query I
+SELECT getvariable('openivm_zone_rules_guard');
+----
+42
 
 statement ok
 PRAGMA refresh('czt_down');

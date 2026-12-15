@@ -337,16 +337,13 @@ string CurrentZoneRulesVersion(ClientContext &context) {
 string ZoneRulesGuardSQL(const string &expected) {
 	// Runs where the program runs, so an exported or replayed program fails under other rules or another Calendar
 	// rather than mixing results.
-	// SET VARIABLE returns no rows, so the guard also works inside a multi-statement PRAGMA expansion.
+	// SET VARIABLE returns no rows, so the guard also works inside a multi-statement PRAGMA expansion. On a match it
+	// writes back the variable's own value, so a caller's variable of the same name keeps its value.
 	return "SET VARIABLE openivm_zone_rules_guard = CASE WHEN 'icu/' || version() || '/' || "
 	       "current_setting('Calendar') <> " +
 	       Value(expected).ToSQLString() +
 	       " THEN error('OpenIVM: the time zone rules or Calendar differ from the ones this refresh was compiled "
-	       "under; refresh again') END";
-}
-
-string ZoneRulesGuardResetSQL() {
-	return "RESET VARIABLE openivm_zone_rules_guard";
+	       "under; refresh again') ELSE getvariable('openivm_zone_rules_guard') END";
 }
 
 bool IsVolatileExpression(const Expression &expr) {

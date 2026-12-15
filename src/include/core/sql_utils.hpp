@@ -319,6 +319,18 @@ struct SessionCollation {
 	void Restore(ClientContext &context) const;
 };
 
+// A context's own value of an extension setting such as Calendar: a session value, or none (it then follows the
+// global value).
+struct SessionExtensionSetting {
+	idx_t index = DConstants::INVALID_INDEX;
+	bool is_set = false;
+	Value value;
+	static SessionExtensionSetting Capture(ClientContext &context, const string &name);
+	// Sets `value` at session scope. False when the setting isn't registered.
+	bool Set(ClientContext &context, const Value &value);
+	void Restore(ClientContext &context) const;
+};
+
 // Pins a view's `collation` at session scope, even when already effective, so neither a SET nor a concurrent SET
 // GLOBAL changes its maintenance. NULL pins nothing. The context's own value returns unless changed meanwhile.
 class ScopedDefaultCollation {
