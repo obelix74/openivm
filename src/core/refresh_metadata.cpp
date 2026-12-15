@@ -1373,20 +1373,12 @@ Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 	return collation;
 }
 
-Value RefreshMetadata::GetRefreshCalendar(const string &view_name, ClientContext &caller) {
-	auto calendar = ReadViewValue(view_name, "creation_calendar", true);
-	if (!calendar.IsNull()) {
-		return calendar;
-	}
-	Value current;
-	if (caller.TryGetCurrentSetting(Identifier("Calendar"), current)) {
-		return current;
-	}
-	return Value();
+Value RefreshMetadata::GetZoneRulesVersion(const string &view_name) {
+	return ReadViewValue(view_name, "zone_rules_version", true);
 }
 
 bool RefreshMetadata::ZoneRulesChanged(const string &view_name, ClientContext &context) {
-	auto recorded = ReadViewValue(view_name, "zone_rules_version", true);
+	auto recorded = GetZoneRulesVersion(view_name);
 	return !recorded.IsNull() && recorded.ToString() != CurrentZoneRulesVersion(context);
 }
 

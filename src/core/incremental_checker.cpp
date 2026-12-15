@@ -30,6 +30,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -292,11 +293,13 @@ static bool IsTimestampLike(const LogicalType &type) {
 
 // ICU's timezone(zone, value) (and AT TIME ZONE) is registered CONSISTENT_WITHIN_QUERY because it reads the
 // session Calendar. With a constant zone and a date or timestamp argument the result does not depend on the
-// session TimeZone, and refresh connections copy Calendar from the caller like TimeZone, so the view can be
-// maintained incrementally. TIME WITH TIME ZONE stays volatile: its offset depends on the current date.
+// session TimeZone. It depends on the zone rules and the Calendar, which the view records as its zone rules token
+// (see CurrentZoneRulesVersion), so the view can be maintained incrementally. TIME WITH TIME ZONE stays volatile:
+// its offset depends on the current date. A function registered VOLATILE under the same name stays volatile.
 static bool IsConstantZoneTimezone(const BoundFunctionExpression &bound) {
 	auto &children = bound.GetChildren();
-	if (!StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") || children.size() != 2 ||
+	if (bound.Function().GetStability() != FunctionStability::CONSISTENT_WITHIN_QUERY ||
+	    !StringUtil::CIEquals(bound.Function().GetName().GetIdentifierName(), "timezone") || children.size() != 2 ||
 	    !IsTimestampLike(children[1]->GetReturnType()) || !IsTimestampLike(bound.GetReturnType())) {
 		return false;
 	}
@@ -313,12 +316,31 @@ bool IsConstantZoneTimezoneExpression(const Expression &expr) {
 	       IsConstantZoneTimezone(expr.Cast<BoundFunctionExpression>());
 }
 
-string CurrentZoneRulesVersion(ClientContext &context) {
-	if (!context.db->ExtensionIsLoaded("icu")) {
+string TryCurrentZoneRulesVersion(ClientContext &context) {
+	if (!context.db->ExtensionIsLoaded("icu") && !ExtensionHelper::TryAutoLoadExtension(context, "icu")) {
 		return "";
 	}
-	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use.
-	return "icu/" + string(DuckDB::LibraryVersion());
+	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use. The
+	// Calendar changes the result too. ZoneRulesTokenSQL computes the same string in SQL.
+	return "icu/" + string(DuckDB::LibraryVersion()) + "/" + SqlUtils::GetStringSetting(context, "Calendar");
+}
+
+string CurrentZoneRulesVersion(ClientContext &context) {
+	auto version = TryCurrentZoneRulesVersion(context);
+	if (version.empty()) {
+		throw InvalidInputException("OpenIVM: the icu extension is required to maintain a materialized view that "
+		                            "uses timezone() with a constant zone");
+	}
+	return version;
+}
+
+string ZoneRulesGuardSQL(const string &expected) {
+	// Runs where the program runs, so an exported or replayed program fails under other rules or another Calendar
+	// rather than mixing results.
+	return "SELECT CASE WHEN 'icu/' || library_version || '/' || current_setting('Calendar') <> " +
+	       Value(expected).ToSQLString() +
+	       " THEN error('OpenIVM: the time zone rules or Calendar differ from the ones this refresh was compiled "
+	       "under; refresh again') END FROM pragma_version()";
 }
 
 bool IsVolatileExpression(const Expression &expr) {

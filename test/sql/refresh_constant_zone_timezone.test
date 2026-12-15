@@ -1,5 +1,5 @@
 # name: test/sql/refresh_constant_zone_timezone.test
-# description: #383: timezone() with a constant zone is maintained incrementally, and the result does not depend on the session TimeZone
+# description: #383: timezone() with a constant zone is maintained incrementally. The result does not depend on the session TimeZone, and a change of Calendar or zone rules recomputes the view once
 # group: [sql]
 
 require openivm
@@ -55,14 +55,15 @@ czt_down	false	true
 czt_timetz	true	false
 czt_utc	false	true
 
-# The Calendar is recorded for every view, and the zone rules version only where a constant-zone timezone() is used.
-query TTT
-SELECT view_sql_name, creation_calendar, zone_rules_version IS NOT NULL FROM openivm_views
-WHERE view_sql_name IN ('czt_utc', 'czt_down', 'czt_colzone') ORDER BY 1;
+# The zone rules token (ICU's rules and the Calendar) is recorded only where a constant-zone timezone() is used.
+query TT
+SELECT view_sql_name, zone_rules_version IS NOT DISTINCT FROM
+    'icu/' || (SELECT library_version FROM pragma_version()) || '/gregorian'
+FROM openivm_views WHERE view_sql_name IN ('czt_utc', 'czt_down', 'czt_colzone') ORDER BY 1;
 ----
-czt_colzone	gregorian	false
-czt_down	gregorian	false
-czt_utc	gregorian	true
+czt_colzone	false
+czt_down	false
+czt_utc	true
 
 statement ok
 INSERT INTO czt
@@ -77,31 +78,12 @@ DELETE FROM czt WHERE id IN (3, 4, 5);
 statement ok
 UPDATE czt SET ts = ts + INTERVAL 5 HOUR, tz = tz + INTERVAL 5 HOUR WHERE id = 10;
 
-# Refresh from a session in another time zone and calendar. The views keep the Calendar they were created with,
-# so the maintained rows still match the defining queries under it.
+# Refresh from a session in another time zone: with a constant zone the session TimeZone doesn't matter.
 statement ok
 SET TimeZone = 'Asia/Tokyo';
 
 statement ok
-SET Calendar = 'japanese';
-
-statement ok
 PRAGMA refresh('czt_utc');
-
-statement ok
-PRAGMA refresh('czt_at');
-
-statement ok
-PRAGMA refresh('czt_day');
-
-statement ok
-PRAGMA refresh('czt_date');
-
-statement ok
-SET Calendar = 'gregorian';
-
-statement ok
-SET TimeZone = 'UTC';
 
 query I
 SELECT count(*) FROM (
@@ -112,6 +94,9 @@ SELECT count(*) FROM (
 ----
 0
 
+statement ok
+PRAGMA refresh('czt_at');
+
 query I
 SELECT count(*) FROM (
     (SELECT id, x FROM czt_at EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
@@ -120,6 +105,9 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+statement ok
+PRAGMA refresh('czt_day');
 
 query I
 SELECT count(*) FROM (
@@ -130,6 +118,9 @@ SELECT count(*) FROM (
 ----
 0
 
+statement ok
+PRAGMA refresh('czt_date');
+
 query I
 SELECT count(*) FROM (
     (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
@@ -138,28 +129,6 @@ SELECT count(*) FROM (
 );
 ----
 0
-
-query I
-SELECT count(*) FROM czt_utc;
-----
-53
-
-# Simulate a change of zone rules: the next refresh recomputes czt_utc even with no source changes, records the
-# current rules, and publishes only rows that differ, so the downstream view stays exact.
-statement ok
-PRAGMA refresh('czt_down');
-
-statement ok
-UPDATE openivm_views SET zone_rules_version = 'icu/v0.0.0' WHERE view_sql_name = 'czt_utc';
-
-statement ok
-PRAGMA refresh('czt_utc');
-
-query I
-SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) FROM openivm_views
-WHERE view_sql_name = 'czt_utc';
-----
-true
 
 statement ok
 PRAGMA refresh('czt_down');
@@ -174,10 +143,95 @@ SELECT count(*) FROM (
 0
 
 query I
+SELECT count(*) FROM czt_utc;
+----
+53
+
+# Another Calendar changes the results. The next refresh recomputes czt_utc with no source changes, records the
+# new token and publishes the rows that moved, so the downstream view retracts the old days and adds the new ones.
+statement ok
+CREATE TABLE czt_utc_before AS SELECT id, x FROM czt_utc;
+
+statement ok
+CREATE TABLE czt_down_before AS SELECT day, n FROM czt_down;
+
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+PRAGMA refresh('czt_utc');
+
+query I
 SELECT count(*) FROM (
     (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
     UNION ALL
     (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0
+
+query I
+SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) || '/buddhist' FROM openivm_views
+WHERE view_sql_name = 'czt_utc';
+----
+true
+
+query I
+SELECT count(*) FROM (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, x FROM czt_utc_before);
+----
+53
+
+statement ok
+PRAGMA refresh('czt_down');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_down EXCEPT ALL SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_down)
+);
+----
+0
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT day, n FROM czt_down_before EXCEPT ALL SELECT day, n FROM czt_down)) > 0,
+    (SELECT count(*) FROM (SELECT day, n FROM czt_down EXCEPT ALL SELECT day, n FROM czt_down_before)) > 0;
+----
+true	true
+
+# A refresh in the caller's transaction checks the token too, and commits the recompute and the new token together.
+statement ok
+SET Calendar = 'gregorian';
+
+statement ok
+BEGIN;
+PRAGMA refresh('czt_utc');
+COMMIT;
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_utc EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_utc)
+);
+----
+0
+
+query I
+SELECT zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) || '/gregorian' FROM openivm_views
+WHERE view_sql_name = 'czt_utc';
+----
+true
+
+statement ok
+PRAGMA refresh('czt_down');
+
+query I
+SELECT count(*) FROM (
+    (SELECT day, n FROM czt_down EXCEPT ALL SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1)
+    UNION ALL
+    (SELECT date_trunc('DAY', x), count(*) FROM czt_utc GROUP BY 1 EXCEPT ALL SELECT day, n FROM czt_down)
 );
 ----
 0

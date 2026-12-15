@@ -204,8 +204,6 @@ static bool TryReclassifyView(ClientContext &context, Connection &metadata_con, 
 	replacement.context->config.user_settings = context.config.user_settings;
 	Settings::Set<DefaultCollationSetting>(*replacement.context, SetScope::SESSION,
 	                                       metadata.GetRefreshCollation(record.view_name, context));
-	SqlUtils::SetSessionSetting(*replacement.context, "Calendar",
-	                            metadata.GetRefreshCalendar(record.view_name, context));
 	auto target = SqlUtils::FullName(catalog, schema, metadata.GetViewSQLName(record.view_name));
 	auto query = record.view.find("reclassification_query");
 	auto original = query == record.view.end() || query->second.IsNull() ? metadata.GetViewQuery(record.view_name)
@@ -707,7 +705,7 @@ static void RefreshViewAttempt(ClientContext &context, const RefreshTarget &targ
 	}
 	auto &exec_con = plan_cache ? plan_cache->connection : *fresh_connection;
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
-	SqlUtils::SetSessionSetting(*exec_con.context, "Calendar", probe_meta.GetRefreshCalendar(vn, context));
+	SqlUtils::CopySessionSetting(context, *exec_con.context, "Calendar");
 	SqlUtils::CopyExpressionDepth(context, *exec_con.context);
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
 	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
@@ -1453,7 +1451,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
-	// #383: a view computed under other zone rules refreshes even without source changes.
+	// #383: a view computed under other zone rules or Calendar refreshes even without source changes.
 	if (metadata.ZoneRulesChanged(view_name, context)) {
 		return false;
 	}
@@ -1484,7 +1482,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 			return false;
 		}
 		SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
-		SqlUtils::SetSessionSetting(*con.context, "Calendar", metadata.GetRefreshCalendar(view_name, context));
+		SqlUtils::CopySessionSetting(context, *con.context, "Calendar");
 		ScopedDefaultCollation creation_collation(*con.context, metadata.GetRefreshCollation(view_name, context));
 		ScopedViewSearchPath binding_path(*con.context, metadata.GetCreationSearchPath(view_name));
 		if (ReadFullRefreshPlanSignature(con, metadata, view_name, target.view_catalog_name) != *full_refresh_plan) {
@@ -1716,9 +1714,9 @@ static PipelineSkipCandidates ReadPipelineSkipCandidates(ClientContext &context,
 	    " AND v.refresh_in_progress IS FALSE AND v.pending_after_hook IS NOT TRUE"
 	    " AND v.distinct_aux_meta_json IS NULL AND v.count_distinct_aux_meta_json IS NULL"
 	    " AND v.aggregate_decomposition_json IS NULL AND v.semi_anti_aux_meta_json IS NULL"
-	    // #383: a view computed under other zone rules refreshes even without source changes.
+	    // #383: a view computed under other zone rules or Calendar refreshes even without source changes.
 	    " AND (v.zone_rules_version IS NULL OR v.zone_rules_version = " +
-	    Value(CurrentZoneRulesVersion(context)).ToSQLString() +
+	    Value(TryCurrentZoneRulesVersion(context)).ToSQLString() +
 	    ")"
 	    // Hooks can run arbitrary SQL and alter another node's refresh metadata mid-pipeline.
 	    " AND NOT EXISTS (SELECT 1 FROM " +

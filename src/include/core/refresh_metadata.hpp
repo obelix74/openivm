@@ -233,9 +233,9 @@ public:
 	Value GetDefaultCollation(const string &view_name);
 	// The collation a refresh plans and runs under: the creation collation, else (older views) the caller's.
 	Value GetRefreshCollation(const string &view_name, ClientContext &caller);
-	// The Calendar a refresh plans and runs under: the one recorded at CREATE, else (older views) the caller's (#383).
-	Value GetRefreshCalendar(const string &view_name, ClientContext &caller);
-	// True when the view's constant-zone timezone() results were computed under other zone rules (#383).
+	// The zone rules token of a view with a constant-zone timezone(), else NULL (#383).
+	Value GetZoneRulesVersion(const string &view_name);
+	// True when the view's constant-zone timezone() results were computed under other zone rules or Calendar (#383).
 	bool ZoneRulesChanged(const string &view_name, ClientContext &context);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");

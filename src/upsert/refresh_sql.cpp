@@ -819,13 +819,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	auto creation_search_path = metadata.GetCreationSearchPath(view_name);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
-	if (owned_connection) {
-		// Plan under the Calendar the view was created with (#383).
-		SqlUtils::SetSessionSetting(planning_context, "Calendar", metadata.GetRefreshCalendar(view_name, context));
-	}
-	// #383: results of a constant-zone timezone() computed under other zone rules are recomputed once. The
-	// recompute publishes only the rows that differ, so downstream views see an ordinary delta.
-	const bool zone_rules_changed = !active_facts.compile_only && metadata.ZoneRulesChanged(view_name, context);
+	// #383: results of a constant-zone timezone() computed under other zone rules or another Calendar are recomputed
+	// once. The recompute publishes only the rows that differ, so downstream views see an ordinary delta. This holds
+	// for a program compiled for the caller's transaction too, which commits the recompute and the token together.
+	const auto stored_zone_rules = metadata.GetZoneRulesVersion(view_name);
+	const auto zone_rules = stored_zone_rules.IsNull() ? string() : CurrentZoneRulesVersion(context);
+	const bool zone_rules_changed = !stored_zone_rules.IsNull() && stored_zone_rules.ToString() != zone_rules;
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 	auto delta_metadata_tables =
 	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
@@ -1061,6 +1060,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 				refresh_sql = SparkPortableRefreshSQL(std::move(refresh_sql));
 			}
 		}
+		if (duckdb_target && !stored_zone_rules.IsNull()) {
+			// #383: an exported or replayed program fails under other zone rules or another Calendar.
+			refresh_sql = ZoneRulesGuardSQL(zone_rules) + ";\n" + refresh_sql;
+		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
 		}
@@ -1255,13 +1258,13 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	};
 	// Recompute the whole view, separating legacy storage before writing to it. Recovery clears the
 	// interruption marker once the recomputed state and its watermarks have both committed.
-	// #383: record the zone rules a recompute used, so the next refresh is incremental again.
+	// #383: record the zone rules token a recompute used, so the next refresh is incremental again.
 	auto zone_rules_sql = [&]() -> string {
 		if (!zone_rules_changed) {
 			return "";
 		}
 		return "UPDATE " + views_metadata_table +
-		       " SET zone_rules_version = " + DialectQuoteString(CurrentZoneRulesVersion(context), target_dialect) +
+		       " SET zone_rules_version = " + DialectQuoteString(zone_rules, target_dialect) +
 		       " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ";\n";
 	};
 	auto build_full_recompute = [&](bool recovering) {
@@ -1382,6 +1385,10 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		    planning_context, view_query_sql, view_name,
 		    refresh_delta_activity ? *refresh_delta_activity : local_delta_activity, creation_search_path);
 		con.Rollback();
+		if (zone_rules_changed) {
+			// #383: the rules change forces a full recompute; record it in the history as one.
+			cost_estimate.strategy_label = "full";
+		}
 		if (out_adaptive_estimate) {
 			*out_adaptive_estimate = cost_estimate;
 		}
