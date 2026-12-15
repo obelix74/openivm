@@ -772,8 +772,12 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context, 
 
 idx_t TransactionalMVLockState::AddCollationSwitch(string collation, Value search_path, Value calendar) {
 	lock_guard<mutex> guard(state_lock);
-	collation_switches.push_back({next_collation_switch, std::move(collation), false, {}, std::move(search_path),
-	                              nullptr, std::move(calendar), {}});
+	CollationSwitch entry;
+	entry.id = next_collation_switch;
+	entry.collation = std::move(collation);
+	entry.search_path = std::move(search_path);
+	entry.calendar = std::move(calendar);
+	collation_switches.push_back(std::move(entry));
 	return next_collation_switch++;
 }
 
