@@ -12,10 +12,13 @@ bool IsVolatileExpression(const Expression &expr);
 bool IsConstantZoneTimezoneExpression(const Expression &expr);
 // The zone rules token: ICU's rules (they ship with DuckDB's ICU extension) and the session Calendar. Loads ICU if
 // needed and throws if it cannot.
-string CurrentZoneRulesVersion(ClientContext &context);
+string CurrentZoneRulesVersion(ClientContext &context, const string &calendar = "");
 // A statement (without a terminator) that fails unless the token where it runs equals `expected`. It returns no
-// rows and leaves the value of the variable it assigns unchanged.
-string ZoneRulesGuardSQL(const string &expected);
+// rows and leaves no session variable behind. With `stored_lookup_sql` (a scalar subquery reading the view's stored
+// token) it also fails when that token is no longer `stored_expected`, which means the view was rebuilt under other
+// rules.
+string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql = "",
+                         const string &stored_expected = "");
 
 // Aggregates whose stored value cannot be patched from a delta, even an insert-only one: ARG_MIN/ARG_MAX
 // ties and ANY_VALUE's choice depend on the base table's scan order. Affected groups are always recomputed.

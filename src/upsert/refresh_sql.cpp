@@ -827,7 +827,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 	// once. The recompute publishes only the rows that differ, so downstream views see an ordinary delta. This holds
 	// for a program compiled for the caller's transaction too, which commits the recompute and the token together.
 	const auto stored_zone_rules = metadata.GetZoneRulesVersion(view_name);
-	const auto zone_rules = stored_zone_rules.IsNull() ? string() : CurrentZoneRulesVersion(context);
+	const auto zone_rules =
+	    stored_zone_rules.IsNull() ? string() : CurrentZoneRulesVersion(context, active_facts.zone_calendar);
 	// The token and guard describe DuckDB's ICU. Another engine applies its own zone rules, so a view with a token
 	// is recomputed in full whenever the refresh runs on a non-DuckDB target.
 	const bool zone_rules_changed =
@@ -1069,7 +1070,9 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		}
 		if (duckdb_target && !stored_zone_rules.IsNull()) {
 			// #383: an exported or replayed program fails under other zone rules or another Calendar.
-			refresh_sql = ZoneRulesGuardSQL(zone_rules) + ";\n" + refresh_sql;
+			const auto stored_lookup = "(SELECT zone_rules_version FROM " + views_metadata_table + " WHERE " +
+			                           RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ")";
+			refresh_sql = ZoneRulesGuardSQL(zone_rules, stored_lookup, stored_zone_rules.ToString()) + ";\n" + refresh_sql;
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;

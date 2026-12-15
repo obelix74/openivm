@@ -2005,7 +2005,7 @@ struct MaterializedViewNames {
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const RefreshTarget &target, bool shapes_are_exact,
                                                MaterializedViewNames &view_names, Value &creation_collation,
-                                               Value &creation_search_path) {
+                                               Value &creation_search_path, Value &calendar) {
 	const auto &view_schema_name = target.view_schema_name;
 	const auto &view_name = target.view_name;
 	RefreshMetadata metadata(metadata_con, &context);
@@ -2013,6 +2013,13 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto view_record = metadata.LoadView(view_name);
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	creation_search_path = metadata.GetCreationSearchPath(view_name);
+	// #383: a view with a zone rules token is compiled under the caller's Calendar. Read it once, so the program's
+	// guard and the pin that holds it until the view's last statement name the same value.
+	openivm::CompileFacts facts;
+	if (!metadata.GetZoneRulesVersion(view_name).IsNull()) {
+		calendar = Value(SqlUtils::GetStringSetting(context, "Calendar"));
+		facts.zone_calendar = calendar.ToString();
+	}
 	auto sources = metadata.GetDeltaSources(view_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
@@ -2053,7 +2060,6 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// (compile_only). The program runs right away in the caller's transaction, so the delta shapes it sees now are
 	// exact facts for join pruning, except for sources written earlier in the program: materialized views, and all
 	// sources after a refresh hook. Only joins use shapes.
-	openivm::CompileFacts facts;
 	facts.compile_only = true;
 	if (shapes_are_exact && has_join) {
 		RefreshMetadata record_reader(metadata_con);
@@ -2290,15 +2296,11 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			Value creation_collation, creation_search_path;
+			// #383: a view with a zone rules token keeps the Calendar it was compiled under until its last statement,
+			// so a concurrent SET GLOBAL can't move it after the guard has passed.
+			Value creation_collation, creation_search_path, calendar;
 			auto node_program = BuildTransactionalRefreshViewSQL(context, metadata_con, entry, !hook_before, view_names,
-			                                                     creation_collation, creation_search_path);
-			// #383: a view with a zone rules token was compiled under the caller's Calendar. Keep it until the view's
-			// last statement, so a concurrent SET GLOBAL can't move it after the guard has passed.
-			Value calendar;
-			if (!metadata.GetZoneRulesVersion(node).IsNull()) {
-				calendar = Value(SqlUtils::GetStringSetting(context, "Calendar"));
-			}
+			                                                     creation_collation, creation_search_path, calendar);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString() ||
 			    !creation_search_path.IsNull() || !calendar.IsNull()) {

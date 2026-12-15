@@ -314,3 +314,66 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# The guard writes no session variable: after the refreshes above, none is left behind.
+query I
+SELECT count(*) FROM duckdb_variables() WHERE name = 'openivm_zone_guard_internal';
+----
+0
+
+# The program checks the view's stored token, not only the Calendar. A program compiled before the view was rebuilt
+# under another Calendar then fails, where the old Calendar alone would let it pass.
+query II
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_internal%'
+                        AND sql LIKE '%zone_rules_version FROM%openivm_views%IS DISTINCT FROM%'),
+       count(*) FILTER (WHERE sql LIKE 'RESET VARIABLE openivm_zone_guard_internal%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1	1
+
+# A zone read from a session variable is bound to its value when the view is created, so a change of the variable
+# would not reach the stored SQL. Such a view stays on full refresh and keeps its original SQL. (A refresh reads the
+# variable on its own connection, so what it computes depends on that connection's variables.)
+statement ok
+SET VARIABLE czt_zone = 'UTC';
+
+statement ok
+CREATE MATERIALIZED VIEW czt_var AS SELECT id, timezone(getvariable('czt_zone'), tz) AS x FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_var';
+----
+true	false
+
+# A constant subquery that converts a time stamp is not folded into the stored SQL. Folding would freeze the creation
+# Calendar's value, which a rebuild under another Calendar would not recompute, so the two columns would disagree.
+# The view carries the zone rules token, and the rebuild below recomputes both columns.
+statement ok
+CREATE MATERIALIZED VIEW czt_sub AS
+SELECT id, timezone('UTC', tz) AS x, k.y
+FROM czt CROSS JOIN (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00') AS y) k;
+
+query I
+SELECT zone_rules_version IS NOT NULL FROM openivm_views WHERE view_sql_name = 'czt_sub';
+----
+true
+
+statement ok
+SET Calendar = 'buddhist';
+
+statement ok
+PRAGMA refresh('czt_sub');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x, y FROM czt_sub EXCEPT ALL
+     SELECT id, timezone('UTC', tz), (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00')) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', tz), (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00')) FROM czt
+     EXCEPT ALL SELECT id, x, y FROM czt_sub)
+);
+----
+0
+
+statement ok
+SET Calendar = 'gregorian';

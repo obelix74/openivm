@@ -63,8 +63,8 @@ static const unordered_set<string> &GetSqlValueFunctionNames() {
 
 static bool IsQueryDependentFunction(const FunctionExpression &function) {
 	static const unordered_set<string> kNames = {
-	    "current_localtime",    "current_localtimestamp", "get_current_time", "get_current_timestamp", "now",
-	    "transaction_timestamp"};
+	    "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "getvariable",
+	    "now",               "transaction_timestamp"};
 	return kNames.find(StringUtil::Lower(function.FunctionName().GetIdentifierName())) != kNames.end();
 }
 
@@ -316,17 +316,18 @@ bool IsConstantZoneTimezoneExpression(const Expression &expr) {
 	       IsConstantZoneTimezone(expr.Cast<BoundFunctionExpression>());
 }
 
-static string TryCurrentZoneRulesVersion(ClientContext &context) {
+static string TryZoneRulesVersion(ClientContext &context, const string &calendar) {
 	if (!context.db->ExtensionIsLoaded("icu") && !ExtensionHelper::TryAutoLoadExtension(context, "icu")) {
 		return "";
 	}
 	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use. The
 	// Calendar changes the result too. ZoneRulesGuardSQL computes the same string in SQL.
-	return "icu/" + string(DuckDB::LibraryVersion()) + "/" + SqlUtils::GetStringSetting(context, "Calendar");
+	return "icu/" + string(DuckDB::LibraryVersion()) + "/" + calendar;
 }
 
-string CurrentZoneRulesVersion(ClientContext &context) {
-	auto version = TryCurrentZoneRulesVersion(context);
+string CurrentZoneRulesVersion(ClientContext &context, const string &calendar) {
+	auto version = TryZoneRulesVersion(
+	    context, calendar.empty() ? SqlUtils::GetStringSetting(context, "Calendar") : calendar);
 	if (version.empty()) {
 		throw InvalidInputException("OpenIVM: the icu extension is required to maintain a materialized view that "
 		                            "uses timezone() with a constant zone");
@@ -334,16 +335,26 @@ string CurrentZoneRulesVersion(ClientContext &context) {
 	return version;
 }
 
-string ZoneRulesGuardSQL(const string &expected) {
+string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql, const string &stored_expected) {
 	// Runs where the program runs, so an exported or replayed program fails under other rules or another Calendar
 	// rather than mixing results.
-	// SET VARIABLE returns no rows, so the guard also works inside a multi-statement PRAGMA expansion. On a match it
-	// writes back the variable's own value, so a caller's variable of the same name keeps its value.
-	return "SET VARIABLE openivm_zone_rules_guard = CASE WHEN 'icu/' || version() || '/' || "
-	       "current_setting('Calendar') <> " +
-	       Value(expected).ToSQLString() +
+	// SET VARIABLE and RESET VARIABLE return no rows, so the guard works inside a multi-statement PRAGMA expansion
+	// (a SELECT does not). The variable is reset right away, so the session ends as it began: no new variable, and a
+	// caller's variables (this name is internal) keep their values.
+	// With a stored lookup it also fails once the view was rebuilt under other rules since the program was compiled:
+	// the guard then passes under the old Calendar, yet the stored rows follow the new one.
+	const auto calendar_differs =
+	    "'icu/' || version() || '/' || current_setting('Calendar') <> " + Value(expected).ToSQLString();
+	const auto stored_differs = stored_lookup_sql.empty() ? string()
+	                                                      : " WHEN " + stored_lookup_sql + " IS DISTINCT FROM " +
+	                                                            Value(stored_expected).ToSQLString() +
+	                                                            " THEN error('OpenIVM: the view was rebuilt under "
+	                                                            "other time zone rules since this refresh was "
+	                                                            "compiled; compile it again')";
+	return "SET VARIABLE openivm_zone_guard_internal = CASE WHEN " + calendar_differs +
 	       " THEN error('OpenIVM: the time zone rules or Calendar differ from the ones this refresh was compiled "
-	       "under; refresh again') ELSE getvariable('openivm_zone_rules_guard') END";
+	       "under; refresh again')" +
+	       stored_differs + " ELSE 0 END;\nRESET VARIABLE openivm_zone_guard_internal";
 }
 
 bool IsVolatileExpression(const Expression &expr) {
