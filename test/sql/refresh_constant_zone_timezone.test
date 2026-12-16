@@ -209,6 +209,9 @@ statement ok
 SET VARIABLE openivm_zone_rules_guard = 42;
 
 statement ok
+SET VARIABLE openivm_zone_guard_internal = 43;
+
+statement ok
 BEGIN;
 PRAGMA refresh('czt_utc');
 COMMIT;
@@ -228,10 +231,10 @@ WHERE view_sql_name = 'czt_utc';
 ----
 true
 
-query I
-SELECT getvariable('openivm_zone_rules_guard');
+query II
+SELECT getvariable('openivm_zone_rules_guard'), getvariable('openivm_zone_guard_internal');
 ----
-42
+42	43
 
 statement ok
 PRAGMA refresh('czt_down');
@@ -317,16 +320,16 @@ SELECT count(*) FROM (
 
 # The guard writes no session variable: after the refreshes above, none is left behind.
 query I
-SELECT count(*) FROM duckdb_variables() WHERE name = 'openivm_zone_guard_internal';
+SELECT count(*) FROM duckdb_variables() WHERE name LIKE 'openivm_zone_guard_%' AND name <> 'openivm_zone_guard_internal';
 ----
 0
 
 # The program checks the view's stored token, not only the Calendar. A program compiled before the view was rebuilt
 # under another Calendar then fails, where the old Calendar alone would let it pass.
 query II
-SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_internal%'
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_%'
                         AND sql LIKE '%zone_rules_version FROM%openivm_views%IS DISTINCT FROM%'),
-       count(*) FILTER (WHERE sql LIKE 'RESET VARIABLE openivm_zone_guard_internal%')
+       count(*) FILTER (WHERE sql LIKE 'RESET VARIABLE openivm_zone_guard_%')
 FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
 ----
 1	1
@@ -342,6 +345,16 @@ CREATE MATERIALIZED VIEW czt_var AS SELECT id, timezone(getvariable('czt_zone'),
 
 query II
 SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_var';
+----
+true	false
+
+# current_setting() is session state too: a zone read from it is bound when the view is created. The view stays on
+# full refresh with its original SQL.
+statement ok
+CREATE MATERIALIZED VIEW czt_cs AS SELECT id, timezone(current_setting('TimeZone'), tz) AS x FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_cs';
 ----
 true	false
 
@@ -377,3 +390,28 @@ SELECT count(*) FROM (
 
 statement ok
 SET Calendar = 'gregorian';
+
+# An interrupted refresh leaves its recovery marker set. With no source changes the empty-refresh shortcut must not
+# skip the view, or the refresh reports success while the marker (and a half-applied rebuild) stays.
+statement ok
+PRAGMA refresh('czt_date');
+
+statement ok
+UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = 'czt_date';
+
+statement ok
+PRAGMA refresh('czt_date');
+
+query I
+SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name = 'czt_date';
+----
+false
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0

@@ -1382,6 +1382,11 @@ bool RefreshMetadata::ZoneRulesChanged(const string &view_name, ClientContext &c
 	return !recorded.IsNull() && recorded.ToString() != CurrentZoneRulesVersion(context);
 }
 
+bool RefreshMetadata::RefreshInProgress(const string &view_name) {
+	auto marker = ReadViewValue(view_name, "refresh_in_progress", true);
+	return !marker.IsNull() && marker.GetValue<bool>();
+}
+
 Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {
 	auto collation = GetDefaultCollation(view_name);
 	if (!collation.IsNull()) {

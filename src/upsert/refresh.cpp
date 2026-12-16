@@ -1455,6 +1455,10 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 	if (metadata.ZoneRulesChanged(view_name, context)) {
 		return false;
 	}
+	// An interrupted rebuild leaves its marker set, and the empty refresh would report success without recovering.
+	if (!metadata.GetZoneRulesVersion(view_name).IsNull() && metadata.RefreshInProgress(view_name)) {
+		return false;
+	}
 	const bool full_refresh = metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH;
 	if (full_refresh) {
 		if (!full_refresh_plan) {

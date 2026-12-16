@@ -4,6 +4,8 @@
 #include "core/sql_utils.hpp"
 #include "core/vector_utils.hpp"
 
+#include <random>
+
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/hash_functions.hpp"
@@ -62,9 +64,14 @@ static const unordered_set<string> &GetSqlValueFunctionNames() {
 }
 
 static bool IsQueryDependentFunction(const FunctionExpression &function) {
-	static const unordered_set<string> kNames = {"current_localtime",    "current_localtimestamp",
-	                                             "get_current_time",     "get_current_timestamp",
-	                                             "getvariable",          "now",
+	// current_setting() and getvariable() read session state that a refresh connection may not share.
+	static const unordered_set<string> kNames = {"current_localtime",
+	                                             "current_localtimestamp",
+	                                             "current_setting",
+	                                             "get_current_time",
+	                                             "get_current_timestamp",
+	                                             "getvariable",
+	                                             "now",
 	                                             "transaction_timestamp"};
 	return kNames.find(StringUtil::Lower(function.FunctionName().GetIdentifierName())) != kNames.end();
 }
@@ -336,12 +343,25 @@ string CurrentZoneRulesVersion(ClientContext &context, const string &calendar) {
 	return version;
 }
 
+// A name no caller variable can hold: the guard assigns it and resets it right away, so it never reads, overwrites or
+// removes a variable the caller set. A fixed name would lose a caller's value of the same name.
+static string ZoneGuardVariableName() {
+	thread_local std::mt19937_64 engine {std::random_device {}()};
+	static const char *kHex = "0123456789abcdef";
+	string name = "openivm_zone_guard_";
+	auto bits = engine();
+	for (int i = 0; i < 16; i++) {
+		name += kHex[(bits >> (4 * i)) & 0xF];
+	}
+	return name;
+}
+
 string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql, const string &stored_expected) {
 	// Runs where the program runs, so an exported or replayed program fails under other rules or another Calendar
 	// rather than mixing results.
 	// SET VARIABLE and RESET VARIABLE return no rows, so the guard works inside a multi-statement PRAGMA expansion
-	// (a SELECT does not). The variable is reset right away, so the session ends as it began: no new variable, and a
-	// caller's variables (this name is internal) keep their values.
+	// (a SELECT does not). The variable has a fresh name per program and is reset right away, so the session ends as it
+	// began: no new variable, and every variable the caller set keeps its value.
 	// With a stored lookup it also fails once the view was rebuilt under other rules since the program was compiled:
 	// the guard then passes under the old Calendar, yet the stored rows follow the new one.
 	const auto calendar_differs =
@@ -352,10 +372,11 @@ string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql
 	                                                            " THEN error('OpenIVM: the view was rebuilt under "
 	                                                            "other time zone rules since this refresh was "
 	                                                            "compiled; compile it again')";
-	return "SET VARIABLE openivm_zone_guard_internal = CASE WHEN " + calendar_differs +
+	const auto variable = ZoneGuardVariableName();
+	return "SET VARIABLE " + variable + " = CASE WHEN " + calendar_differs +
 	       " THEN error('OpenIVM: the time zone rules or Calendar differ from the ones this refresh was compiled "
 	       "under; refresh again')" +
-	       stored_differs + " ELSE 0 END;\nRESET VARIABLE openivm_zone_guard_internal";
+	       stored_differs + " ELSE 0 END;\nRESET VARIABLE " + variable;
 }
 
 bool IsVolatileExpression(const Expression &expr) {

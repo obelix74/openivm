@@ -237,6 +237,8 @@ public:
 	Value GetZoneRulesVersion(const string &view_name);
 	// True when the view's constant-zone timezone() results were computed under other zone rules or Calendar (#383).
 	bool ZoneRulesChanged(const string &view_name, ClientContext &context);
+	// True when an earlier refresh of the view was interrupted and its recovery marker is still set.
+	bool RefreshInProgress(const string &view_name);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations and replay.
