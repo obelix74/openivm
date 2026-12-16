@@ -62,9 +62,10 @@ static const unordered_set<string> &GetSqlValueFunctionNames() {
 }
 
 static bool IsQueryDependentFunction(const FunctionExpression &function) {
-	static const unordered_set<string> kNames = {
-	    "current_localtime", "current_localtimestamp", "get_current_time", "get_current_timestamp", "getvariable",
-	    "now",               "transaction_timestamp"};
+	static const unordered_set<string> kNames = {"current_localtime",    "current_localtimestamp",
+	                                             "get_current_time",     "get_current_timestamp",
+	                                             "getvariable",          "now",
+	                                             "transaction_timestamp"};
 	return kNames.find(StringUtil::Lower(function.FunctionName().GetIdentifierName())) != kNames.end();
 }
 
@@ -326,8 +327,8 @@ static string TryZoneRulesVersion(ClientContext &context, const string &calendar
 }
 
 string CurrentZoneRulesVersion(ClientContext &context, const string &calendar) {
-	auto version = TryZoneRulesVersion(
-	    context, calendar.empty() ? SqlUtils::GetStringSetting(context, "Calendar") : calendar);
+	auto version =
+	    TryZoneRulesVersion(context, calendar.empty() ? SqlUtils::GetStringSetting(context, "Calendar") : calendar);
 	if (version.empty()) {
 		throw InvalidInputException("OpenIVM: the icu extension is required to maintain a materialized view that "
 		                            "uses timezone() with a constant zone");

@@ -1072,7 +1072,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			// #383: an exported or replayed program fails under other zone rules or another Calendar.
 			const auto stored_lookup = "(SELECT zone_rules_version FROM " + views_metadata_table + " WHERE " +
 			                           RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ")";
-			refresh_sql = ZoneRulesGuardSQL(zone_rules, stored_lookup, stored_zone_rules.ToString()) + ";\n" + refresh_sql;
+			refresh_sql =
+			    ZoneRulesGuardSQL(zone_rules, stored_lookup, stored_zone_rules.ToString()) + ";\n" + refresh_sql;
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
