@@ -452,6 +452,15 @@ SET Calendar = 'gregorian';
 statement ok
 PRAGMA refresh('czt_date');
 
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
+
 statement ok
 UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = 'czt_date';
 
