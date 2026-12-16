@@ -331,6 +331,31 @@ struct SessionExtensionSetting {
 	void Restore(ClientContext &context) const;
 };
 
+// Pins a Calendar at session scope for the lifetime of the object, so neither a SET nor a concurrent SET GLOBAL changes
+// what runs under it. NULL pins nothing. The context's own value (or its inheritance of the global one) returns after.
+class ScopedSessionCalendar {
+public:
+	ScopedSessionCalendar(ClientContext &context, const Value &calendar) : context(context) {
+		if (calendar.IsNull()) {
+			return;
+		}
+		previous = SessionExtensionSetting::Capture(context, "Calendar");
+		applied = previous.Set(context, calendar);
+	}
+	~ScopedSessionCalendar() {
+		if (applied) {
+			previous.Restore(context);
+		}
+	}
+	ScopedSessionCalendar(const ScopedSessionCalendar &) = delete;
+	ScopedSessionCalendar &operator=(const ScopedSessionCalendar &) = delete;
+
+private:
+	ClientContext &context;
+	bool applied = false;
+	SessionExtensionSetting previous;
+};
+
 // Pins a view's `collation` at session scope, even when already effective, so neither a SET nor a concurrent SET
 // GLOBAL changes its maintenance. NULL pins nothing. The context's own value returns unless changed meanwhile.
 class ScopedDefaultCollation {

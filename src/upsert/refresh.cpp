@@ -2021,7 +2021,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// guard and the pin that holds it until the view's last statement name the same value.
 	openivm::CompileFacts facts;
 	if (!metadata.GetZoneRulesVersion(view_name).IsNull()) {
-		calendar = Value(SqlUtils::GetStringSetting(context, "Calendar"));
+		calendar = Value(CurrentCalendar(context));
 		facts.zone_calendar = calendar.ToString();
 	}
 	auto sources = metadata.GetDeltaSources(view_name);

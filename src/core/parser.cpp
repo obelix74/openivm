@@ -1765,7 +1765,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	        ? SearchPathSetting::GetSetting(context)
 	        : Value();
 	// #383: record the zone rules token a constant-zone timezone() was computed with.
-	auto zone_rules_version = analysis.found_constant_zone_timezone ? CurrentZoneRulesVersion(context) : string();
+	// Read once: the token, the guard and the pin on the CREATE program all name the same Calendar.
+	const auto zone_calendar = analysis.found_constant_zone_timezone ? CurrentCalendar(context) : string();
+	auto zone_rules_version =
+	    analysis.found_constant_zone_timezone ? CurrentZoneRulesVersion(context, zone_calendar) : string();
 	string full_refresh_plan;
 	if (refresh_type == RefreshType::FULL_REFRESH && view_query == original_view_query && !target_is_ducklake &&
 	    metadata_location.IsNative() && StringUtil::CIEquals(metadata_location.catalog, view_target_catalog)) {
@@ -2604,6 +2607,7 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 		if (StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_RECORD_PREFIX) ||
 		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
+		    StringUtil::StartsWith(ddl[i], OPENIVM_DDL_CALENDAR_PREFIX) ||
 		    ddl[i] == OPENIVM_DDL_RECLASSIFICATION_PUBLISH) {
 			continue;
 		}
@@ -2696,6 +2700,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
 	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
+	if (!zone_rules_version.empty()) {
+		// #383: the Calendar that the zone rules token above was computed under.
+		result.parameters.push_back(Value(string(OPENIVM_DDL_CALENDAR_PREFIX) + zone_calendar));
+	}
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -3374,7 +3382,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
 			statement.plan =
-			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters),
+			                         ProgramCreationCalendar(get.parameters));
 			return;
 		}
 	}

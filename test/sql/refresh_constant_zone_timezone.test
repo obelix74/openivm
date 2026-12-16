@@ -334,6 +334,26 @@ FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile
 ----
 1	1
 
+# An exported program that applies a delta refuses to run while an earlier refresh is marked interrupted (it checks the
+# marker before it sets its own). The recovery program compiled while the marker is set has no such check.
+query I
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_%' AND sql LIKE '%refresh_in_progress FROM%IS TRUE%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+1
+
+statement ok
+UPDATE openivm_views SET refresh_in_progress = true WHERE view_sql_name = 'czt_date';
+
+query I
+SELECT count(*) FILTER (WHERE sql LIKE 'SET VARIABLE openivm_zone_guard_%' AND sql LIKE '%refresh_in_progress FROM%IS TRUE%')
+FROM openivm_compile_with_facts('czt_date', '{"target_dialect":"duckdb","compile_only":true}');
+----
+0
+
+statement ok
+UPDATE openivm_views SET refresh_in_progress = false WHERE view_sql_name = 'czt_date';
+
 # A zone read from a session variable is bound to its value when the view is created, so a change of the variable
 # would not reach the stored SQL. Such a view stays on full refresh and keeps its original SQL. (A refresh reads the
 # variable on its own connection, so what it computes depends on that connection's variables.)
@@ -358,18 +378,54 @@ SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_n
 ----
 true	false
 
-# A constant subquery that converts a time stamp is not folded into the stored SQL. Folding would freeze the creation
-# Calendar's value, which a rebuild under another Calendar would not recompute, so the two columns would disagree.
-# The view carries the zone rules token, and the rebuild below recomputes both columns.
+# The zone can hide in a view the query reads. The text of this query holds no timezone() call, yet the bound plan has
+# one with a constant zone whose origin cannot be proven, so the view stays on full refresh with its original SQL.
+statement ok
+CREATE VIEW czt_cv AS SELECT id, timezone(current_setting('TimeZone'), tz) AS x FROM czt;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_cvm AS SELECT * FROM czt_cv;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_cvm';
+----
+true	false
+
+# A constant subquery that converts a time stamp must not freeze the creation Calendar's value, which a rebuild under
+# another Calendar would not recompute, so the two columns would disagree. A conversion with no row input stays on full
+# refresh with its original SQL, and the rebuild below recomputes both columns.
 statement ok
 CREATE MATERIALIZED VIEW czt_sub AS
 SELECT id, timezone('UTC', tz) AS x, k.y
 FROM czt CROSS JOIN (SELECT timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00') AS y) k;
 
-query I
-SELECT zone_rules_version IS NOT NULL FROM openivm_views WHERE view_sql_name = 'czt_sub';
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_sub';
 ----
-true
+true	false
+
+# DuckDB also folds a conversion with a constant input while binding, here inside date_trunc, so the bound plan holds
+# only a literal. The view stays on full refresh and recomputes under a new Calendar.
+statement ok
+CREATE MATERIALIZED VIEW czt_fold AS
+SELECT id, timezone('UTC', tz) AS x,
+       date_trunc('day', timezone('UTC', TIMESTAMPTZ '2026-10-31 22:00:00+00')) AS y
+FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_fold';
+----
+true	false
+
+# A naive-to-zoned cast reads the session TimeZone. With a constant zone it is folded while binding too.
+statement ok
+CREATE MATERIALIZED VIEW czt_naive AS
+SELECT id, timezone('UTC', TIMESTAMP '2026-10-31 22:00:00'::TIMESTAMPTZ) AS x FROM czt;
+
+query II
+SELECT type = 3, full_refresh_reason IS NULL FROM openivm_views WHERE view_sql_name = 'czt_naive';
+----
+true	false
 
 statement ok
 SET Calendar = 'buddhist';
@@ -412,6 +468,36 @@ SELECT count(*) FROM (
     (SELECT id, x FROM czt_date EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt)
     UNION ALL
     (SELECT id, timezone('UTC', timezone('US/Pacific', d)) FROM czt EXCEPT ALL SELECT id, x FROM czt_date)
+);
+----
+0
+
+# A CREATE in the caller's transaction pins the Calendar it was planned under for all of its steps, and leaves the
+# caller's setting as it found it.
+statement ok
+SET Calendar = 'gregorian';
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE MATERIALIZED VIEW czt_tx AS SELECT id, timezone('UTC', timezone('US/Pacific', ts)) AS x FROM czt;
+
+statement ok
+COMMIT;
+
+query II
+SELECT current_setting('Calendar'),
+       zone_rules_version = 'icu/' || (SELECT library_version FROM pragma_version()) || '/gregorian'
+FROM openivm_views WHERE view_sql_name = 'czt_tx';
+----
+gregorian	true
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, x FROM czt_tx EXCEPT ALL SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt)
+    UNION ALL
+    (SELECT id, timezone('UTC', timezone('US/Pacific', ts)) FROM czt EXCEPT ALL SELECT id, x FROM czt_tx)
 );
 ----
 0

@@ -46,6 +46,9 @@ private:
 	static RefreshType ParseViewType(const string &view_name, const Value &type_value);
 	// Optional columns may be absent from older metadata. Return NULL if the read fails.
 	Value ReadViewValue(const string &view_name, const string &column, bool optional_column = false);
+	// Like ReadViewValue for a column an older registry may lack: NULL for a missing column or view row, an error for
+	// any other read failure, so a transient failure is never taken for "no value".
+	Value ReadViewValueChecked(const string &view_name, const string &column);
 	string ReadViewString(const string &view_name, const string &column);
 	bool ReadViewBool(const string &view_name, const string &column);
 	// One column of a view's openivm_delta_tables row for `table_name`; NULL when missing.

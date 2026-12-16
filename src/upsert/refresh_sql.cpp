@@ -1056,7 +1056,12 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		                        private_native_refresh, row_identity, previous);
 		return snapshot + refresh_sql + publish + (private_native_refresh ? "" : "DROP TABLE " + previous + ";\n");
 	};
-	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
+	// A program compiled while the view is marked interrupted is its recovery, so only other programs refuse to run
+	// while the marker is set.
+	bool compiled_while_interrupted = false;
+	// `program_sets_marker`: the program journals refresh_in_progress itself, after its guard. Other programs run
+	// after the executor set the marker, so the marker cannot be checked in the guard.
+	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true, bool program_sets_marker = false) {
 		if (!duckdb_target && ContainsDuckDBOnlySyntax(refresh_sql, target_dialect)) {
 			throw InternalException("OpenIVM emitted DuckDB-only syntax into a %s program for '%s'",
 			                        SqlDialectToString(target_dialect), RefreshMetadata::KeyDisplayName(view_name));
@@ -1072,8 +1077,14 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 			// #383: an exported or replayed program fails under other zone rules or another Calendar.
 			const auto stored_lookup = "(SELECT zone_rules_version FROM " + views_metadata_table + " WHERE " +
 			                           RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ")";
+			const auto in_progress_lookup =
+			    compiled_while_interrupted || !program_sets_marker
+			        ? string()
+			        : "(SELECT refresh_in_progress FROM " + views_metadata_table + " WHERE " +
+			              RefreshMetadata::ViewKeyPredicate(view_name, "view_name", target_dialect) + ")";
 			refresh_sql =
-			    ZoneRulesGuardSQL(zone_rules, stored_lookup, stored_zone_rules.ToString()) + ";\n" + refresh_sql;
+			    ZoneRulesGuardSQL(zone_rules, stored_lookup, stored_zone_rules.ToString(), in_progress_lookup) + ";\n" +
+			    refresh_sql;
 		}
 		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
@@ -1319,6 +1330,7 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		bool interrupted = !flag_result->HasError() && flag_result->RowCount() > 0 &&
 		                   !flag_result->Collection().GetValue(0, 0).IsNull() &&
 		                   flag_result->Collection().GetValue(0, 0).GetValue<bool>();
+		compiled_while_interrupted = interrupted;
 		if (interrupted) {
 			Printer::Print("Warning: recovering '" + RefreshMetadata::KeyDisplayName(view_name) +
 			               "' from interrupted refresh via full recompute.");
@@ -2915,7 +2927,8 @@ string GenerateRefreshSQL(ClientContext &context, const RefreshTarget &target, s
 		if (target_dialect == SqlDialect::SPARK) {
 			data_sql = SparkPortableRefreshSQL(data_sql);
 		}
-		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false);
+		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false,
+		                            !split_metadata && !direct_native_refresh);
 	};
 	string clean_query = build_program(upsert_query);
 	if (!fallback_upsert_query.empty()) {

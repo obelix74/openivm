@@ -15,6 +15,7 @@
 #include "duckdb/common/enums/on_entry_not_found.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -63,6 +64,37 @@ static const unordered_set<string> &GetSqlValueFunctionNames() {
 	return kNames;
 }
 
+// True when the expression reads no column, subquery, window or parameter: its value is the same for every row, so
+// DuckDB may fold it while binding.
+static bool HasNoRowInput(const ParsedExpression &expression) {
+	switch (expression.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF:
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::WINDOW:
+	case ExpressionClass::PARAMETER:
+	case ExpressionClass::POSITIONAL_REFERENCE:
+	case ExpressionClass::LAMBDA:
+		return false;
+	default:
+		break;
+	}
+	bool constant = true;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expression, [&](const ParsedExpression &child) { constant = constant && HasNoRowInput(child); });
+	return constant;
+}
+
+// timezone(zone, value) (and AT TIME ZONE) whose value reads no row. DuckDB folds such a call while binding, and the
+// folded literal can carry the Calendar or TimeZone of the creating session (also through a cast that wraps the call
+// or feeds it). The bound plan then holds only a literal, so the view cannot record or recompute it.
+static bool IsConstantInputTimezone(const FunctionExpression &function) {
+	if (StringUtil::Lower(function.FunctionName().GetIdentifierName()) != "timezone" ||
+	    function.GetArguments().size() != 2) {
+		return false;
+	}
+	return HasNoRowInput(function.GetArguments()[1].GetExpression());
+}
+
 static bool IsQueryDependentFunction(const FunctionExpression &function) {
 	// current_setting() and getvariable() read session state that a refresh connection may not share.
 	static const unordered_set<string> kNames = {"current_localtime",
@@ -83,10 +115,43 @@ public:
 
 	bool HasQueryDependentValue(QueryNode &query) {
 		identifier_set_t parameters;
-		return HasQueryDependentValue(query, parameters, false);
+		literal_zone_calls = 0;
+		if (HasQueryDependentValue(query, parameters, false)) {
+			return true;
+		}
+		// A constant-zone timezone() in the bound plan that this query text does not account for comes from a view
+		// or macro body, or was built from session state (current_setting(), a variable) that the text hides. The
+		// zone's origin cannot be proven, so the view stays on full refresh with its original SQL.
+		return CountBoundConstantZones(plan) > literal_zone_calls;
 	}
 
 private:
+	static idx_t CountBoundConstantZones(LogicalOperator &op) {
+		idx_t count = 0;
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) {
+			if (!root || !*root) {
+				return;
+			}
+			ExpressionIterator::EnumerateExpression(*root, [&](Expression &child) {
+				if (IsConstantZoneTimezoneExpression(child)) {
+					count++;
+				}
+			});
+		});
+		for (auto &child : op.children) {
+			count += CountBoundConstantZones(*child);
+		}
+		return count;
+	}
+
+	// A zone written in the query text as a literal (possibly cast).
+	static bool IsLiteralZone(const ParsedExpression &zone) {
+		if (zone.GetExpressionClass() == ExpressionClass::CAST) {
+			return IsLiteralZone(zone.Cast<CastExpression>().Child());
+		}
+		return zone.GetExpressionClass() == ExpressionClass::CONSTANT;
+	}
+
 	bool IsBoundColumn(QueryLocation location) {
 		if (!location.IsValid()) {
 			return false;
@@ -162,8 +227,13 @@ private:
 		}
 		if (expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
 			auto &function = expression.Cast<FunctionExpression>();
-			if (IsQueryDependentFunction(function) || MacroHasQueryDependentValue(function)) {
+			if (IsQueryDependentFunction(function) || IsConstantInputTimezone(function) ||
+			    MacroHasQueryDependentValue(function)) {
 				return true;
+			}
+			if (!macro_body && StringUtil::Lower(function.FunctionName().GetIdentifierName()) == "timezone" &&
+			    function.GetArguments().size() == 2 && IsLiteralZone(function.GetArguments()[0].GetExpression())) {
+				literal_zone_calls++;
 			}
 		}
 		if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -183,6 +253,7 @@ private:
 
 	LogicalOperator &plan;
 	Binder &binder;
+	idx_t literal_zone_calls = 0;
 	unique_ptr<unordered_set<uint32_t>> bound_column_locations;
 	unordered_set<string> visited_macros;
 };
@@ -324,23 +395,33 @@ bool IsConstantZoneTimezoneExpression(const Expression &expr) {
 	       IsConstantZoneTimezone(expr.Cast<BoundFunctionExpression>());
 }
 
-static string TryZoneRulesVersion(ClientContext &context, const string &calendar) {
-	if (!context.db->ExtensionIsLoaded("icu") && !ExtensionHelper::TryAutoLoadExtension(context, "icu")) {
-		return "";
-	}
-	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use. The
-	// Calendar changes the result too. ZoneRulesGuardSQL computes the same string in SQL.
-	return "icu/" + string(DuckDB::LibraryVersion()) + "/" + calendar;
+static bool EnsureIcuLoaded(ClientContext &context) {
+	return context.db->ExtensionIsLoaded("icu") || ExtensionHelper::TryAutoLoadExtension(context, "icu");
 }
 
-string CurrentZoneRulesVersion(ClientContext &context, const string &calendar) {
-	auto version =
-	    TryZoneRulesVersion(context, calendar.empty() ? SqlUtils::GetStringSetting(context, "Calendar") : calendar);
-	if (version.empty()) {
+string CurrentCalendar(ClientContext &context) {
+	// The Calendar setting belongs to ICU, which loads on demand: read it only after ICU is loaded, or it reads empty.
+	if (!EnsureIcuLoaded(context)) {
 		throw InvalidInputException("OpenIVM: the icu extension is required to maintain a materialized view that "
 		                            "uses timezone() with a constant zone");
 	}
-	return version;
+	auto calendar = SqlUtils::GetStringSetting(context, "Calendar");
+	if (calendar.empty()) {
+		throw InvalidInputException("OpenIVM: could not read the Calendar setting, which a view with timezone() on a "
+		                            "constant zone depends on");
+	}
+	return calendar;
+}
+
+string CurrentZoneRulesVersion(ClientContext &context, const string &calendar) {
+	// ICU and its time zone data are built with DuckDB, so the library version names the rules in use. The
+	// Calendar changes the result too. ZoneRulesGuardSQL computes the same string in SQL.
+	const auto resolved = calendar.empty() ? CurrentCalendar(context) : calendar;
+	if (!EnsureIcuLoaded(context)) {
+		throw InvalidInputException("OpenIVM: the icu extension is required to maintain a materialized view that "
+		                            "uses timezone() with a constant zone");
+	}
+	return "icu/" + string(DuckDB::LibraryVersion()) + "/" + resolved;
 }
 
 // A name no caller variable can hold: the guard assigns it and resets it right away, so it never reads, overwrites or
@@ -356,7 +437,8 @@ static string ZoneGuardVariableName() {
 	return name;
 }
 
-string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql, const string &stored_expected) {
+string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql, const string &stored_expected,
+                         const string &in_progress_lookup_sql) {
 	// Runs where the program runs, so an exported or replayed program fails under other rules or another Calendar
 	// rather than mixing results.
 	// SET VARIABLE and RESET VARIABLE return no rows, so the guard works inside a multi-statement PRAGMA expansion
@@ -372,11 +454,16 @@ string ZoneRulesGuardSQL(const string &expected, const string &stored_lookup_sql
 	                                                            " THEN error('OpenIVM: the view was rebuilt under "
 	                                                            "other time zone rules since this refresh was "
 	                                                            "compiled; compile it again')";
+	const auto in_progress = in_progress_lookup_sql.empty()
+	                             ? string()
+	                             : " WHEN " + in_progress_lookup_sql +
+	                                   " IS TRUE THEN error('OpenIVM: an earlier refresh of the view was interrupted; "
+	                                   "recover the view before applying this refresh')";
 	const auto variable = ZoneGuardVariableName();
 	return "SET VARIABLE " + variable + " = CASE WHEN " + calendar_differs +
 	       " THEN error('OpenIVM: the time zone rules or Calendar differ from the ones this refresh was compiled "
 	       "under; refresh again')" +
-	       stored_differs + " ELSE 0 END;\nRESET VARIABLE " + variable;
+	       stored_differs + in_progress + " ELSE 0 END;\nRESET VARIABLE " + variable;
 }
 
 bool IsVolatileExpression(const Expression &expr) {

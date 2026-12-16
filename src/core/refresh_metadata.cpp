@@ -817,6 +817,25 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 	return result->HasError() || result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
 }
 
+Value RefreshMetadata::ReadViewValueChecked(const string &view_name, const string &column) {
+	if (auto cached = CachedValue(view_name, column)) {
+		return *cached;
+	}
+	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
+	                        " WHERE " + ViewKeyPredicate(view_name));
+	if (result->HasError()) {
+		const auto error = result->GetError();
+		// A registry created before this column existed has no such column.
+		if (StringUtil::Contains(error, "not found in FROM clause") ||
+		    StringUtil::Contains(error, "Referenced column")) {
+			return Value();
+		}
+		throw InvalidInputException("Could not read IVM metadata column '%s' for materialized view '%s': %s", column,
+		                            KeyDisplayName(view_name), error);
+	}
+	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
+}
+
 string RefreshMetadata::ReadViewString(const string &view_name, const string &column) {
 	return StringOr(ReadViewValue(view_name, column), "");
 }
@@ -1374,7 +1393,7 @@ Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 }
 
 Value RefreshMetadata::GetZoneRulesVersion(const string &view_name) {
-	return ReadViewValue(view_name, "zone_rules_version", true);
+	return ReadViewValueChecked(view_name, "zone_rules_version");
 }
 
 bool RefreshMetadata::ZoneRulesChanged(const string &view_name, ClientContext &context) {
@@ -1383,7 +1402,7 @@ bool RefreshMetadata::ZoneRulesChanged(const string &view_name, ClientContext &c
 }
 
 bool RefreshMetadata::RefreshInProgress(const string &view_name) {
-	auto marker = ReadViewValue(view_name, "refresh_in_progress", true);
+	auto marker = ReadViewValueChecked(view_name, "refresh_in_progress");
 	return !marker.IsNull() && marker.GetValue<bool>();
 }
 
